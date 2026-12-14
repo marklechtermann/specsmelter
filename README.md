@@ -4,6 +4,8 @@ SpecSmelter is the control unit of an agentic software factory. People write spe
 
 It runs as a small background service on your machine, works with **GitHub** and **Azure DevOps**, and uses **T3 Code** to run the agents (**Claude Code**, **OpenCode**, **GitHub Copilot CLI**, **Codex**). A dashboard in the browser shows what the factory is doing.
 
+SpecSmelter supports [Matt Pocock's skills](https://github.com/mattpocock/skills) for the human side: write the spec and cut it into tickets with `to-spec` and `to-tickets`, and the factory's agents follow the `implement` skill. See [Specs with Matt Pocock's skills](#specs-with-matt-pococks-skills).
+
 ![SpecSmelter dashboard](docs/dashboard.png)
 
 > **Status:** initial version (0.1). The engine, CLI, daemon and dashboard are tested; the GitHub and Azure DevOps adapters follow the documented REST APIs but have not yet run against a live project. Start in shadow mode (see [First run](#first-run)).
@@ -17,6 +19,8 @@ It runs as a small background service on your machine, works with **GitHub** and
 - [Commands](#commands)
 - [Configuration](#configuration)
 - [GitHub setup](#github-setup)
+- [A token for one repository](#a-token-for-one-repository)
+- [Specs with Matt Pocock's skills](#specs-with-matt-pococks-skills)
 - [Azure DevOps setup](#azure-devops-setup)
 - [T3 Code and the agents](#t3-code-and-the-agents)
 - [The agent contract](#the-agent-contract)
@@ -285,6 +289,84 @@ harnesses:
 - **Token:** a fine-grained token on the target repositories with *Issues: read and write*, *Pull requests: read and write*, *Contents: read and write*, or the login of `gh`. GitHub creates missing labels the first time SpecSmelter sets them.
 
 The pull request body says `Closes #<ticket>`, so the merge closes the ticket.
+
+## A token for one repository
+
+`gh auth login` grants the OAuth scope `repo`, which covers every repository of your account. For the factory and for the skills, use a fine-grained personal access token that can only touch the one repository you work on. The examples use the demo repository `your-user/greeter`.
+
+**1. Create the token** on GitHub: *Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token*.
+
+| Setting | Value |
+|---|---|
+| Token name | `greeter-factory` |
+| Expiration | 90 days (renew it; shorter is better) |
+| Repository access | *Only select repositories* → `your-user/greeter` |
+| Issues | Read and write (specs, tickets, labels, sub-issues, comments) |
+| Pull requests | Read and write (SpecSmelter opens and publishes pull requests) |
+| Contents | Read and write (SpecSmelter pushes branches); Read-only if you only use the skills |
+| Metadata | Read-only (set automatically) |
+
+Leave everything else on *No access*. With this token, `gh` and SpecSmelter cannot read or change your other repositories or your account.
+
+**2. Use it only inside the repository.** `gh` prefers the `GH_TOKEN` environment variable over its stored login, so your global login stays as it is. With [direnv](https://direnv.net):
+
+```bash
+# keep the token outside the repository, readable only by you
+mkdir -p ~/.config/greeter && install -m 600 /dev/null ~/.config/greeter/gh-token
+$EDITOR ~/.config/greeter/gh-token          # paste the token, save
+
+cd ~/git/greeter
+echo 'export GH_TOKEN="$(cat ~/.config/greeter/gh-token)"' > .envrc
+echo '.envrc' >> .gitignore
+direnv allow
+
+gh auth status                              # shows GH_TOKEN as the source
+gh issue list                               # works here
+gh repo view your-user/another-repo         # fails: no access
+```
+
+**3. Give the same token to SpecSmelter**, so the factory only reaches this repository too. Either start `specsmelter up` from a shell where `GH_TOKEN` is set, or set the variable SpecSmelter looks for first:
+
+```bash
+export SPECSMELTER_GITHUB_TOKEN="$(cat ~/.config/greeter/gh-token)"
+specsmelter up
+```
+
+With several repositories, create one token per repository, or one token with exactly those repositories selected.
+
+## Specs with Matt Pocock's skills
+
+SpecSmelter is built to work with [Matt Pocock's skills](https://github.com/mattpocock/skills). People use them to think the work through and to write it down in the tracker; the factory's agents use them to implement:
+
+| Step | Who | Skill | Result in GitHub |
+|---|---|---|---|
+| Talk the idea through | person + agent | `grill-with-docs` | glossary and decisions in the repository |
+| Write the spec | person + agent | `to-spec` | a parent issue with problem, user stories, decisions, out of scope |
+| Cut it into tickets | person + agent | `to-tickets` | sub-issues with acceptance criteria and "Blocked by" references |
+| Approve | person | | label `spec-approved` on the spec, `ready-for-agent` on the tickets |
+| Implement | factory agent | `implement` (with `tdd`, `code-review`) | commits on a branch, then a pull request from SpecSmelter |
+
+**Install the skills into the repository** (needs Node.js for `npx`, and `gh` with the token from above):
+
+```bash
+cd ~/git/greeter
+npx skills@latest add mattpocock/skills -a claude-code -a opencode \
+  --skill setup-matt-pocock-skills \
+  --skill grill-with-docs --skill grilling --skill domain-modeling \
+  --skill to-spec --skill to-tickets \
+  --skill implement --skill tdd --skill codebase-design --skill code-review
+```
+
+- `-a opencode` (and `-a github-copilot`) install to `.agents/skills/`, `-a claude-code` to `.claude/skills/`. Pick the agents you use.
+- The list includes the skills that others call (`implement` uses `tdd` and `code-review`, `grill-with-docs` uses `grilling` and `domain-modeling`). Installing only the main skills leaves half a workflow.
+- Run `setup-matt-pocock-skills` once in your agent and choose GitHub Issues as the tracker.
+- Commit `.agents/skills/`, `.claude/skills/` and `skills-lock.json`.
+
+**How SpecSmelter uses them:**
+
+- The brief tells the implementing agent to follow `.agents/skills/implement/SKILL.md` if it exists (`factory.implementSkill`). Set `factory.reviewSkill` to a review skill if you want the reviewer to follow one too.
+- The intake check reads what `to-tickets` writes: the parent spec, the "Acceptance criteria" section and "Blocked by" references.
+- `.agents/`, `.claude/` and `AGENTS.md` are protected paths: agents in the factory do not change the skills or the rules they work under. You update them yourself (`npx skills update`) and commit.
 
 ## Azure DevOps setup
 
