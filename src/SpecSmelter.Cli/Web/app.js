@@ -275,7 +275,7 @@ function renderProjects(s) {
 
     return el("tr", {},
       el("td", {}, el("strong", { text: p.name }), el("div", { class: "sub", text: p.localPath })),
-      el("td", {}, link(p.trackerUrl, p.trackerTarget), el("div", { class: "sub", text: p.tracker === "azure-devops" ? "Azure Boards" : "GitHub Issues" })),
+      el("td", {}, link(p.trackerUrl, p.trackerTarget), el("div", { class: "sub", text: (p.tracker === "azure-devops" ? "Azure Boards" : "GitHub Issues") + (p.board ? ` + board (${p.board})` : "") })),
       el("td", {}, el("span", { text: p.repository }), el("div", { class: "sub", text: `${p.repositoryKind} · ${p.baseBranch}` })),
       el("td", {}, el("span", { text: p.implement.harness }), el("span", { class: "sub", text: " → " + p.review.harness }),
         el("div", { class: "sub", text: p.gates.length ? p.gates.join(", ") : "no gates" })),

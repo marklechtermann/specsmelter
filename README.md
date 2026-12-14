@@ -286,24 +286,67 @@ harnesses:
 - **Tickets:** sub-issues of the spec (GitHub's sub-issue feature), or issues whose body names the parent, for example `## Parent` followed by `#12`, `Parent: #12` or `Part of #12`.
 - **Order:** GitHub issue dependencies ("blocked by"), or `Blocked by #3, #4` in the body.
 - **Acceptance criteria:** a section with that title in the issue body.
-- **Token:** a fine-grained token on the target repositories with *Issues: read and write*, *Pull requests: read and write*, *Contents: read and write*, or the login of `gh`. GitHub creates missing labels the first time SpecSmelter sets them.
+- **Token:** a fine-grained token on the target repositories with *Issues: read and write*, *Pull requests: read and write*, *Contents: read and write*, or the login of `gh`. GitHub creates missing labels the first time SpecSmelter sets them. The optional board mirror needs board access on top; see [below](#optional-a-github-projects-board).
 
 The pull request body says `Closes #<ticket>`, so the merge closes the ticket.
 
-### Issues on a GitHub Projects board
+### Optional: a GitHub Projects board
 
-SpecSmelter works with issues and labels only. It does not read or write GitHub Projects (boards), and the skills create plain issues too. A board is still a good view of the factory, and it can collect the issues by itself:
+The factory works with issues and labels. A GitHub Projects board is optional, and there are two ways to use one. You can combine them.
+
+**Let GitHub collect the issues (no SpecSmelter setting).** The board adds issues by itself:
 
 1. Open the board, then *⋯ → Workflows → Auto-add to project*.
 2. Choose the repository and a filter, for example `is:issue is:open`, or `is:issue label:ready-for-agent` for approved tickets only.
 3. *Enable* the workflow.
 
-From then on, every new or updated issue that matches the filter lands on the board, including the spec from `to-spec` and the tickets from `to-tickets`. Issues that existed before are not added; add them once by hand (*Add item*, type `#`, pick the repository).
+From then on, every new or updated issue that matches the filter lands on the board, including the spec from `to-spec` and the tickets from `to-tickets`. Issues that existed before are not added; add them once by hand (*Add item*, type `#`, pick the repository). The number of auto-add workflows per board depends on your GitHub plan; on the free plan expect one.
 
-Notes:
+**Let SpecSmelter move the cards (board mirror).** With `tracker.gitHub.board` set, SpecSmelter puts each ticket on the board when it claims it and moves the card when the factory state changes:
 
-- The number of auto-add workflows per board depends on your GitHub plan; on the free plan expect one. One per repository is enough.
-- SpecSmelter does not move cards between status columns; the factory state is in the labels. Group or filter a board view by label to see it. The built-in workflows *Item closed* and *Pull request merged* set the status to *Done* when the work is finished.
+| Factory state | Column (default) |
+|---|---|
+| claimed, running | In progress |
+| review, published | In review |
+| done (pull request merged) | Done |
+| needs-info, needs-human, cancelled | card stays where it is |
+
+The board is a mirror, not a control. The labels stay the source of truth: SpecSmelter never reads the board, so moving a card by hand does not start, stop or change a run. If the board cannot be updated (wrong number, missing column, no access), SpecSmelter logs a warning in the dashboard and the run goes on.
+
+Set it up like this:
+
+1. **Create the board.** On GitHub: your profile or organization → *Projects → New project*. The *Kanban* template already has the columns *Backlog, Ready, In progress, In review, Done* and fits the defaults. The plain *Board* template has *Todo, In Progress, Done*: add an *In review* option to its *Status* field (*⋯ → Settings → Status*), or map the columns in the config (see below).
+2. **Note the number** from the board URL: `https://github.com/users/your-user/projects/3` is board `3` of `your-user`.
+3. **Link the repository** (optional): in the repository, *Projects → Link a project*. The board then shows up in the repository's *Projects* tab. SpecSmelter does not need the link.
+4. **Give the token access to boards.** Projects are not part of the repository permissions:
+   - *Board owned by an organization:* in the fine-grained token, under *Organization permissions*, set *Projects: Read and write*. The token's resource owner must be that organization.
+   - *Board owned by your user account:* fine-grained tokens cannot reach user-owned boards (at the time of writing). Use a classic token with the scopes `repo` and `project`, or let SpecSmelter use your `gh` login after `gh auth refresh -s project`. Both reach all your repositories, not only one. If you want the one-repository token from the next section, put the board in an organization, or leave the mirror off and use the auto-add workflow above.
+5. **Configure the project:**
+
+   ```yaml
+   projects:
+     - name: greeter
+       tracker:
+         kind: github
+         gitHub:
+           owner: your-user
+           repo: greeter
+           board:
+             project: 3              # number from the board URL
+             # owner: your-org       # owner of the board; default: the repository owner
+             # statusField: Status   # single-select field that holds the columns
+             # columns:              # replaces the defaults completely; omit a state to leave the card alone
+             #   claimed: In Progress
+             #   running: In Progress
+             #   review: Done
+             #   published: Done
+             #   done: Done
+   ```
+
+   For the plain *Board* template without an *In review* column, the commented `columns` block above maps review and published to *Done*. Column names match case-insensitively. Valid state keys are `claimed`, `running`, `review`, `published`, `done`, `needsInfo`, `needsHuman` and `cancelled`.
+6. **Check it:** `specsmelter check` lists the board under *Projects* with its title and URL, or a warning that says what is missing (board not found, field not found, a column that the field does not have, or no access). The dashboard shows `+ board (your-user project #3)` next to the tracker.
+
+Tips: the built-in board workflows *Item closed* and *Pull request merged* also set *Done*; keep them on. Group or filter a board view by label to see `needs-info` and `needs-human` cards at a glance.
 
 ## A token for one repository
 
@@ -348,6 +391,8 @@ specsmelter up
 ```
 
 With several repositories, create one token per repository, or one token with exactly those repositories selected.
+
+The optional board mirror needs access to the board as well, which a token for one repository does not have. See [Optional: a GitHub Projects board](#optional-a-github-projects-board), step 4.
 
 ## Specs with Matt Pocock's skills
 
@@ -502,4 +547,5 @@ CI builds and tests on Linux, Windows and macOS for every push and pull request,
 - One machine. The runner interface is ready for isolated backends (containers, pods), none is implemented.
 - The T3 provider id for GitHub Copilot is assumed to be `copilot`; set `harnesses.copilot.t3Provider` to the id in your T3 Code settings.
 - The .NET tool package is attached to releases, not published on nuget.org.
+- The board mirror is written against the documented GraphQL API and covered by tests of its pure parts, but has not run against a live board yet.
 - No license has been chosen yet.

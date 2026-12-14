@@ -31,7 +31,7 @@ src/SpecSmelter.Core/
   Domain/          FactoryState, StateMachine (allowed transitions), RunRecord, result files of agents
   Engine/          FactoryEngine (poll, intake, claim, run, gate, hand over, review, publish, merge),
                    IntakeCheck, DiffScope, Briefs (agent prompts), ScriptGate, ProjectContext
-  Trackers/        ITracker + IGitHost; GitHub (REST + one GraphQL call), Azure Boards and Azure Repos (REST)
+  Trackers/        ITracker + IGitHost; GitHub (REST + GraphQL, optional Projects board mirror), Azure Boards and Azure Repos (REST)
   Runners/         IRunner; T3CodeRunner (t3 CLI), HeadlessRunner (agent CLIs directly)
   Infrastructure/  ProcessRunner (no shell), Git, credentials, EventBus (dashboard stream)
   Storage/         RunStore (SQLite: runs, run events, settings)

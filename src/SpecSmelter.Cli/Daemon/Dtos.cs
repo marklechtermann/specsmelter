@@ -28,7 +28,8 @@ public sealed record ProjectDto(
     int ReadyCount,
     IReadOnlyList<string> Waiting,
     int ConsecutiveFailures,
-    bool LanePaused);
+    bool LanePaused,
+    string? Board);
 
 public sealed record SignalsDto(string Ready, string SpecApproved, string Claimed, string Running, string Review, string Published, string NeedsInfo, string NeedsHuman);
 
@@ -124,6 +125,7 @@ public static class DtoMapper
             context.Health.ReadyCount,
             context.Health.Waiting.ToList(),
             context.Health.ConsecutiveFailures,
-            context.Health.LanePaused);
+            context.Health.LanePaused,
+            context.Board?.Name);
     }
 }

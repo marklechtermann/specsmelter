@@ -44,6 +44,22 @@ public interface IGitHost
     Task CommentOnPullRequestAsync(PullRequestInfo pullRequest, string markdown, CancellationToken cancellationToken);
 }
 
+/// <summary>
+/// An optional board that mirrors the factory state (GitHub Projects). Write-only: the labels stay
+/// the source of truth, and a failure here never stops a run.
+/// </summary>
+public interface IBoardMirror
+{
+    /// <summary>Short name for logs and the dashboard, for example "octo project #3".</summary>
+    string Name { get; }
+
+    /// <summary>Puts the ticket on the board and moves it to the column of <paramref name="state"/>.</summary>
+    Task SyncAsync(string workItemId, FactoryState state, CancellationToken cancellationToken);
+
+    /// <summary>Checks that board, field and columns exist and the token reaches them. Returns a description.</summary>
+    Task<string> VerifyAsync(CancellationToken cancellationToken);
+}
+
 public sealed record PullRequestDraft(string Title, string Body, string SourceBranch, string TargetBranch, string WorkItemId, bool Draft = true);
 
 public sealed class TrackerException(string message) : Exception(message);

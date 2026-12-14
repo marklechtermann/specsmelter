@@ -436,4 +436,39 @@ public sealed class FactoryEngineTests
 
         Assert.Equal(FactoryState.Review, f.SingleRun().State);
     }
+
+    [Fact]
+    public async Task Board_follows_the_factory_state()
+    {
+        var board = new FakeBoard();
+        using var f = new Factory(board: board);
+        f.AddTicket("12");
+
+        await f.TickAsync();
+        f.Runner.FinishImplementation();
+        await f.TickAsync();
+        f.Runner.FinishReview("approve");
+        await f.TickAsync();
+        f.Host.Status = PullRequestStatus.Merged;
+        await f.TickWithPollAsync();
+
+        Assert.Equal(
+            [FactoryState.Claimed, FactoryState.Running, FactoryState.Review, FactoryState.Published, FactoryState.Done],
+            board.Moves.Select(m => m.State));
+        Assert.All(board.Moves, m => Assert.Equal("12", m.Id));
+    }
+
+    [Fact]
+    public async Task Board_failure_is_reported_and_the_run_goes_on()
+    {
+        var board = new FakeBoard { Fail = true };
+        using var f = new Factory(board: board);
+        f.AddTicket("12");
+
+        await f.TickAsync();
+
+        Assert.Equal(FactoryState.Running, f.SingleRun().State);
+        Assert.Null(f.SingleRun().LastError);
+        Assert.Contains(f.Bus.Recent(), e => e.Kind == "board" && e.Level == "warn" && e.Message.Contains("not accessible", StringComparison.Ordinal));
+    }
 }

@@ -5,7 +5,7 @@ using SpecSmelter.Core.Trackers;
 namespace SpecSmelter.Core.Engine;
 
 /// <summary>One configured project with its tracker and git host adapters and its live health.</summary>
-public sealed class ProjectContext(ProjectOptions options, ITracker tracker, IGitHost gitHost, AgentOptions agents)
+public sealed class ProjectContext(ProjectOptions options, ITracker tracker, IGitHost gitHost, AgentOptions agents, IBoardMirror? board = null)
 {
     public ProjectOptions Options { get; } = options;
 
@@ -14,6 +14,9 @@ public sealed class ProjectContext(ProjectOptions options, ITracker tracker, IGi
     public IGitHost GitHost { get; } = gitHost;
 
     public AgentOptions Agents { get; } = agents;
+
+    /// <summary>Optional board that mirrors the factory state (GitHub Projects).</summary>
+    public IBoardMirror? Board { get; } = board;
 
     public string Name => Options.Name;
 
@@ -41,7 +44,11 @@ public sealed class ProjectContext(ProjectOptions options, ITracker tracker, IGi
             Review = (project.Agents?.Review ?? config.Agents.Review).Clone(),
         };
 
-        return new ProjectContext(project, tracker, host, agents);
+        IBoardMirror? board = project.Tracker.Kind == TrackerKinds.GitHub && project.Tracker.GitHub.Board is { Project: > 0 }
+            ? new GitHubBoardMirror(project.Tracker.GitHub, http, credentials)
+            : null;
+
+        return new ProjectContext(project, tracker, host, agents, board);
     }
 }
 

@@ -86,6 +86,28 @@ internal sealed class FakeTracker : ITracker
     public IReadOnlyList<string> TagsOf(string id) => Items[id].Tags;
 }
 
+internal sealed class FakeBoard : IBoardMirror
+{
+    public List<(string Id, FactoryState State)> Moves { get; } = [];
+
+    public bool Fail { get; set; }
+
+    public string Name => "o project #3";
+
+    public Task SyncAsync(string workItemId, FactoryState state, CancellationToken cancellationToken)
+    {
+        if (Fail)
+        {
+            throw new TrackerException("Resource not accessible by personal access token");
+        }
+
+        Moves.Add((workItemId, state));
+        return Task.CompletedTask;
+    }
+
+    public Task<string> VerifyAsync(CancellationToken cancellationToken) => Task.FromResult("ok");
+}
+
 internal sealed class FakeGitHost : IGitHost
 {
     public List<PullRequestDraft> Created { get; } = [];
@@ -271,7 +293,7 @@ internal sealed class Factory : IDisposable
 {
     private readonly TempDirectory _temp = new();
 
-    public Factory(Action<FactoryConfig>? configure = null, Action<ProjectOptions>? project = null)
+    public Factory(Action<FactoryConfig>? configure = null, Action<ProjectOptions>? project = null, IBoardMirror? board = null)
     {
         Paths = AppPaths.Resolve(
             name => name switch
@@ -304,7 +326,7 @@ internal sealed class Factory : IDisposable
         Git = new FakeGit();
         Bus = new EventBus();
         Store = new RunStore(Paths.DatabaseFile);
-        Context = new ProjectContext(Project, Tracker, Host, new AgentOptions());
+        Context = new ProjectContext(Project, Tracker, Host, new AgentOptions(), board);
         Engine = new FactoryEngine(Config, Paths, Store, Runner, Gate, Git, Bus, NullLogger.Instance, Time, [Context]);
     }
 

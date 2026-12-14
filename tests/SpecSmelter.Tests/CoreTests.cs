@@ -596,3 +596,101 @@ public sealed class EventBusTests
         Assert.Equal(0, bus.SubscriberCount);
     }
 }
+
+public sealed class GitHubBoardTests
+{
+    [Fact]
+    public void Default_columns_fit_the_kanban_template()
+    {
+        var board = new GitHubBoardOptions { Project = 3 };
+        Assert.Equal("In progress", board.ColumnFor(FactoryState.Claimed));
+        Assert.Equal("In progress", board.ColumnFor(FactoryState.Running));
+        Assert.Equal("In review", board.ColumnFor(FactoryState.Review));
+        Assert.Equal("In review", board.ColumnFor(FactoryState.Published));
+        Assert.Equal("Done", board.ColumnFor(FactoryState.Done));
+        Assert.Null(board.ColumnFor(FactoryState.NeedsHuman));
+        Assert.Null(board.ColumnFor(FactoryState.Cancelled));
+    }
+
+    [Fact]
+    public void Configured_columns_replace_the_defaults()
+    {
+        var config = ConfigLoader.Parse("""
+            projects:
+              - name: demo
+                tracker:
+                  kind: github
+                  gitHub:
+                    owner: octo
+                    repo: demo
+                    board:
+                      project: 3
+                      columns:
+                        running: Doing
+                        NeedsHuman: Blocked
+                repository:
+                  localPath: /tmp/demo
+            """);
+        Assert.Empty(ConfigLoader.Validate(config));
+        var board = config.Projects[0].Tracker.GitHub.Board!;
+        Assert.Equal("Doing", board.ColumnFor(FactoryState.Running));
+        Assert.Equal("Blocked", board.ColumnFor(FactoryState.NeedsHuman));
+        Assert.Null(board.ColumnFor(FactoryState.Done));
+        Assert.Equal("Status", board.StatusField);
+    }
+
+    [Fact]
+    public void Validation_catches_board_mistakes()
+    {
+        var config = ConfigLoader.Parse("""
+            projects:
+              - name: demo
+                tracker:
+                  kind: github
+                  gitHub:
+                    owner: octo
+                    repo: demo
+                    board:
+                      columns:
+                        merged: Done
+                repository:
+                  localPath: /tmp/demo
+            """);
+        var problems = string.Join("\n", ConfigLoader.Validate(config));
+        Assert.Contains("board.project must be the board number", problems, StringComparison.Ordinal);
+        Assert.Contains("unknown state 'merged'", problems, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Board_query_result_is_parsed()
+    {
+        var data = System.Text.Json.Nodes.JsonNode.Parse("""
+            {"repositoryOwner":{"projectV2":{"id":"PVT_1","title":"Greeter","url":"https://github.com/users/octo/projects/3",
+              "field":{"id":"PVTSSF_1","options":[{"id":"a1","name":"Todo"},{"id":"b2","name":"In Progress"},{"id":"c3","name":"Done"}]}}}}
+            """);
+        var info = GitHubBoardMirror.ParseBoard(data, "octo", new GitHubBoardOptions { Project = 3 });
+        Assert.Equal("PVT_1", info.ProjectId);
+        Assert.Equal("PVTSSF_1", info.FieldId);
+        Assert.Equal("b2", info.OptionId("In progress"));
+        Assert.Null(info.OptionId("In review"));
+    }
+
+    [Fact]
+    public void Missing_board_or_field_is_explained()
+    {
+        var options = new GitHubBoardOptions { Project = 9 };
+        var missing = Assert.Throws<TrackerException>(() => GitHubBoardMirror.ParseBoard(System.Text.Json.Nodes.JsonNode.Parse("""{"repositoryOwner":{}}"""), "octo", options));
+        Assert.Contains("Board #9 of 'octo' not found", missing.Message, StringComparison.Ordinal);
+
+        var noField = Assert.Throws<TrackerException>(() => GitHubBoardMirror.ParseBoard(
+            System.Text.Json.Nodes.JsonNode.Parse("""{"repositoryOwner":{"projectV2":{"id":"P","title":"T","url":"u","field":null}}}"""), "octo", options));
+        Assert.Contains("single-select field 'Status'", noField.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("https://api.github.com", "https://api.github.com/graphql")]
+    [InlineData("https://ghe.example.com/api/v3", "https://ghe.example.com/api/graphql")]
+    [InlineData("https://ghe.example.com/api/v3/", "https://ghe.example.com/api/graphql")]
+    public void GraphQl_url_fits_github_and_enterprise(string api, string expected) =>
+        Assert.Equal(expected, GitHubBoardMirror.GraphQlUrl(api));
+}

@@ -90,7 +90,7 @@ public static class DaemonHost
             sp.GetRequiredService<ILoggerFactory>().CreateLogger("Factory"),
             time,
             projects));
-        builder.Services.AddSingleton<PrerequisiteChecker>();
+        builder.Services.AddSingleton(new PrerequisiteChecker(processes, credentials, http));
         builder.Services.AddSingleton<ChecksCache>();
         builder.Services.AddHostedService<FactoryWorker>();
         builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(15));

@@ -89,6 +89,8 @@ projects: []
 #       gitHub:
 #         owner: your-user
 #         repo: demo
+#         # board:            # optional: move cards on a GitHub Projects board (labels stay the truth)
+#         #   project: 3      # number from the board URL; the token needs access to Projects
 #     repository:
 #       localPath: ~/git/demo
 #       baseBranch: main

@@ -24,8 +24,10 @@ public sealed record CheckResult(string Category, string Name, CheckStatus Statu
 /// git, T3 Code, the agent harnesses, gh and az, the project clones, credentials and the port.
 /// Never prints a secret.
 /// </summary>
-public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICredentialProvider credentials)
+public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICredentialProvider credentials, HttpClient? http = null)
 {
+    private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromSeconds(20) };
+
     private static readonly TimeSpan CommandTimeout = TimeSpan.FromSeconds(20);
 
     public async Task<IReadOnlyList<CheckResult>> RunAsync(FactoryConfig config, AppPaths paths, bool daemonRunning, CancellationToken cancellationToken)
@@ -91,6 +93,10 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
         foreach (var project in config.Projects)
         {
             tasks.Add(ProjectAsync(project, config, cancellationToken));
+            if (project.Tracker.Kind == TrackerKinds.GitHub && project.Tracker.GitHub.Board is { Project: > 0 })
+            {
+                tasks.Add(BoardAsync(project, cancellationToken));
+            }
         }
 
         results.AddRange(await Task.WhenAll(tasks));
@@ -221,6 +227,22 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
         catch (CredentialException ex)
         {
             return new CheckResult(category, name, CheckStatus.Fail, ex.Message);
+        }
+    }
+
+    private async Task<CheckResult> BoardAsync(ProjectOptions project, CancellationToken cancellationToken)
+    {
+        var name = $"{project.Name}: board";
+        try
+        {
+            var mirror = new Trackers.GitHubBoardMirror(project.Tracker.GitHub, http ?? SharedHttp, credentials);
+            return new CheckResult("Projects", name, CheckStatus.Ok, await mirror.VerifyAsync(cancellationToken));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Optional feature: the factory runs without it, so this is a warning.
+            return new CheckResult("Projects", name, CheckStatus.Warn, ex.Message,
+                "Check the board number, the status field and its columns, and that the token may write to Projects.");
         }
     }
 

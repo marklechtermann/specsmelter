@@ -311,6 +311,52 @@ public sealed class GitHubTrackerOptions
     public string ApiUrl { get; set; } = "https://api.github.com";
 
     public string WebUrl { get; set; } = "https://github.com";
+
+    /// <summary>Optional GitHub Projects board that mirrors the factory state. Labels stay the source of truth.</summary>
+    public GitHubBoardOptions? Board { get; set; }
+}
+
+/// <summary>
+/// A GitHub Projects board whose status column follows the factory state. SpecSmelter only writes
+/// to it; moving a card by hand changes nothing in the factory.
+/// </summary>
+public sealed class GitHubBoardOptions
+{
+    /// <summary>Number of the board, from its URL (<c>.../projects/3</c>).</summary>
+    public int Project { get; set; }
+
+    /// <summary>User or organization that owns the board. Default: the tracker owner.</summary>
+    public string? Owner { get; set; }
+
+    /// <summary>Single-select field that holds the column.</summary>
+    public string StatusField { get; set; } = "Status";
+
+    /// <summary>
+    /// Column per factory state. Keys: claimed, running, review, published, done, needsInfo,
+    /// needsHuman, cancelled. States without an entry leave the card where it is. Names match
+    /// the options case-insensitively. A configured map replaces this default completely.
+    /// </summary>
+    public Dictionary<string, string> Columns { get; set; } = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["claimed"] = "In progress",
+        ["running"] = "In progress",
+        ["review"] = "In review",
+        ["published"] = "In review",
+        ["done"] = "Done",
+    };
+
+    public static IReadOnlyList<string> StateKeys { get; } =
+        ["claimed", "running", "review", "published", "done", "needsInfo", "needsHuman", "cancelled"];
+
+    /// <summary>The column for a state, or null when the card stays where it is.</summary>
+    public string? ColumnFor(Domain.FactoryState state)
+    {
+        var name = state.ToString();
+        var key = char.ToLowerInvariant(name[0]) + name[1..];
+        return Columns.FirstOrDefault(c => string.Equals(c.Key, key, StringComparison.OrdinalIgnoreCase)).Value is { Length: > 0 } column
+            ? column
+            : null;
+    }
 }
 
 public sealed class AzureBoardsOptions

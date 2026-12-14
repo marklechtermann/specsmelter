@@ -105,6 +105,10 @@ public static partial class ConfigLoader
             }
 
             project.Tracker.AzureDevOps.OrganizationUrl = project.Tracker.AzureDevOps.OrganizationUrl.TrimEnd('/');
+            if (project.Tracker.GitHub.Board is { } board)
+            {
+                board.Columns = new Dictionary<string, string>(board.Columns ?? [], StringComparer.OrdinalIgnoreCase);
+            }
         }
 
         if (!config.Factory.BranchPrefix.EndsWith('/') && config.Factory.BranchPrefix.Length > 0)
@@ -174,6 +178,24 @@ public static partial class ConfigLoader
                     if (string.IsNullOrWhiteSpace(p.Tracker.GitHub.Owner) || string.IsNullOrWhiteSpace(p.Tracker.GitHub.Repo))
                     {
                         problems.Add($"{where}: tracker.gitHub.owner and tracker.gitHub.repo are required.");
+                    }
+
+                    if (p.Tracker.GitHub.Board is { } board)
+                    {
+                        if (board.Project < 1)
+                        {
+                            problems.Add($"{where}: tracker.gitHub.board.project must be the board number from its URL (.../projects/3).");
+                        }
+
+                        if (string.IsNullOrWhiteSpace(board.StatusField))
+                        {
+                            problems.Add($"{where}: tracker.gitHub.board.statusField is empty.");
+                        }
+
+                        foreach (var key in (board.Columns ?? []).Keys.Where(k => !GitHubBoardOptions.StateKeys.Contains(k, StringComparer.OrdinalIgnoreCase)))
+                        {
+                            problems.Add($"{where}: tracker.gitHub.board.columns has an unknown state '{key}'; use {string.Join(", ", GitHubBoardOptions.StateKeys)}.");
+                        }
                     }
 
                     break;

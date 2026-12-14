@@ -984,6 +984,20 @@ public sealed partial class FactoryEngine
             }
         }
 
+        if (writeTracker && from != to && context.Board is { } board)
+        {
+            // The board only mirrors the labels; a failure is reported and the run goes on.
+            try
+            {
+                await board.SyncAsync(run.WorkItemId, to, cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning("Board {Board}: {Message}", board.Name, ex.Message);
+                _bus.Publish("board", $"{run.RunId}: could not move the card on {board.Name}: {ex.Message}", run.RunId, "warn");
+            }
+        }
+
         if (comment is not null)
         {
             await SafeCommentAsync(run, context, comment, cancellationToken);
