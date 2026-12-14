@@ -290,6 +290,21 @@ harnesses:
 
 The pull request body says `Closes #<ticket>`, so the merge closes the ticket.
 
+### Issues on a GitHub Projects board
+
+SpecSmelter works with issues and labels only. It does not read or write GitHub Projects (boards), and the skills create plain issues too. A board is still a good view of the factory, and it can collect the issues by itself:
+
+1. Open the board, then *⋯ → Workflows → Auto-add to project*.
+2. Choose the repository and a filter, for example `is:issue is:open`, or `is:issue label:ready-for-agent` for approved tickets only.
+3. *Enable* the workflow.
+
+From then on, every new or updated issue that matches the filter lands on the board, including the spec from `to-spec` and the tickets from `to-tickets`. Issues that existed before are not added; add them once by hand (*Add item*, type `#`, pick the repository).
+
+Notes:
+
+- The number of auto-add workflows per board depends on your GitHub plan; on the free plan expect one. One per repository is enough.
+- SpecSmelter does not move cards between status columns; the factory state is in the labels. Group or filter a board view by label to see it. The built-in workflows *Item closed* and *Pull request merged* set the status to *Done* when the work is finished.
+
 ## A token for one repository
 
 `gh auth login` grants the OAuth scope `repo`, which covers every repository of your account. For the factory and for the skills, use a fine-grained personal access token that can only touch the one repository you work on. The examples use the demo repository `your-user/greeter`.
