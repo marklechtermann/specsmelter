@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SpecSmelter</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/logo.svg" alt="" width="34" height="34">
+      <div>
+        <div class="brand-name">SpecSmelter</div>
+        <div class="brand-sub">agentic software factory</div>
+      </div>
+    </div>
+    <div class="factory-state">
+      <span id="state-pill" class="pill pill-muted">connecting</span>
+      <span id="meta" class="meta"></span>
+    </div>
+    <div class="actions">
+      <button id="btn-poll" class="btn" title="Poll the trackers now">Poll now</button>
+      <button id="btn-pause" class="btn" title="Stop taking new tickets">Pause</button>
+      <button id="btn-theme" class="btn btn-icon" title="Toggle light and dark">◐</button>
+    </div>
+  </header>
+
+  <div id="offline" class="banner banner-error" hidden>
+    The factory does not answer. Start it with <code>specsmelter up</code>; this page reconnects on its own.
+  </div>
+
+  <main>
+    <section class="stats">
+      <div class="stat">
+        <div class="stat-label">Slots</div>
+        <div class="stat-value"><span id="slots-used">0</span><span class="stat-of"> / <span id="slots-max">0</span></span></div>
+        <div class="meter"><div id="slots-bar" class="meter-fill"></div></div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Next poll</div>
+        <div class="stat-value" id="next-poll">–</div>
+        <div class="stat-foot" id="last-poll">last poll –</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Merged</div>
+        <div class="stat-value" id="done-count">0</div>
+        <div class="stat-foot">runs finished as done</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Runner</div>
+        <div class="stat-value stat-text" id="runner">–</div>
+        <div class="stat-foot" id="uptime">up –</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Pipeline</h2>
+        <span class="hint">People start work with <span class="tag" id="sig-approved">spec-approved</span> and <span class="tag" id="sig-ready">ready-for-agent</span>. Everything else is the factory's.</span>
+      </div>
+      <div class="pipeline" id="pipeline"></div>
+      <div class="returns" id="returns"></div>
+    </section>
+
+    <section class="card card-attention" id="attention-card" hidden>
+      <div class="card-head">
+        <h2>Needs you</h2>
+        <span class="hint">The factory stopped here and waits for a person. Answer on the ticket, then set the ready signal again.</span>
+      </div>
+      <div id="attention" class="attention-list"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Active runs</h2>
+        <span class="hint" id="active-hint"></span>
+      </div>
+      <div id="active" class="run-grid"></div>
+    </section>
+
+    <div class="two-col">
+      <section class="card">
+        <div class="card-head">
+          <h2>Projects</h2>
+        </div>
+        <div id="projects" class="table-wrap"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Live events</h2>
+          <span class="live-dot" id="live-dot" title="Event stream"></span>
+        </div>
+        <ol id="events" class="events"></ol>
+      </section>
+    </div>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Recent runs</h2>
+      </div>
+      <div id="history" class="table-wrap"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Checks</h2>
+        <span class="hint" id="checks-hint"></span>
+        <button id="btn-checks" class="btn btn-small">Run again</button>
+      </div>
+      <div id="checks" class="checks"></div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span id="footer-version"></span>
+    <span>·</span>
+    <span id="footer-config"></span>
+  </footer>
+
+  <aside id="drawer" class="drawer" aria-hidden="true">
+    <div class="drawer-panel" role="dialog" aria-labelledby="drawer-title">
+      <div class="drawer-head">
+        <div>
+          <div class="drawer-kicker" id="drawer-kicker"></div>
+          <h3 id="drawer-title"></h3>
+        </div>
+        <button class="btn btn-icon" id="drawer-close" title="Close">✕</button>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+    </div>
+  </aside>
+
+  <div id="toast" class="toast" hidden></div>
+</body>
+</html>

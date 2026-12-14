@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>SpecSmelter.Core</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="YamlDotNet" />
+    <PackageReference Include="Microsoft.Data.Sqlite" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Configuration\config.template.yaml" LogicalName="SpecSmelter.Core.config.template.yaml" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="SpecSmelter.Tests" />
+  </ItemGroup>
+</Project>

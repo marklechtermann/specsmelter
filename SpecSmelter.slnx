@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/SpecSmelter.Cli/SpecSmelter.Cli.csproj" />
+    <Project Path="src/SpecSmelter.Core/SpecSmelter.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/SpecSmelter.Tests/SpecSmelter.Tests.csproj" />
+  </Folder>
+</Solution>

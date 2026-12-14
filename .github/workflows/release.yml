@@ -1,0 +1,135 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - run: dotnet build SpecSmelter.slnx --configuration Release
+      - run: dotnet test --solution SpecSmelter.slnx --configuration Release --no-build
+
+  binaries:
+    name: Binary ${{ matrix.rid }}
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { rid: linux-x64, os: ubuntu-latest }
+          - { rid: linux-arm64, os: ubuntu-latest }
+          - { rid: osx-arm64, os: macos-latest }
+          - { rid: win-x64, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Publish single-file binary
+        shell: bash
+        run: >
+          dotnet publish src/SpecSmelter.Cli/SpecSmelter.Cli.csproj
+          --configuration Release
+          --runtime ${{ matrix.rid }}
+          --self-contained true
+          --output publish/${{ matrix.rid }}
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:EnableCompressionInSingleFile=true
+          -p:DebugType=none
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          name="specsmelter-${version}-${{ matrix.rid }}"
+          mkdir -p dist
+          mkdir -p "stage/${name}"
+          cp README.md "stage/${name}/"
+          if [[ "${{ matrix.rid }}" == win-* ]]; then
+            cp publish/${{ matrix.rid }}/specsmelter.exe "stage/${name}/"
+            (cd "stage/${name}" && 7z a "../../dist/${name}.zip" . > /dev/null)
+          else
+            cp publish/${{ matrix.rid }}/specsmelter "stage/${name}/"
+            tar -C "stage/${name}" -czf "dist/${name}.tar.gz" .
+          fi
+          ls -la dist
+
+      - name: Check the binary starts
+        if: matrix.rid != 'linux-arm64'
+        shell: bash
+        run: |
+          exe=publish/${{ matrix.rid }}/specsmelter
+          [[ "${{ matrix.rid }}" == win-* ]] && exe="$exe.exe"
+          "$exe" version
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.rid }}
+          path: dist/*
+
+  tool:
+    name: .NET tool package
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - run: dotnet pack src/SpecSmelter.Cli/SpecSmelter.Cli.csproj --configuration Release --output dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tool
+          path: dist/*.nupkg
+
+  release:
+    name: GitHub release
+    needs: [binaries, tool]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          flags=(--title "SpecSmelter ${GITHUB_REF_NAME}" --generate-notes --verify-tag)
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" dist/* "${flags[@]}"

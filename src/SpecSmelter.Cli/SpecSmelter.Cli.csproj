@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>specsmelter</AssemblyName>
+    <RootNamespace>SpecSmelter.Cli</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <UseAppHost>true</UseAppHost>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+
+    <!-- No IIS web.config in the publish output. -->
+    <IsTransformWebConfigDisabled>true</IsTransformWebConfigDisabled>
+    <!-- The dashboard is served from embedded resources, not from static web assets. -->
+    <StaticWebAssetsEnabled>false</StaticWebAssetsEnabled>
+
+    <!-- dotnet tool package (the Web SDK turns packing off by default) -->
+    <IsPackable>true</IsPackable>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>specsmelter</ToolCommandName>
+    <PackageId>SpecSmelter</PackageId>
+    <PackageTags>agentic;software-factory;orchestrator;t3code;claude;opencode;copilot;azure-devops;github</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Spectre.Console" />
+    <PackageReference Include="Spectre.Console.Cli" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\SpecSmelter.Core\SpecSmelter.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Remove="Web\**" />
+    <None Remove="Web\**" />
+    <EmbeddedResource Include="Web\**" LogicalName="web/%(RecursiveDir)%(Filename)%(Extension)" />
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+</Project>

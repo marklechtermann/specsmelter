@@ -1,0 +1,136 @@
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using SpecSmelter.Core.Checks;
+using SpecSmelter.Core.Configuration;
+using SpecSmelter.Core.Engine;
+using SpecSmelter.Core.Infrastructure;
+using SpecSmelter.Core.Runners;
+using SpecSmelter.Core.Storage;
+
+namespace SpecSmelter.Cli.Daemon;
+
+/// <summary>The daemon: factory loop, HTTP API and dashboard in one process.</summary>
+public static class DaemonHost
+{
+    public static async Task<int> RunAsync(AppPaths paths, FactoryConfig config, bool detached, CancellationToken cancellationToken)
+    {
+        paths.EnsureDirectories();
+
+        // Detached: survive the terminal closing even where setsid was not available.
+        using var hangup = detached && !OperatingSystem.IsWindows()
+            ? PosixSignalRegistration.Create(PosixSignal.SIGHUP, context => context.Cancel = true)
+            : null;
+
+        var token = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(24));
+        var bind = config.Server.Bind;
+        var listenHost = bind is "localhost" ? "127.0.0.1" : bind;
+        var url = $"http://{(listenHost.Contains(':', StringComparison.Ordinal) ? $"[{listenHost}]" : listenHost)}:{config.Server.Port}/";
+
+        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
+        {
+            ContentRootPath = paths.StateDirectory,
+            EnvironmentName = "Production",
+        });
+        builder.WebHost.UseUrls(url);
+        builder.WebHost.ConfigureKestrel(options => options.AddServerHeader = false);
+
+        builder.Logging.ClearProviders();
+        builder.Logging.AddProvider(new FileLoggerProvider(paths.LogFile));
+        if (!detached)
+        {
+            builder.Logging.AddSimpleConsole(o =>
+            {
+                o.SingleLine = true;
+                o.TimestampFormat = "HH:mm:ss ";
+            });
+        }
+
+        builder.Logging.SetMinimumLevel(LogLevel.Information);
+        builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
+        builder.Logging.AddFilter("Microsoft.Hosting", LogLevel.Warning);
+        builder.Logging.AddFilter("System.Net.Http", LogLevel.Warning);
+
+        builder.Services.ConfigureHttpJsonOptions(o =>
+        {
+            o.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
+            o.SerializerOptions.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.CamelCase));
+            o.SerializerOptions.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
+        });
+
+        var processes = ProcessRunner.Instance;
+        var git = new Git(processes);
+        var store = new RunStore(paths.DatabaseFile);
+        var bus = new EventBus();
+        var time = TimeProvider.System;
+        var http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        var credentials = new CredentialProvider(config.Credentials, processes, time);
+        IRunner runner = config.Runner.Kind == RunnerKinds.Headless
+            ? new HeadlessRunner(processes, git)
+            : new T3CodeRunner(config.Runner.T3, processes);
+        var projects = config.Projects.Select(p => ProjectContext.Create(p, config, http, credentials)).ToList();
+
+        builder.Services.AddSingleton(paths);
+        builder.Services.AddSingleton(config);
+        builder.Services.AddSingleton(store);
+        builder.Services.AddSingleton(bus);
+        builder.Services.AddSingleton(time);
+        builder.Services.AddSingleton<IProcessRunner>(processes);
+        builder.Services.AddSingleton<ICredentialProvider>(credentials);
+        builder.Services.AddSingleton(new DaemonState(token, bind));
+        builder.Services.AddSingleton(sp => new FactoryEngine(
+            config,
+            paths,
+            store,
+            runner,
+            new ScriptGate(processes, config.Factory),
+            git,
+            bus,
+            sp.GetRequiredService<ILoggerFactory>().CreateLogger("Factory"),
+            time,
+            projects));
+        builder.Services.AddSingleton<PrerequisiteChecker>();
+        builder.Services.AddSingleton<ChecksCache>();
+        builder.Services.AddHostedService<FactoryWorker>();
+        builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(15));
+
+        await using var app = builder.Build();
+        Api.Map(app);
+
+        var lifetime = app.Lifetime;
+        lifetime.ApplicationStarted.Register(() =>
+        {
+            new DaemonInfo(Environment.ProcessId, url, bind, config.Server.Port, token, Program.StartedAt, AppVersion.Short, paths.ConfigFile).Write(paths);
+            app.Logger.LogInformation("SpecSmelter {Version} listens on {Url} (pid {Pid}).", AppVersion.Short, url, Environment.ProcessId);
+        });
+        lifetime.ApplicationStopping.Register(() =>
+        {
+            DaemonInfo.Delete(paths, Environment.ProcessId);
+            app.Logger.LogInformation("SpecSmelter stops.");
+        });
+
+        try
+        {
+            await app.RunAsync(cancellationToken);
+        }
+        catch (IOException ex)
+        {
+            app.Logger.LogError(ex, "Cannot listen on {Url}", url);
+            return 1;
+        }
+        finally
+        {
+            DaemonInfo.Delete(paths, Environment.ProcessId);
+            http.Dispose();
+        }
+
+        return 0;
+    }
+}
+
+/// <summary>Runs the factory loop for the lifetime of the host.</summary>
+public sealed class FactoryWorker(FactoryEngine engine) : BackgroundService
+{
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) => engine.RunLoopAsync(stoppingToken);
+}

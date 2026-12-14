@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="melt" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd166"/>
+      <stop offset="0.55" stop-color="#ff7a1a"/>
+      <stop offset="1" stop-color="#e2361c"/>
+    </linearGradient>
+    <linearGradient id="pot" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a5361"/>
+      <stop offset="1" stop-color="#262b33"/>
+    </linearGradient>
+  </defs>
+  <path d="M33 4c3 6-4 8-1 14 2 4 6 3 6 3s-1-5 3-8c0 6 5 8 3 14H21c-3-7 3-10 5-14 1 4 4 5 4 5s-3-7 3-14z" fill="url(#melt)"/>
+  <path d="M9 26h46l-5 26c-1 5-5 8-10 8H24c-5 0-9-3-10-8z" fill="url(#pot)"/>
+  <path d="M12 31h40" stroke="#ff7a1a" stroke-width="4" stroke-linecap="round"/>
+  <path d="M22 40h20M25 47h14" stroke="#8b95a5" stroke-width="3" stroke-linecap="round" opacity=".7"/>
+</svg>

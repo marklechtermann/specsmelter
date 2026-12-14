@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # MinVer reads the version from tags
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Restore
+        run: dotnet restore SpecSmelter.slnx
+
+      - name: Build
+        run: dotnet build SpecSmelter.slnx --configuration Release --no-restore
+
+      - name: Test
+        run: dotnet test --solution SpecSmelter.slnx --configuration Release --no-build
+
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: dotnet format SpecSmelter.slnx --verify-no-changes --no-restore
+
+      - name: Check dashboard script
+        if: runner.os == 'Linux'
+        run: node --check src/SpecSmelter.Cli/Web/app.js
+
+      - name: Smoke test the CLI and the daemon
+        if: runner.os == 'Linux'
+        env:
+          SPECSMELTER_CONFIG_DIR: ${{ runner.temp }}/specsmelter/config
+          SPECSMELTER_STATE_DIR: ${{ runner.temp }}/specsmelter/state
+        run: |
+          set -euo pipefail
+          cli=src/SpecSmelter.Cli/bin/Release/net10.0/specsmelter
+          $cli --help
+          $cli version
+          $cli config init
+          $cli config validate
+          $cli up --port 17999
+          curl --fail --silent http://127.0.0.1:17999/api/health
+          curl --fail --silent --output /dev/null http://127.0.0.1:17999/
+          $cli status
+          $cli pause
+          $cli resume
+          $cli down
+          test ! -f "$SPECSMELTER_STATE_DIR/daemon.json"
+
+      - name: Upload daemon log on failure
+        if: failure() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: daemon-log
+          path: ${{ runner.temp }}/specsmelter/state/logs/
+          if-no-files-found: ignore
