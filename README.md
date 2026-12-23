@@ -287,7 +287,7 @@ SpecSmelter is a single executable. Pick one way:
 curl -fsSL https://raw.githubusercontent.com/marklechtermann/specsmelter/main/install.sh | sh
 ```
 
-The script installs the newest release (pre-releases included) to `~/.local/bin`. Set `SPECSMELTER_VERSION=v0.1.0` for a fixed version or `SPECSMELTER_INSTALL_DIR` for another folder.
+On Linux the binary needs glibc 2.34 or newer, for example Ubuntu 22.04, Debian 12 or RHEL 9. The script installs the newest release (pre-releases included) to `~/.local/bin`. Set `SPECSMELTER_VERSION=v0.1.0` for a fixed version or `SPECSMELTER_INSTALL_DIR` for another folder.
 
 **.NET tool.** Each release also carries a `SpecSmelter.<version>.nupkg`:
 
