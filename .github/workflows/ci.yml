@@ -19,12 +19,8 @@ env:
 
 jobs:
   build:
-    name: Build and test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: Build and test
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
@@ -44,15 +40,12 @@ jobs:
         run: dotnet test --solution SpecSmelter.slnx --configuration Release --no-build
 
       - name: Check formatting
-        if: runner.os == 'Linux'
         run: dotnet format SpecSmelter.slnx --verify-no-changes --no-restore
 
       - name: Check dashboard script
-        if: runner.os == 'Linux'
         run: node --check src/SpecSmelter.Cli/Web/app.js
 
       - name: Smoke test the CLI and the daemon
-        if: runner.os == 'Linux'
         env:
           SPECSMELTER_CONFIG_DIR: ${{ runner.temp }}/specsmelter/config
           SPECSMELTER_STATE_DIR: ${{ runner.temp }}/specsmelter/state
@@ -73,7 +66,7 @@ jobs:
           test ! -f "$SPECSMELTER_STATE_DIR/daemon.json"
 
       - name: Upload daemon log on failure
-        if: failure() && runner.os == 'Linux'
+        if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: daemon-log

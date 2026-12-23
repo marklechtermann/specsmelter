@@ -80,4 +80,4 @@ The engine talks to the outside world only through interfaces (`ITracker`, `IGit
 
 ## Releases
 
-Push a tag `vX.Y.Z` (or `vX.Y.Z-suffix` for a pre-release). The release workflow tests, builds single-file binaries for Linux, macOS and Windows, packs the .NET tool and creates the GitHub release with checksums.
+Push a tag `vX.Y.Z` (or `vX.Y.Z-suffix` for a pre-release). The release workflow tests, builds single-file binaries for Linux, macOS and Windows, all on a Linux runner, packs the .NET tool and creates the GitHub release with checksums.

@@ -735,7 +735,7 @@ The engine is tested end to end with in-memory fakes for tracker, git host, runn
 git tag v0.2.0 && git push origin v0.2.0
 ```
 
-CI builds and tests on Linux, Windows and macOS for every push and pull request, checks formatting and smoke-tests `up`, `status` and `down`.
+CI builds and tests on Linux for every push and pull request, checks formatting and smoke-tests `up`, `status` and `down`. The binaries for Windows and macOS are built on Linux too and are not tested on those systems.
 
 ## Limits of this version
 
@@ -745,4 +745,5 @@ CI builds and tests on Linux, Windows and macOS for every push and pull request,
 - The T3 provider id for GitHub Copilot is assumed to be `copilot`; set `harnesses.copilot.t3Provider` to the id in your T3 Code settings.
 - The .NET tool package is attached to releases, not published on nuget.org.
 - The board mirror is written against the documented GraphQL API and covered by tests of its pure parts, but has not run against a live board yet.
+- Linux is the system SpecSmelter is made for and tested on. The Windows and macOS binaries come from the same code, but no automatic test runs there.
 - No license has been chosen yet.

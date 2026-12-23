@@ -31,12 +31,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { rid: linux-x64, os: ubuntu-latest }
-          - { rid: linux-arm64, os: ubuntu-latest }
-          - { rid: osx-arm64, os: macos-latest }
-          - { rid: win-x64, os: windows-latest }
-    runs-on: ${{ matrix.os }}
+        rid: [linux-x64, linux-arm64, osx-arm64, win-x64]
+    runs-on: ubuntu-latest # the .NET SDK builds, and signs for macOS, every platform on Linux
     steps:
       - uses: actions/checkout@v7
         with:
@@ -69,7 +65,7 @@ jobs:
           cp README.md "stage/${name}/"
           if [[ "${{ matrix.rid }}" == win-* ]]; then
             cp publish/${{ matrix.rid }}/specsmelter.exe "stage/${name}/"
-            (cd "stage/${name}" && 7z a "../../dist/${name}.zip" . > /dev/null)
+            (cd "stage/${name}" && zip -q -r "../../dist/${name}.zip" .)
           else
             cp publish/${{ matrix.rid }}/specsmelter "stage/${name}/"
             tar -C "stage/${name}" -czf "dist/${name}.tar.gz" .
@@ -77,12 +73,8 @@ jobs:
           ls -la dist
 
       - name: Check the binary starts
-        if: matrix.rid != 'linux-arm64'
-        shell: bash
-        run: |
-          exe=publish/${{ matrix.rid }}/specsmelter
-          [[ "${{ matrix.rid }}" == win-* ]] && exe="$exe.exe"
-          "$exe" version
+        if: matrix.rid == 'linux-x64'
+        run: publish/linux-x64/specsmelter version
 
       - uses: actions/upload-artifact@v7
         with:
