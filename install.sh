@@ -66,4 +66,4 @@ case ":$PATH:" in
   *":$install_dir:"*) ;;
   *) echo "Add $install_dir to your PATH to run 'specsmelter'." ;;
 esac
-echo "Next: specsmelter config init && specsmelter check"
+echo "Next: run 'specsmelter init' in the repository the factory should work on."

@@ -4,9 +4,9 @@ Guidance for coding agents (and people) working on SpecSmelter itself.
 
 ## What SpecSmelter is for
 
-SpecSmelter is the control unit of an agentic software factory. People decide what to build: they write the spec, cut it into tickets, approve, and merge. Agents do the routine part: implement one ticket in a worktree, make the gates green, fix review findings. SpecSmelter connects the two through the tracker (GitHub Issues or Azure Boards), runs the agents through T3 Code, and hands a reviewed pull request back to people.
+SpecSmelter is the control unit of an agentic software factory. People decide what to build: they write the spec, cut it into tickets, approve, and decide what is merged. Agents do the routine part: implement one ticket in a worktree, make the gates green, fix review findings. SpecSmelter connects the two through the tracker (GitHub Issues or Azure Boards), runs the agents through T3 Code, and hands a reviewed pull request back to people, or merges it when people allowed that and fixed rules pass.
 
-The goal is a factory that a team can trust without watching it: every step is visible on the ticket and in the dashboard, every limit is explicit, and nothing reaches a person's review queue that has not passed the team's own scripts and an independent review.
+The goal is a factory that a team can trust without watching it: every step is visible on the ticket and in the dashboard, every limit is explicit, and nothing reaches a person's review queue that has not passed the team's own scripts and an independent review. It must also be easy to bring into a project: one command on a laptop, the same command on a server.
 
 ## Principles that the code must keep
 
@@ -14,23 +14,28 @@ These are design decisions, not preferences. A change that breaks one of them ne
 
 1. **The orchestrator is deterministic.** No language model decides anything inside SpecSmelter. `FactoryEngine` is a loop over a fixed state machine. Agents only act inside runs that SpecSmelter starts.
 2. **Only SpecSmelter writes factory state.** Labels and tags are set by the engine, through `ITracker.SetStateAsync`, after `StateMachine.EnsureCanMove`. Agents never get tracker or push credentials; briefs tell them so, and SpecSmelter pushes with its own token.
-3. **People own two signals in and receive two signals back.** In: `spec-approved`, `ready-for-agent`. Back: `needs-info`, `needs-human`. Do not add states that need a person without a matching signal and comment.
+3. **People own the signals in and receive two signals back.** In: `spec-approved`, `ready-for-agent`, and for merging `auto-merge` and `do-not-merge`. Back: `needs-info`, `needs-human`. The engine never writes an inbound signal, and checks who set `ready-for-agent` and `auto-merge`. Do not add states that need a person without a matching signal and comment.
 4. **Polling is the source of truth.** Anything event-driven may only shorten the wait, never replace the poll.
 5. **Read, merge, write.** Factory signals replace only factory signals; labels and tags that belong to people are kept (`TrackerText.MergeSignals`, revision checks on Azure Boards).
 6. **Ticket text is untrusted input.** Sanitize it, fence it in briefs, block hidden content at intake. Never build shell commands or file paths from it.
 7. **Two keys before people review.** The script gate (the project's own commands) and a separate review run with fresh context. Agents do not change their own gates (`protectedPaths`).
-8. **People merge.** SpecSmelter publishes pull requests; it never merges, approves or bypasses branch policies.
+8. **People decide what is merged.** SpecSmelter merges a pull request only when the project allows it (`autoMerge.mode: on`, off by default), a person from `authorizedUsers` released it, and every rule in `AutoMergeRules` passes for exactly the merged commit. The rules are plain code; a reviewing agent can only add a reason against a merge. SpecSmelter never approves a pull request and never bypasses branch policies.
 9. **Every run can be resumed.** All run state lives in the run store (`RunRecord`), so `down` and `up`, or a crash, lose nothing. New run state belongs in `RunRecord`, not in memory.
-10. **Explicit budgets.** Parallel runs, run timeout, repair rounds, review rounds, circuit breaker. New loops need a limit.
+10. **Explicit budgets.** Parallel runs, run timeout, repair rounds, review rounds, follow-up rounds, waits for usage limits, branch updates before a merge, circuit breaker. New loops need a limit.
+11. **The project's settings live in the project.** `factory.yaml` is read from the base branch on the remote, never from an agent's branch. Keys that say where files live or where a token is sent belong to the machine config only (`ProjectFile.MachineOnly`). Nothing in the setup may work only on a laptop or only on a server.
 
 ## Architecture
 
 ```text
 src/SpecSmelter.Core/
-  Configuration/   FactoryConfig (YAML model, defaults), ConfigLoader (load, validate), AppPaths (per-OS folders)
-  Domain/          FactoryState, StateMachine (allowed transitions), RunRecord, result files of agents
-  Engine/          FactoryEngine (poll, intake, claim, run, gate, hand over, review, publish, merge),
-                   IntakeCheck, DiffScope, Briefs (agent prompts), ScriptGate, ProjectContext
+  Configuration/   FactoryConfig (YAML model, defaults), ConfigLoader (load, merge, validate), ProjectFile (factory.yaml),
+                   RemoteUrl, AppPaths (per-OS folders)
+  Domain/          FactoryState, StateMachine (allowed transitions), RunRecord, pull request details, result files of agents
+  Engine/          FactoryEngine (poll, intake, claim, run, gate, hand over, review, publish); its partial files:
+                   .Agents (turns, stopping, usage limits), .PullRequests (follow-ups, merge by people),
+                   .AutoMerge, .Projects (changed settings). AutoMergeRules (the decision, pure), IntakeCheck,
+                   DiffScope, Briefs (agent prompts), ScriptGate, FactoryMetrics, ProjectContext
+  Setup/           what `specsmelter init` finds and writes: GateDetector, SetupFiles, MissingClones
   Trackers/        ITracker + IGitHost; GitHub (REST + GraphQL, optional Projects board mirror), Azure Boards and Azure Repos (REST)
   Runners/         IRunner; T3CodeRunner (t3 CLI), HeadlessRunner (agent CLIs directly)
   Infrastructure/  ProcessRunner (no shell), Git, credentials, EventBus (dashboard stream)
@@ -41,7 +46,9 @@ src/SpecSmelter.Cli/
   Daemon/          DaemonHost (ASP.NET Core minimal host), Api (HTTP + SSE), launcher, daemon.json
   Web/             dashboard: index.html, app.css, app.js (embedded resources, no CDN, no build step)
 tests/SpecSmelter.Tests/
-  FactoryEngineTests drive the real engine with fakes (Fakes.cs); CoreTests cover the pure parts.
+  FactoryEngineTests*.cs drive the real engine with fakes (Fakes.cs); CoreTests*.cs cover the pure parts,
+  the adapters with recorded answers, and Git with real repositories.
+deploy/            systemd unit for a server
 ```
 
 The engine talks to the outside world only through interfaces (`ITracker`, `IGitHost`, `IRunner`, `IScriptGate`, `IGit`, `TimeProvider`). Keep it that way: it is what makes the engine testable without network, git or agents.
@@ -62,7 +69,7 @@ The engine talks to the outside world only through interfaces (`ITracker`, `IGit
 - External processes go through `IProcessRunner` with an argument list, never through a shell, except the gate commands, which are the project's own shell lines by design.
 - The dashboard uses plain DOM APIs. Never assign tracker text with `innerHTML`; use `textContent` (the `el()` helper does). No external scripts, fonts or styles: the Content Security Policy allows only the page's own files.
 - The HTTP API reads are open on the bound interface; every action needs the control token. Keep new actions behind the token filter.
-- Secrets never go into logs, run records, comments, briefs or `check` output.
+- Secrets never go into logs, run records, comments, briefs, `check` output, command lines, or the environment of agents and gates (`CredentialOptions.SecretVariables`).
 - Versions come from git tags through MinVer. Do not set version numbers in project files.
 
 ## Writing

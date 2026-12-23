@@ -1,21 +1,24 @@
 # SpecSmelter
 
-SpecSmelter is the control unit of an agentic software factory. People write specs and cut them into tickets. SpecSmelter picks up every ticket that a person marked ready, lets a coding agent implement it in its own git worktree, checks the result with your build and test scripts, has a second agent review it, and hands a pull request back to the people who merge it.
+SpecSmelter is the control unit of an agentic software factory. People write specs and cut them into tickets. SpecSmelter picks up every ticket that a person marked ready, lets a coding agent implement it in its own git worktree, checks the result with your build and test scripts, has a second agent review it, and hands over a pull request. People merge it, or allow SpecSmelter to merge small changes that pass fixed rules.
 
-It runs as a small background service on your machine, works with **GitHub** and **Azure DevOps**, and uses **T3 Code** to run the agents (**Claude Code**, **OpenCode**, **GitHub Copilot CLI**, **Codex**). A dashboard in the browser shows what the factory is doing.
+It runs as a small background service, on your own machine or on a server, with the same setup. It works with **GitHub** and **Azure DevOps**, and uses **T3 Code** to run the agents (**Claude Code**, **OpenCode**, **GitHub Copilot CLI**, **Codex**). A dashboard in the browser shows what the factory is doing.
 
 SpecSmelter supports [Matt Pocock's skills](https://github.com/mattpocock/skills) for the human side: write the spec and cut it into tickets with `to-spec` and `to-tickets`, and the factory's agents follow the `implement` skill. See [Specs with Matt Pocock's skills](#specs-with-matt-pococks-skills).
 
 ![SpecSmelter dashboard](docs/dashboard.png)
 
-> **Status:** initial version (0.1). The engine, CLI, daemon and dashboard are tested; the GitHub and Azure DevOps adapters follow the documented REST APIs but have not yet run against a live project. Start in shadow mode (see [First run](#first-run)).
+> **Status:** initial version (0.1). The engine, CLI, daemon and dashboard are tested; the GitHub and Azure DevOps adapters follow the documented REST APIs but have not yet run against a live project. Start with one small repository.
 
 ## Contents
 
+- [Quick start](#quick-start)
+- [From your machine to a server](#from-your-machine-to-a-server)
 - [The idea](#the-idea)
 - [How the factory works](#how-the-factory-works)
+- [After the pull request is published](#after-the-pull-request-is-published)
+- [Automatic merging](#automatic-merging)
 - [Install](#install)
-- [First run](#first-run)
 - [Commands](#commands)
 - [Configuration](#configuration)
 - [GitHub setup](#github-setup)
@@ -29,16 +32,128 @@ SpecSmelter supports [Matt Pocock's skills](https://github.com/mattpocock/skills
 - [Development](#development)
 - [Limits of this version](#limits-of-this-version)
 
+## Quick start
+
+You need `git`, one agent CLI (for example [Claude Code](https://claude.com/claude-code)) that is logged in, and a repository on GitHub or Azure DevOps.
+
+```bash
+# 1. Install SpecSmelter (Linux and macOS; see Install for Windows and other ways)
+curl -fsSL https://raw.githubusercontent.com/marklechtermann/specsmelter/main/install.sh | sh
+
+# 2. Log in to the tracker, if you are not (Azure DevOps: az login)
+gh auth login
+
+# 3. Set up your repository
+cd ~/git/shop
+specsmelter init
+
+# 4. Read factory.yaml, then commit and push it
+git add factory.yaml && git commit -m "Add SpecSmelter settings" && git push
+
+# 5. Check and start
+specsmelter check
+specsmelter up
+```
+
+`specsmelter up` prints the address of the dashboard. Now give the factory its first ticket:
+
+1. Create an issue for the spec: what should be built and why. Label it `spec-approved`.
+2. Create a sub-issue with one small task and a section "Acceptance criteria". Label it `ready-for-agent`.
+3. Watch it in the dashboard. After a few minutes there is a reviewed pull request, or a question on the ticket.
+
+### What `init` does
+
+`specsmelter init` asks for almost nothing, because the repository already has the answers. You can run it again at any time; it keeps what is there.
+
+| It | How |
+|---|---|
+| finds the project | from the git remote `origin`: GitHub or Azure DevOps, owner, name, base branch |
+| writes `factory.yaml` into the repository | with the build and test commands it finds (.NET, npm, pnpm, yarn, bun, Python, Cargo, Go, Maven, Gradle, Make) and your login as the person who may start work |
+| writes the machine config, if there is none | with the agents that are installed here; [T3 Code](#t3-code-and-the-agents) if you have it, else the agent CLIs directly |
+| adds the project to the machine config | address and folder of your clone |
+| creates the labels on GitHub | after asking, or at once with `--yes` |
+
+It does not commit, push or start anything. If the factory should work on another branch than the default one, name it with `--branch develop`.
+
+### Two files
+
+| File | Holds | Where |
+|---|---|---|
+| `factory.yaml` | everything about the **project**: gates, people, rules for merging | in the repository, on the base branch |
+| `config.yaml` | everything about the **machine**: which agents, how many at once, which repositories | in your user config folder (`specsmelter config path`) |
+
+Because the project settings live in the repository, every machine that runs the factory reads the same ones. SpecSmelter always reads `factory.yaml` from the base branch on the remote, never from an agent's branch, and agents cannot change it. When you merge a change to it, a running factory takes it over within a few minutes. If the file has a mistake, a running factory keeps the old settings and says so; after a restart that project waits until the file is repaired. Other projects go on in both cases.
+
+### Try it without risk
+
+Set `factory.shadowMode: true` in the machine config. SpecSmelter then polls and runs the intake check, and shows in the dashboard what it would do, without claiming anything.
+
+`specsmelter down` stops the factory. Open runs keep their state; after the next `up` SpecSmelter continues where it stopped.
+
+## From your machine to a server
+
+Start on your own machine. When you like what you see, move the factory to a server, so that it works while your laptop sleeps. Nothing about the project changes: the server reads the same `factory.yaml`.
+
+**1. Finish on your machine.** `specsmelter pause` stops new tickets. Wait until `specsmelter status` shows no open runs, then `specsmelter down`. Run records do not move along, so a pull request that is still open would not be followed by the new factory.
+
+> Run only one factory per repository. Two of them would take the same tickets.
+
+**2. Prepare the server.** On any Linux machine with `git`, the agent CLI and the tools your gates call:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/marklechtermann/specsmelter/main/install.sh | sh
+git config --global user.name "Shop Factory"            # agents commit with this name
+git config --global user.email "factory@example.com"
+
+# the token for SpecSmelter, readable only by this user
+mkdir -p ~/.config/specsmelter
+install -m 600 /dev/null ~/.config/specsmelter/env
+echo 'SPECSMELTER_GITHUB_TOKEN=github_pat_...' >> ~/.config/specsmelter/env
+```
+
+[A token for one repository](#a-token-for-one-repository) describes which rights the token needs. For Azure DevOps the variable is `SPECSMELTER_AZDO_PAT`. Log in to the agent CLI once on the server, or put its own key into the same file.
+
+**3. Set up the project** with its address instead of a folder:
+
+```bash
+set -a; . ~/.config/specsmelter/env; set +a
+specsmelter init https://github.com/you/shop
+specsmelter check
+```
+
+SpecSmelter clones the repository itself and finds your `factory.yaml` in it. You can also copy `config.yaml` from your machine: `specsmelter up` clones every project that has a `repository.url` and is missing on the machine.
+
+**4. Run it as a service.** The unit file is in [`deploy/specsmelter.service`](deploy/specsmelter.service):
+
+```bash
+mkdir -p ~/.config/systemd/user
+curl -fsSL -o ~/.config/systemd/user/specsmelter.service \
+  https://raw.githubusercontent.com/marklechtermann/specsmelter/main/deploy/specsmelter.service
+systemctl --user daemon-reload
+systemctl --user enable --now specsmelter
+sudo loginctl enable-linger "$USER"      # keep it running after you log out
+```
+
+A service does not read your shell profile. If the agent or a build tool lives in another folder, add it to `PATH` in the unit file. After a change of `config.yaml`, run `systemctl --user restart specsmelter`.
+
+**5. Open the dashboard** through an SSH tunnel. It stays closed to the network:
+
+```bash
+ssh -L 7878:127.0.0.1:7878 you@server      # then open http://127.0.0.1:7878
+```
+
+To go back, do the same in the other direction. Read the [security model](#security-model) before you put a factory on a server that also does other work.
+
 ## The idea
 
-A software factory has two kinds of work. Thinking work stays with people: what to build, the spec, the cut into tickets, the merge. Routine work goes to agents: implement one well-described ticket, run the tests, fix what the tests or the reviewer find.
+A software factory has two kinds of work. Thinking work stays with people: what to build, the spec, the cut into tickets, what may be merged. Routine work goes to agents: implement one well-described ticket, run the tests, fix what the tests or the reviewer find.
 
 SpecSmelter sits between the two. It is deliberately boring:
 
 - **Deterministic.** No language model decides anything in SpecSmelter. It is a state machine with fixed rules. Agents only work inside the runs it starts.
 - **The tracker is the interface.** People talk to the factory through labels (GitHub) or tags (Azure Boards) and comments. There is no extra tool to learn.
 - **Two signals in, two signals out.** People set `spec-approved` on the spec and `ready-for-agent` on a ticket. The factory answers with `needs-info` (the ticket is not ready) or `needs-human` (an agent is stuck or a limit was hit). Everything in between belongs to the factory.
-- **People merge.** SpecSmelter opens a pull request and publishes it after the review. It never merges.
+- **People decide what is merged.** By default a person merges every pull request. A project can allow [automatic merging](#automatic-merging): then SpecSmelter merges changes that a person released with `auto-merge` and that pass every rule. It never approves a pull request and never bypasses a branch rule.
 - **Agents never get tracker credentials.** Only SpecSmelter reads and writes tickets, pushes branches and opens pull requests.
 
 ## How the factory works
@@ -56,7 +171,8 @@ flowchart LR
     pr --> review{Independent<br/>review}
     review -- changes --> fix[Fix round] --> gate
     review -- approve --> pub[PR published]
-    pub --> merge[A person merges] --> done[Done]
+    pub -- red CI, feedback,<br/>conflict --> follow[Follow-up round] --> gate
+    pub --> merge[A person merges,<br/>or the auto-merge rules pass] --> done[Done]
     repair -. limit .-> nh[needs-human]
     review -. limit .-> nh
 ```
@@ -73,16 +189,18 @@ One poll cycle (every 60 seconds by default):
    - the ticket and spec contain no hidden content (HTML comments, zero-width or direction-changing characters).
 
    A failed check sets `needs-info` and comments which point failed.
-3. **Claim.** The ticket gets `agent-claimed`, the ready signal is removed, and a run record is written. Tickets of the same spec run one after the other; the number of parallel runs is limited (`maxParallelRuns`).
+3. **Claim.** The ticket gets `agent-claimed`, the ready signal is removed, and a run record is written. Tickets of the same spec run one after the other: the next one starts when the pull request of the one before is merged. The number of parallel runs is limited (`maxParallelRuns`).
 4. **Implement.** SpecSmelter writes a brief and starts a T3 Code thread in a new worktree on a new branch (`specsmelter/<ticket>-<slug>-<id>`). The ticket shows `agent-running`. You can watch and steer the thread in T3 Code.
-5. **Questions.** If the agent asks something, or reports that it is blocked, the ticket gets `needs-human` with the question. Answer in the T3 Code thread or as a comment on the ticket; SpecSmelter forwards ticket comments to the agent.
+5. **Questions.** If the agent asks something, or reports that it is blocked, the ticket gets `needs-human` with the question. Answer in the T3 Code thread or as a comment on the ticket; SpecSmelter forwards comments of the people in `authorizedUsers` to the agent. Waiting for an answer does not count against the run timeout.
 6. **Script gate.** When the agent is done, SpecSmelter checks the worktree itself: everything committed, at least one commit, no change to protected paths (CI config, agent config, the gates). Then it runs your gate commands (build, format, tests). Red gates go back to the agent with the log, up to `repairRounds` times.
 7. **Hand over.** SpecSmelter pushes the branch with its own token and opens a draft pull request linked to the ticket (`agent-review`).
-8. **Review.** A second agent with fresh context, ideally a different model family, reviews the diff against the spec and acceptance criteria and writes findings to the pull request. Blocking findings go back to the implementer as a fix round, up to `reviewRounds` times.
-9. **Publish.** After an approving review, the pull request leaves draft (`pr-published`). Your branch policies and reviewers decide the merge.
+8. **Review.** A second agent with fresh context, ideally a different model family, reviews the diff against the spec and acceptance criteria and writes findings to the pull request. It also checks the proof that the implementer names for every acceptance criterion, and what earlier reviews said. Blocking findings go back to the implementer as a fix round, up to `reviewRounds` times. Small findings are only posted. An approval counts for exactly the reviewed commit.
+9. **Publish.** After an approving review, the pull request leaves draft (`pr-published`). SpecSmelter keeps an eye on it; see [below](#after-the-pull-request-is-published). Your branch policies and reviewers have the last word on the merge.
 10. **Done.** When the pull request is merged, the run ends and the factory labels are removed. The headless runner deletes its worktrees; T3 Code keeps its threads as the record of the run. A closed pull request goes to `needs-human`.
 
-Guard rails: a run that exceeds `runTimeoutMinutes` goes to `needs-human`. After `failuresBeforePause` failed runs in a row, the project's lane pauses until you resume it (circuit breaker). Setting `ready-for-agent` again on a ticket in `needs-human` or `needs-info` starts a fresh run.
+Agents often notice things outside their ticket. They leave them alone and name them; SpecSmelter posts them as a comment on the ticket, and you decide whether they become a ticket.
+
+Guard rails: a run that exceeds `runTimeoutMinutes` is stopped and goes to `needs-human`. When an agent reaches its usage limit, the run waits and tries again every `usageLimitWaitMinutes`; that is not counted as a failure. When SpecSmelter or the machine restarts during a run, the agent continues in the same worktree. After `failuresBeforePause` failed runs in a row, the project's lane pauses until you resume it (circuit breaker). Setting `ready-for-agent` again on a ticket in `needs-human` or `needs-info` starts a fresh run.
 
 ### States and signals
 
@@ -92,13 +210,72 @@ Guard rails: a run that exceeds `runTimeoutMinutes` goes to `needs-human`. After
 | Claimed | `agent-claimed` | Intake passed; workspace being prepared. |
 | Running | `agent-running` | Agent implements, repairs or fixes; gates run. |
 | Review | `agent-review` | Draft pull request open; independent review running. |
-| Published | `pr-published` | Pull request ready for people. |
+| Published | `pr-published` | Pull request ready to merge; SpecSmelter follows it. |
 | Done | none | Merged. |
 | NeedsInfo | `needs-info` | The ticket is not ready; see the comment. |
 | NeedsHuman | `needs-human` | Agent stuck, limit hit or a decision needed. |
 | Cancelled | none | Stopped by a person or superseded. |
 
+People can set two more labels or tags. SpecSmelter reads them and never sets them:
+
+| Signal | On | Meaning |
+|---|---|---|
+| `auto-merge` | spec or ticket | May be merged automatically when every rule passes. On a spec it covers all its tickets. |
+| `do-not-merge` | spec, ticket or pull request | Never merge this automatically. |
+
 All names are configurable under `signals:`. The allowed transitions are fixed in [`StateMachine.cs`](src/SpecSmelter.Core/Domain/StateMachine.cs).
+
+## After the pull request is published
+
+A published pull request is often not finished yet: CI fails, a reviewer asks for a change, or another merge causes a conflict. SpecSmelter gives such work back to the agent, which already knows the change:
+
+| What happens | What SpecSmelter does |
+|---|---|
+| A CI check fails | Waits until all checks have ended, then sends the names and logs of the failed ones. |
+| A person requests changes or comments on the code | Waits until there is no new comment for three minutes, then sends them all at once. |
+| A comment in the conversation starts with `/agent` | Sends it. Other comments in the conversation stay between people. |
+| The pull request conflicts with the base branch | Lets the agent merge the base branch and resolve the conflict. |
+| A person pushes to the branch | Stays out of it from then on. |
+
+Only people in `authorizedUsers` reach the agent this way. Every follow-up goes through the gates and a new review. After `pullRequestRounds` follow-ups (default 3, `0` switches them off) the ticket goes to `needs-human`.
+
+## Automatic merging
+
+By default people merge. A project can let SpecSmelter merge small, well-tested changes. Whether it may do so is decided by fixed rules, not by a language model.
+
+```yaml
+# factory.yaml
+autoMerge:
+  mode: shadow      # off (default), shadow or on
+```
+
+**Start with `shadow`.** SpecSmelter then writes on every pull request whether it would merge it, and why not, but merges nothing. `specsmelter stats` counts how often the rules passed, and how often people then sent the change back or closed it. When that number stayed at zero for about 20 pull requests, switch to `on`.
+
+These rules always apply:
+
+1. A person from `authorizedUsers` released the change: they set `auto-merge` on the ticket or on its spec. SpecSmelter reads from the history who set it. Nobody set `do-not-merge`, and the ticket still belongs to the same spec.
+2. The script gate and the independent review are green for exactly the commit that is merged.
+3. CI is green on that commit, at least one check really ran, and every check that ran on an earlier commit ran again. A repository without CI gets no automatic merges. If your workflows skip draft pull requests, let them also run on `ready_for_review`.
+4. The change was tested together with the current base branch, and the base branch is not red. If the base branch moved on, SpecSmelter merges it into the branch and tests again first.
+5. No review thread is open, and nobody requested changes. No review of this change asked for a person.
+6. The branch rules of GitHub or Azure DevOps allow it. If they ask for an approval by a person, the pull request waits for it.
+
+These are yours to set:
+
+| Setting | Default | |
+|---|---|---|
+| `maxChangedLines` | `300` | Added plus deleted lines. |
+| `maxFixRounds` | `1` | How often the agent may have needed a correction. |
+| `sensitivePaths` | dependencies, project files, migrations, auth, Dockerfiles | A change here needs a person. Your list replaces the built-in one. `protectedPaths` always count as well. |
+| `testPaths`, `allowDeletedTests` | usual test folders, `false` | Deleting a test needs a person. |
+| `requireDifferentReviewModel` | `true` | The review ran on another model. Set a `model` for both agents. |
+| `method` | `squash` | `squash`, `merge` or `rebase`. |
+
+If a rule says no, the pull request waits for a person, and one comment names the reasons. Without `auto-merge` on the ticket or spec there is no comment; that is the normal case.
+
+SpecSmelter merges one pull request of a project at a time and then watches CI on the base branch. If the base branch turns red, automatic merging switches itself off for the project and tells you on the ticket. Repair the branch, then switch it on again with `specsmelter resume --project <name>`.
+
+GitHub merge queues are not supported.
 
 ## Install
 
@@ -130,40 +307,28 @@ ln -s ~/.local/share/specsmelter/specsmelter ~/.local/bin/specsmelter
 What the factory needs on the machine (`specsmelter check` tests all of it):
 
 - `git`
-- [T3 Code](https://t3.codes) with its service running, for the default runner
 - the agent CLIs you use: [Claude Code](https://claude.com/claude-code), [OpenCode](https://opencode.ai), [GitHub Copilot CLI](https://github.com/github/copilot-cli), Codex
+- [T3 Code](https://t3.codes) with its service running, if you use the `t3` runner
 - the tools your gates call, for example the .NET SDK
 - `gh` (GitHub) or `az` (Azure DevOps) if you want SpecSmelter to borrow their login
-- a local clone of every target repository
-
-## First run
-
-```bash
-specsmelter config init     # writes the config file to your user config folder
-specsmelter config edit     # add a project (see below), set agent models
-specsmelter check           # tools, logins, clones, T3 Code, port
-specsmelter up              # starts in the background and prints the dashboard URL
-specsmelter open            # opens the dashboard
-```
-
-For the first days, set `factory.shadowMode: true`. SpecSmelter then polls and runs the intake check, and reports in the dashboard what it would do, without claiming anything. When that looks right, switch shadow mode off, label one small ticket `ready-for-agent` and watch it in the dashboard and in T3 Code.
-
-`specsmelter down` stops the factory. Open runs keep their state in the run store; after the next `up` SpecSmelter continues where it stopped, and T3 Code threads keep running in the meantime.
+- a git identity (`user.name`, `user.email`), because agents commit
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `specsmelter up [--port N] [--foreground]` | Start the factory in the background (or in this terminal with `--foreground`) and serve the dashboard. Creates a default config if none exists. |
+| `specsmelter init [PATH or URL] [--user LOGIN] [--branch NAME] [--yes]` | Set up a repository: `factory.yaml`, machine config, labels. Safe to run again. |
+| `specsmelter up [--port N] [--foreground]` | Start the factory in the background (or in this terminal with `--foreground`) and serve the dashboard. Clones projects that are missing on this machine and have a `repository.url`. |
 | `specsmelter down [--force] [--timeout S]` | Stop the factory. |
 | `specsmelter status [--json]` | Factory state, projects, open runs, questions waiting for people. |
-| `specsmelter check [--json]` | Check tools, logins, clones, T3 Code, models, port. Exit code 1 if something required fails. |
+| `specsmelter check [--json]` | Check tools, logins, access to the repository, labels, clones, gates, T3 Code, models, port. Exit code 1 if something required fails. |
 | `specsmelter open [--no-browser]` | Open the dashboard (alias: `dashboard`). |
 | `specsmelter runs [--all] [--json]` | Open runs, or recent runs with `--all`. |
 | `specsmelter show <run> [--json]` | One run with its full event history and log files. |
+| `specsmelter stats [--days N] [--json]` | Merge rate, reviews, times, cost and how the auto-merge rules did, per project. |
 | `specsmelter poll` | Poll the trackers now. |
 | `specsmelter pause` / `resume` | Stop or restart taking new tickets. Runs in flight continue. |
-| `specsmelter resume --project <name>` | Resume a lane after the circuit breaker paused it. |
+| `specsmelter resume --project <name>` | Resume a project after the circuit breaker paused it, or after automatic merging switched itself off. |
 | `specsmelter cancel <run> [--reason TEXT]` | Cancel a run and remove its factory labels. |
 | `specsmelter logs [-n N] [-f]` | Show or follow the factory log. |
 | `specsmelter config init\|path\|show\|edit\|validate` | Manage the config file. `path` lists every folder SpecSmelter uses. |
@@ -173,7 +338,9 @@ Every command takes `-c|--config <file>` to use another config file.
 
 ## Configuration
 
-SpecSmelter keeps its config in the user config folder of your system and its state (run store, logs, run files) in the user state folder:
+Project settings belong into `factory.yaml` in the repository; `specsmelter init` writes it. This section describes the machine config and all keys.
+
+SpecSmelter keeps the machine config in the user config folder of your system and its state (run store, logs, run files) in the user state folder:
 
 | System | Config file | State |
 |---|---|---|
@@ -181,9 +348,20 @@ SpecSmelter keeps its config in the user config folder of your system and its st
 | Windows | `%APPDATA%\SpecSmelter\config.yaml` | `%LOCALAPPDATA%\SpecSmelter\` |
 | macOS | `~/Library/Application Support/SpecSmelter/config.yaml` | `~/Library/Application Support/SpecSmelter/state/` |
 
-Overrides: `SPECSMELTER_CONFIG` (config file), `SPECSMELTER_CONFIG_DIR`, `SPECSMELTER_STATE_DIR`, or `--config` on the command line. `specsmelter config init` writes a commented template; `specsmelter config show` prints the effective config with all defaults.
+Overrides: `SPECSMELTER_CONFIG` (config file), `SPECSMELTER_CONFIG_DIR`, `SPECSMELTER_STATE_DIR`, or `--config` on the command line. `specsmelter config show` prints the effective config: the machine config, the `factory.yaml` of each repository and all defaults.
 
-A complete example with one GitHub and one Azure DevOps project:
+**How the two files work together.** An entry under `projects:` in the machine config needs only the repository:
+
+```yaml
+projects:
+  - repository:
+      url: https://github.com/you/shop.git   # where to clone from, if the folder is missing
+      localPath: ~/git/shop                  # without it, SpecSmelter keeps its own clone
+```
+
+`factory.yaml` holds the rest, with the same keys as a project entry (`gates`, `authorizedUsers`, `autoMerge`, `agents`, ...) at the top level. A key that the machine config sets wins over the same key in `factory.yaml`; a list replaces the whole list. Owner, name and base branch come from the git remote if no file names them. `enabled`, `repository.localPath`, `repository.url`, `repository.remote` and the API addresses can only be set in the machine config, so a repository cannot send your token to another server. The same goes for owner, name and project if they are not those of the git remote, for example when the tickets live in another repository. An empty key sets nothing. If a project names only a part of an agent, the rest comes from the machine config.
+
+A complete machine config that sets everything itself, with one GitHub and one Azure DevOps project:
 
 ```yaml
 server:
@@ -197,6 +375,9 @@ factory:
   gateTimeoutMinutes: 20
   repairRounds: 2        # red gate -> back to the agent, at most this often
   reviewRounds: 3        # review with blocking findings -> fix round
+  pullRequestRounds: 3   # red CI, feedback or conflict after publishing; 0 = off
+  usageLimitWaitMinutes: 30  # an agent at its usage limit: wait this long, then try again
+  usageLimitRetries: 20      # after this many tries in a row, ask a person
   failuresBeforePause: 3 # circuit breaker per project
   shadowMode: false
   branchPrefix: specsmelter/
@@ -204,7 +385,7 @@ factory:
   cleanupWorktrees: true
 
 runner:
-  kind: t3               # t3 (default) or headless
+  kind: t3               # t3 or headless
   t3:
     executable: t3
 
@@ -286,7 +467,7 @@ harnesses:
 - **Tickets:** sub-issues of the spec (GitHub's sub-issue feature), or issues whose body names the parent, for example `## Parent` followed by `#12`, `Parent: #12` or `Part of #12`.
 - **Order:** GitHub issue dependencies ("blocked by"), or `Blocked by #3, #4` in the body.
 - **Acceptance criteria:** a section with that title in the issue body.
-- **Token:** a fine-grained token on the target repositories with *Issues: read and write*, *Pull requests: read and write*, *Contents: read and write*, or the login of `gh`. GitHub creates missing labels the first time SpecSmelter sets them. The optional board mirror needs board access on top; see [below](#optional-a-github-projects-board).
+- **Token:** a fine-grained token on the target repositories with *Issues: read and write*, *Pull requests: read and write*, *Contents: read and write*, *Actions: read* and *Commit statuses: read*, or the login of `gh`. `specsmelter init` creates the labels. The optional board mirror needs board access on top; see [below](#optional-a-github-projects-board).
 
 The pull request body says `Closes #<ticket>`, so the merge closes the ticket.
 
@@ -361,8 +542,12 @@ Tips: the built-in board workflows *Item closed* and *Pull request merged* also 
 | Repository access | *Only select repositories* → `your-user/greeter` |
 | Issues | Read and write (specs, tickets, labels, sub-issues, comments) |
 | Pull requests | Read and write (SpecSmelter opens and publishes pull requests) |
-| Contents | Read and write (SpecSmelter pushes branches); Read-only if you only use the skills |
+| Contents | Read and write (SpecSmelter pushes branches and, if you allow it, merges); Read-only if you only use the skills |
+| Actions | Read-only (CI results and logs for follow-ups and automatic merging) |
+| Commit statuses | Read-only (results of CI systems outside GitHub Actions) |
 | Metadata | Read-only (set automatically) |
+
+Fine-grained tokens cannot read the checks of other apps, for example CircleCI or SonarCloud. On a pull request SpecSmelter then relies on GitHub's own summary: a red check of such an app keeps the pull request waiting, but the agent does not get its log. On the base branch SpecSmelter does not notice it. The login of `gh` has neither limit.
 
 Leave everything else on *No access*. With this token, `gh` and SpecSmelter cannot read or change your other repositories or your account.
 
@@ -434,14 +619,16 @@ npx skills@latest add mattpocock/skills -a claude-code -a opencode \
 - **Tickets:** work items of `taskType` (default `Task`) with the spec as parent.
 - **Order:** predecessor links. A ticket whose predecessors are not done waits.
 - **Acceptance criteria:** the Acceptance Criteria field of the work item or a section in the description.
-- **Token:** a PAT with *Work Items: read and write* and *Code: read and write*, or `az login` (SpecSmelter asks `az` for an Entra token).
+- **Token:** a PAT with *Work Items: read and write*, *Code: read and write* and *Build: read*, or `az login` (SpecSmelter asks `az` for an Entra token).
 - **Repository:** Azure Repos in the same project (`repository.kind: azure-repos`), or a GitHub repository.
+
+- **CI:** the build and status policies of the base branch, and statuses on the pull request. Automatic merging needs at least one of them.
 
 Tags are written read-merge-write with a revision check, so a parallel edit by a person is not overwritten. Commits carry `AB#<id>`, which links them to the work item.
 
 ## T3 Code and the agents
 
-With the default `t3` runner, every agent run is a T3 Code thread:
+`specsmelter init` chooses the runner by what is installed; change it under `runner.kind`. With the `t3` runner, every agent run is a T3 Code thread:
 
 ```text
 t3 thread start <repo> - --title "<project> #12 <title>" --worktree origin/main \
@@ -450,7 +637,9 @@ t3 thread start <repo> - --title "<project> #12 <title>" --worktree origin/main 
 
 T3 Code creates the worktree, runs the agent and keeps the thread. You see every run in T3 Code, can read along, answer questions and steer. SpecSmelter follows the thread with `t3 thread show --json` and sends follow-ups (gate logs, review findings, answers from the ticket) with `t3 thread send`. Each repository must be a T3 Code project; SpecSmelter registers it with `t3 project add` if needed (`runner.t3.autoAddProjects`).
 
-The `headless` runner is a fallback without T3 Code: SpecSmelter creates the worktrees itself and starts the agent CLI directly (`claude -p`, `opencode run`, `copilot -p`, `codex exec`). Follow-ups start a new process in the same worktree.
+T3 Code cannot be told from outside to stop a thread. If you cancel a run or it times out, SpecSmelter asks you on the ticket to stop the thread, and keeps its run slot occupied until it ends.
+
+The `headless` runner works without T3 Code: SpecSmelter creates the worktrees itself and starts the agent CLI directly (`claude -p`, `opencode run`, `copilot -p`, `codex exec`). Follow-ups start a new process in the same worktree, also after a restart. With Claude Code it also reports tokens and cost, which `specsmelter stats` shows; the other agents and T3 Code report none.
 
 ## The agent contract
 
@@ -463,17 +652,20 @@ The brief tells the agent the rules and the ticket. Ticket and spec text are tre
 - writes `.specsmelter/result.json` when it is done or blocked:
 
 ```json
-{ "status": "done", "summary": "Added GET /hello ...", "blockedReason": null, "questions": [], "testsAdded": ["HelloTests.Greets"] }
+{ "status": "done", "summary": "Added GET /hello ...", "blockedReason": null, "questions": [], "testsAdded": ["HelloTests.Greets"],
+  "criteria": [ { "criterion": "GET /hello returns 200", "proof": "HelloTests.Greets" } ],
+  "discoveries": ["The retry in Client.cs never stops."] }
 ```
 
 The reviewer writes `.specsmelter/review.json`:
 
 ```json
 { "verdict": "changes", "summary": "...",
-  "findings": [ { "severity": "major", "file": "src/Hello.cs", "line": 12, "message": "...", "source": "acceptance criterion 2" } ] }
+  "findings": [ { "severity": "major", "file": "src/Hello.cs", "line": 12, "message": "...", "source": "acceptance criterion 2" } ],
+  "needsPerson": null, "discoveries": [] }
 ```
 
-`blocker` and `major` findings block; `minor` and `nit` are posted on the pull request only. `.specsmelter/` is excluded from git in every worktree. If the repository has `.agents/skills/implement/SKILL.md` (or the paths you configure), the brief tells the agent to follow it.
+`blocker` and `major` findings block; `minor` and `nit` are posted on the pull request only. `criteria` names the proof for each acceptance criterion; it is in the pull request, and the reviewer checks it. `discoveries` are problems outside the ticket. With `needsPerson` the reviewer says why a person should look before the merge; it can only stop an automatic merge, never cause one. `.specsmelter/` is excluded from git in every worktree. If the repository has `.agents/skills/implement/SKILL.md` (or the paths you configure), the brief tells the agent to follow it.
 
 ## Dashboard and API
 
@@ -488,6 +680,7 @@ The same data is available as JSON:
 | `GET /api/runs?scope=open` / `?limit=50` | Open or recent runs. |
 | `GET /api/runs/{id}` | One run with events and file list. |
 | `GET /api/runs/{id}/files/{name}` | A brief or gate log of the run. |
+| `GET /api/metrics?days=30` | The numbers behind `specsmelter stats`. |
 | `GET /api/checks?refresh=true` | Prerequisite checks. |
 | `GET /api/config` | Effective config as YAML. |
 | `GET /api/events` | Server-sent events. |
@@ -500,13 +693,16 @@ The control token is created at every start and stored in `daemon.json` in the s
 An agent that writes code and runs it is powerful. SpecSmelter limits what can go wrong, but it does not replace isolation:
 
 - **Run it on a machine or account set up for it.** Agents and gates execute code from the agent's branch. With the headless runner, the `claude` harness runs with `--dangerously-skip-permissions`. A VM, a container host or a separate user account keeps your personal files and credentials out of reach.
-- **Agents have no tracker or push credentials.** SpecSmelter pushes with its own token, passed per command (`http.extraHeader`), never written into git config.
+- **Agents get no tracker or push credentials.** SpecSmelter pushes with its own token. Git gets it for one command through the environment, so it is neither in a config file nor in the process list, and git hooks are off for that command. The variables that hold SpecSmelter's tokens are removed from the environment of agents and gates.
+- **This is no wall between accounts.** Agents and gates run under the same account as SpecSmelter. A program that looks for them can read the files of that account, such as `~/.config/specsmelter/env` or the login of `gh`. So run the factory under an account of its own, without your personal logins, and give its token rights on the target repositories only.
 - **Ticket text is untrusted.** Hidden content blocks intake; the text is cleaned and fenced in the brief.
-- **Only listed people can start the factory** (`authorizedUsers`). Leave it empty only on repositories where everyone with label rights is trusted; `check` warns.
+- **Only listed people can start the factory, answer agents and release merges** (`authorizedUsers`). `autoMerge.mode: on` does not start without this list. Leave it empty only on repositories where everyone with label rights is trusted; `check` warns.
+- **Who can merge to the base branch controls the gates.** `factory.yaml` names commands that run on the factory's machine. Protect the base branch, and let the factory work only on repositories whose maintainers you trust with that machine.
 - **Agents do not change their own gates.** Changes to protected paths stop the run before anything is pushed.
-- **Two keys before a person looks:** the script gate and an independent review. People merge.
+- **Two keys before a person looks:** the script gate and an independent review.
+- **Merging needs a person's word.** People merge, or release a change for [automatic merging](#automatic-merging). SpecSmelter merges exactly the tested commit, never approves a pull request and never bypasses a branch rule.
 - **The dashboard binds to loopback.** Actions need the control token; requests must name a loopback host (against DNS rebinding); a strict Content Security Policy applies. On a network bind, other machines get a read-only dashboard.
-- **Budgets:** parallel runs, run timeout, repair and review rounds, circuit breaker.
+- **Budgets:** parallel runs, run timeout, repair, review and follow-up rounds, waits for usage limits, circuit breaker.
 
 ## Development
 
@@ -522,7 +718,8 @@ Layout:
 ```text
 src/SpecSmelter.Core/        engine, state machine, trackers, runners, gates, run store (no UI)
   Domain/                    states, transitions, run record, result files
-  Engine/                    FactoryEngine (the loop), intake check, briefs, script gate
+  Engine/                    FactoryEngine (the loop), intake check, briefs, script gate, merge rules, metrics
+  Setup/                     what `specsmelter init` finds and writes
   Trackers/                  GitHub Issues + pull requests, Azure Boards + Azure Repos
   Runners/                   T3 Code runner, headless runner
   Checks/                    prerequisite checks behind `specsmelter check`
@@ -530,7 +727,7 @@ src/SpecSmelter.Cli/         Spectre.Console CLI, daemon host, HTTP API, embedde
 tests/SpecSmelter.Tests/     xUnit v3; FactoryEngineTests drive the real engine with fakes
 ```
 
-The engine is tested end to end with in-memory fakes for tracker, git host, runner, git and gate: ready to done, intake failures, repair and review rounds, questions and answers, timeouts, slot limits, circuit breaker, cancel, restart.
+The engine is tested end to end with in-memory fakes for tracker, git host, runner, git and gate: ready to done, intake failures, repair, review and follow-up rounds, automatic merging, questions and answers, timeouts, usage limits, slot limits, circuit breaker, cancel, restart. Git itself is tested against real repositories.
 
 **Versioning and releases.** [MinVer](https://github.com/adamralph/minver) derives the version from git tags (`v1.2.3`). Pushing a tag `v*` runs the release workflow: tests, self-contained single-file binaries for linux-x64, linux-arm64, osx-arm64 and win-x64, the .NET tool package, checksums, and a GitHub release. Tags with a suffix (`v0.2.0-beta.1`) become pre-releases.
 
@@ -542,9 +739,9 @@ CI builds and tests on Linux, Windows and macOS for every push and pull request,
 
 ## Limits of this version
 
-- The GitHub and Azure DevOps adapters are written against the documented REST APIs and covered by unit tests of their pure parts, but have not run against a live project yet. Use shadow mode first.
+- The GitHub and Azure DevOps adapters are written against the documented REST APIs and covered by unit tests of their pure parts, but have not run against a live project yet.
 - Polling only; webhooks are not used.
-- One machine. The runner interface is ready for isolated backends (containers, pods), none is implemented.
+- One factory per repository, on one machine. Run records do not move between machines. The runner interface is ready for isolated backends (containers, pods), none is implemented.
 - The T3 provider id for GitHub Copilot is assumed to be `copilot`; set `harnesses.copilot.t3Provider` to the id in your T3 Code settings.
 - The .NET tool package is attached to releases, not published on nuget.org.
 - The board mirror is written against the documented GraphQL API and covered by tests of its pure parts, but has not run against a live board yet.
