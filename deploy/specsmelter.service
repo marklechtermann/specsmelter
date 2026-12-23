@@ -1,0 +1,28 @@
+# systemd user service for SpecSmelter on a server. Install it with:
+#
+#   mkdir -p ~/.config/systemd/user
+#   cp specsmelter.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now specsmelter
+#   sudo loginctl enable-linger "$USER"      # keep it running after you log out
+#
+# Tokens go into ~/.config/specsmelter/env (chmod 600), one NAME=value per line.
+
+[Unit]
+Description=SpecSmelter, the control unit of an agentic software factory
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/specsmelter up --foreground
+EnvironmentFile=-%h/.config/specsmelter/env
+# A service does not read your shell profile. Add the folders of your agents and build tools.
+Environment=PATH=%h/.local/bin:%h/.dotnet:%h/.dotnet/tools:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

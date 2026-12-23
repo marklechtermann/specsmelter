@@ -23,6 +23,10 @@ public static class Program
                 return ex is CommandAppException ? 2 : 1;
             });
 
+            config.AddCommand<InitCommand>("init")
+                .WithDescription("Set up a repository for the factory: settings file, config entry, labels.")
+                .WithExample("init")
+                .WithExample("init", "https://github.com/you/shop");
             config.AddCommand<UpCommand>("up")
                 .WithDescription("Start the factory in the background and serve the dashboard.")
                 .WithExample("up")
@@ -39,6 +43,8 @@ public static class Program
                 .WithDescription("Open the dashboard in the browser.");
             config.AddCommand<RunsCommand>("runs")
                 .WithDescription("List open runs (or recent ones with --all).");
+            config.AddCommand<StatsCommand>("stats")
+                .WithDescription("Show how well the factory works: merge rate, reviews, times, cost.");
             config.AddCommand<ShowCommand>("show")
                 .WithDescription("Show one run with its event history.")
                 .WithExample("show", "r261214-170233-a3f9");
@@ -47,7 +53,7 @@ public static class Program
             config.AddCommand<PauseCommand>("pause")
                 .WithDescription("Stop taking new tickets. Runs in flight continue.");
             config.AddCommand<ResumeCommand>("resume")
-                .WithDescription("Take new tickets again, or resume one project's lane after the circuit breaker.");
+                .WithDescription("Take new tickets again, or resume one project after the circuit breaker or after automatic merging switched itself off.");
             config.AddCommand<CancelCommand>("cancel")
                 .WithDescription("Cancel a run and clear its factory labels.");
             config.AddCommand<LogsCommand>("logs")

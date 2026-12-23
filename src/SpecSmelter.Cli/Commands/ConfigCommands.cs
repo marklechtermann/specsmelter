@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using SpecSmelter.Core.Configuration;
+using SpecSmelter.Core.Infrastructure;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
@@ -34,7 +35,7 @@ public sealed class ConfigInitCommand : Command<ConfigInitCommand.Settings>
 
         ConfigLoader.EnsureExists(paths);
         AnsiConsole.MarkupLine($"{Cli.Ok} Wrote [bold]{Markup.Escape(paths.ConfigFile)}[/]");
-        AnsiConsole.MarkupLine("   Add your projects, then run [bold]specsmelter check[/].");
+        AnsiConsole.MarkupLine("   Add a project with [bold]specsmelter init[/] in its repository.");
         return 0;
     }
 }
@@ -63,20 +64,20 @@ public sealed class ConfigPathCommand : Command<ConfigSettings>
     }
 }
 
-public sealed class ConfigShowCommand : Command<ConfigSettings>
+public sealed class ConfigShowCommand : AsyncCommand<ConfigSettings>
 {
-    public override int Execute(CommandContext context, ConfigSettings settings, CancellationToken cancellationToken)
+    public override async Task<int> ExecuteAsync(CommandContext context, ConfigSettings settings, CancellationToken cancellationToken)
     {
         var paths = settings.Paths();
         if (!File.Exists(paths.ConfigFile))
         {
-            AnsiConsole.MarkupLine($"{Cli.Warn} No config at {Markup.Escape(paths.ConfigFile)}. Create one with [bold]specsmelter config init[/].");
+            AnsiConsole.MarkupLine($"{Cli.Warn} No config at {Markup.Escape(paths.ConfigFile)}. Create one with [bold]specsmelter init[/] in your repository.");
             return 1;
         }
 
         try
         {
-            var config = ConfigLoader.Load(paths.ConfigFile);
+            var config = await ConfigLoader.LoadAsync(paths, new GitProjectFiles(new Git(ProcessRunner.Instance)), cancellationToken);
             Console.Write(ConfigLoader.Serialize(config));
             return 0;
         }
@@ -88,9 +89,9 @@ public sealed class ConfigShowCommand : Command<ConfigSettings>
     }
 }
 
-public sealed class ConfigValidateCommand : Command<ConfigSettings>
+public sealed class ConfigValidateCommand : AsyncCommand<ConfigSettings>
 {
-    public override int Execute(CommandContext context, ConfigSettings settings, CancellationToken cancellationToken)
+    public override async Task<int> ExecuteAsync(CommandContext context, ConfigSettings settings, CancellationToken cancellationToken)
     {
         var paths = settings.Paths();
         if (!File.Exists(paths.ConfigFile))
@@ -99,8 +100,8 @@ public sealed class ConfigValidateCommand : Command<ConfigSettings>
             return 1;
         }
 
-        var config = Cli.LoadConfig(paths);
-        if (config is null)
+        var config = await Cli.LoadConfigAsync(paths, cancellationToken);
+        if (config is null || config.Projects.Any(p => p.SettingsError is not null))
         {
             return 1;
         }
@@ -110,9 +111,9 @@ public sealed class ConfigValidateCommand : Command<ConfigSettings>
     }
 }
 
-public sealed class ConfigEditCommand : Command<ConfigSettings>
+public sealed class ConfigEditCommand : AsyncCommand<ConfigSettings>
 {
-    public override int Execute(CommandContext context, ConfigSettings settings, CancellationToken cancellationToken)
+    public override async Task<int> ExecuteAsync(CommandContext context, ConfigSettings settings, CancellationToken cancellationToken)
     {
         var paths = settings.Paths();
         ConfigLoader.EnsureExists(paths);
@@ -121,7 +122,10 @@ public sealed class ConfigEditCommand : Command<ConfigSettings>
         try
         {
             using var process = Process.Start(new ProcessStartInfo(editor) { ArgumentList = { paths.ConfigFile }, UseShellExecute = false });
-            process?.WaitForExit();
+            if (process is not null)
+            {
+                await process.WaitForExitAsync(cancellationToken);
+            }
         }
         catch (Win32Exception)
         {
@@ -129,7 +133,7 @@ public sealed class ConfigEditCommand : Command<ConfigSettings>
             return 1;
         }
 
-        var config = Cli.LoadConfig(paths);
+        var config = await Cli.LoadConfigAsync(paths, cancellationToken);
         if (config is null)
         {
             return 1;

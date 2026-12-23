@@ -23,6 +23,15 @@ public interface ITracker
 
     /// <summary>Comments created after <paramref name="since"/>, oldest first.</summary>
     Task<IReadOnlyList<TrackerComment>> GetCommentsAsync(string id, DateTimeOffset since, CancellationToken cancellationToken);
+
+    /// <summary>Who put a signal on the item most recently, or null when the history does not tell.</summary>
+    Task<string?> FindSignalSetterAsync(string id, string signal, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// The signals that do not exist in the tracker yet. With <paramref name="create"/> they are
+    /// created, so people can pick them. Trackers with free tags have none missing.
+    /// </summary>
+    Task<IReadOnlyList<string>> MissingSignalsAsync(bool create, CancellationToken cancellationToken);
 }
 
 /// <summary>The git host adapter: push target and pull requests on GitHub or Azure Repos.</summary>
@@ -42,6 +51,27 @@ public interface IGitHost
     Task<PullRequestStatus> GetPullRequestStatusAsync(PullRequestInfo pullRequest, CancellationToken cancellationToken);
 
     Task CommentOnPullRequestAsync(PullRequestInfo pullRequest, string markdown, CancellationToken cancellationToken);
+
+    /// <summary>Checks, feedback, conflicts and rules of the pull request, as they are now.</summary>
+    Task<PullRequestDetails> GetPullRequestAsync(PullRequestInfo pullRequest, CancellationToken cancellationToken);
+
+    /// <summary>The CI checks of one commit on a branch, for example the tip of the base branch.</summary>
+    Task<IReadOnlyList<CheckInfo>> GetCommitChecksAsync(string branch, string commit, CancellationToken cancellationToken);
+
+    /// <summary>The end of a failed check's log, or null when the host does not give one.</summary>
+    Task<string?> GetCheckLogAsync(CheckInfo check, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Merges the pull request if its newest commit is still <paramref name="commit"/>. The rules of
+    /// the host apply; this never approves and never bypasses a policy.
+    /// </summary>
+    Task<MergeOutcome> MergePullRequestAsync(PullRequestInfo pullRequest, string commit, string method, CancellationToken cancellationToken);
+
+    /// <summary>Checks that the token reaches the repository. Returns a description or throws.</summary>
+    Task<string> VerifyAsync(CancellationToken cancellationToken);
+
+    /// <summary>The login the token belongs to, in the form that <c>authorizedUsers</c> takes.</summary>
+    Task<string?> CurrentUserAsync(CancellationToken cancellationToken);
 }
 
 /// <summary>

@@ -132,7 +132,7 @@ public sealed class AzureBoardsTracker : ITracker
             Description = description,
             Parent = parent,
             Predecessors = predecessors,
-            ReadySetBy = await FindReadySetterAsync(id, cancellationToken),
+            ReadySetBy = await FindSignalSetterAsync(id, _signals.Ready, cancellationToken),
         };
     }
 
@@ -194,26 +194,36 @@ public sealed class AzureBoardsTracker : ITracker
         return all;
     }
 
-    private async Task<string?> FindReadySetterAsync(string id, CancellationToken cancellationToken)
+    /// <summary>Azure Boards creates tags when they are used; nothing has to exist before.</summary>
+    public Task<IReadOnlyList<string>> MissingSignalsAsync(bool create, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<string>>([]);
+
+    public async Task<string?> FindSignalSetterAsync(string id, string signal, CancellationToken cancellationToken)
     {
-        var result = await _rest.SendAsync(HttpMethod.Get, $"{_projectApi}/wit/workItems/{id}/updates?$top=200&api-version={ApiVersion}", null, cancellationToken, allowNotFound: true);
         string? setter = null;
-        foreach (var update in result?["value"].Items() ?? [])
+        for (var page = 0; page < 10; page++)
         {
-            var tags = update["fields"]?["System.Tags"];
-            if (tags is null)
+            var result = await _rest.SendAsync(HttpMethod.Get, $"{_projectApi}/wit/workItems/{id}/updates?$top=200&$skip={page * 200}&api-version={ApiVersion}", null, cancellationToken, allowNotFound: true);
+            var updates = (result?["value"]).Items().ToList();
+            foreach (var update in updates)
             {
-                continue;
+                var tags = update["fields"]?["System.Tags"];
+                if (tags is null)
+                {
+                    continue;
+                }
+
+                var before = TrackerText.SplitAzureTags(tags.Str("oldValue"));
+                var after = TrackerText.SplitAzureTags(tags.Str("newValue"));
+                if (after.Contains(signal, StringComparer.OrdinalIgnoreCase) && !before.Contains(signal, StringComparer.OrdinalIgnoreCase))
+                {
+                    var by = update["revisedBy"];
+                    setter = by.Str("uniqueName") is { Length: > 0 } unique ? unique : by.Str("displayName");
+                }
             }
 
-            var before = TrackerText.SplitAzureTags(tags.Str("oldValue"));
-            var after = TrackerText.SplitAzureTags(tags.Str("newValue"));
-            var added = after.Any(t => string.Equals(t, _signals.Ready, StringComparison.OrdinalIgnoreCase))
-                && !before.Any(t => string.Equals(t, _signals.Ready, StringComparison.OrdinalIgnoreCase));
-            if (added)
+            if (updates.Count < 200)
             {
-                var by = update["revisedBy"];
-                setter = by.Str("uniqueName") is { Length: > 0 } unique ? unique : by.Str("displayName");
+                break;
             }
         }
 
@@ -251,10 +261,20 @@ public sealed class AzureBoardsTracker : ITracker
 public sealed class AzureReposHost : IGitHost
 {
     private const string ApiVersion = "7.1";
+    private const string PolicyApiVersion = "7.1-preview.1";
+
+    // Fixed ids of the built-in branch policies.
+    private const string BuildPolicy = "0609b952-1397-4640-95ec-e00a01b2c241";
+    private const string StatusPolicy = "cbdc66da-9728-4af8-aada-9a5a32e4a226";
+    private const string ReviewerCountPolicy = "fa4e907d-c16b-4a4c-9dfa-4906e5d171dd";
+    private const string RequiredReviewersPolicy = "fd2167ab-b0be-447a-8ec8-39368250530e";
+
     private readonly RestClient _rest;
     private readonly ICredentialProvider _credentials;
+    private readonly string _projectApi;
     private readonly string _repoApi;
     private readonly string _webBase;
+    private readonly string _organization;
 
     public AzureReposHost(string repository, AzureBoardsOptions options, HttpClient http, ICredentialProvider credentials)
     {
@@ -263,7 +283,9 @@ public sealed class AzureReposHost : IGitHost
         var org = options.OrganizationUrl.TrimEnd('/');
         var project = Uri.EscapeDataString(options.Project);
         var repo = Uri.EscapeDataString(repository);
-        _repoApi = $"{org}/{project}/_apis/git/repositories/{repo}";
+        _organization = org;
+        _projectApi = $"{org}/{project}/_apis";
+        _repoApi = $"{_projectApi}/git/repositories/{repo}";
         _webBase = $"{org}/{project}/_git/{repo}";
         PushUrl = _webBase;
     }
@@ -330,6 +352,230 @@ public sealed class AzureReposHost : IGitHost
         };
         await _rest.SendAsync(HttpMethod.Post, $"{_repoApi}/pullrequests/{pullRequest.Number}/threads?api-version={ApiVersion}", body, cancellationToken);
     }
+
+    public async Task<PullRequestDetails> GetPullRequestAsync(PullRequestInfo pullRequest, CancellationToken cancellationToken)
+    {
+        var prApi = $"{_repoApi}/pullrequests/{pullRequest.Number}";
+        var pr = await _rest.SendAsync(HttpMethod.Get, $"{prApi}?api-version={ApiVersion}", null, cancellationToken, allowNotFound: true);
+        var details = ParsePullRequest(pr);
+        if (details.Status is not (PullRequestStatus.Open or PullRequestStatus.Draft))
+        {
+            return details;
+        }
+
+        var labels = await _rest.SendAsync(HttpMethod.Get, $"{prApi}/labels?api-version={ApiVersion}", null, cancellationToken, allowNotFound: true);
+        var threads = await _rest.SendAsync(HttpMethod.Get, $"{prApi}/threads?api-version={ApiVersion}", null, cancellationToken);
+        var statuses = await _rest.SendAsync(HttpMethod.Get, $"{prApi}/statuses?api-version={ApiVersion}", null, cancellationToken, allowNotFound: true);
+        var iterations = await _rest.SendAsync(HttpMethod.Get, $"{prApi}/iterations?api-version={ApiVersion}", null, cancellationToken, allowNotFound: true);
+        var artifact = $"vstfs:///CodeReview/CodeReviewId/{pr?["repository"]?["project"].Str("id")}/{pullRequest.Number}";
+        var policies = await _rest.SendAsync(HttpMethod.Get, $"{_projectApi}/policy/evaluations?artifactId={Uri.EscapeDataString(artifact)}&api-version={PolicyApiVersion}", null, cancellationToken);
+
+        var (feedback, open) = ParseThreads(threads);
+        var (checks, approvalMissing) = ParsePolicies(policies);
+        checks.AddRange(ParseStatuses(statuses, iterations, details.HeadCommit));
+        return details with
+        {
+            Labels = (labels?["value"]).Items().Where(l => l["active"] is null || l.Bool("active")).Select(l => l.Str("name")).ToList(),
+            Feedback = feedback,
+            OpenThreads = open,
+            Checks = checks,
+            ApprovalMissing = approvalMissing,
+        };
+    }
+
+    /// <summary>Status, commits, conflicts and votes. Public for tests, like the other parsers here.</summary>
+    public static PullRequestDetails ParsePullRequest(JsonNode? pr) => pr is null
+        ? new PullRequestDetails { Status = PullRequestStatus.Unknown }
+        : new PullRequestDetails
+        {
+            Status = pr.Str("status") switch
+            {
+                "completed" => PullRequestStatus.Merged,
+                "abandoned" => PullRequestStatus.Closed,
+                "active" => pr.Bool("isDraft") ? PullRequestStatus.Draft : PullRequestStatus.Open,
+                _ => PullRequestStatus.Unknown,
+            },
+            HeadCommit = pr["lastMergeSourceCommit"].Str("commitId"),
+            MergeCommit = pr["lastMergeCommit"].StrOrNull("commitId"),
+            HasConflicts = pr.Str("mergeStatus") switch { "conflicts" => true, "succeeded" => false, _ => null },
+
+            // -5 is "waiting for the author", -10 is "rejected".
+            ChangesRequestedBy = pr["reviewers"].Items().Where(r => r.Int("vote") < 0).Select(Person).ToList(),
+        };
+
+    public static (List<PullRequestFeedback> Feedback, int Open) ParseThreads(JsonNode? threads)
+    {
+        var feedback = new List<PullRequestFeedback>();
+        var open = 0;
+        foreach (var thread in (threads?["value"]).Items().Where(t => !t.Bool("isDeleted")))
+        {
+            var comments = thread["comments"].Items()
+                .Where(c => c.Str("commentType") != "system" && !c.Bool("isDeleted") && !TrackerText.IsFactoryComment(c.Str("content")))
+                .ToList();
+            if (comments.Count == 0 || thread.Str("status") is not ("active" or "pending"))
+            {
+                continue;
+            }
+
+            open++;
+            var file = thread["threadContext"].StrOrNull("filePath")?.TrimStart('/');
+            var line = thread["threadContext"]?["rightFileStart"].Int("line");
+            feedback.AddRange(comments.Select(c => new PullRequestFeedback(
+                Person(c["author"]),
+                TrackerText.HtmlToText(c.Str("content")),
+                c.Time("publishedDate"),
+                file is null ? FeedbackKind.Comment : FeedbackKind.ReviewComment,
+                file,
+                line is > 0 ? line : null)));
+        }
+
+        return (feedback.OrderBy(f => f.CreatedAt).ToList(), open);
+    }
+
+    /// <summary>Build and status policies are the CI checks; a reviewer policy says whether an approval is missing.</summary>
+    public static (List<CheckInfo> Checks, bool ApprovalMissing) ParsePolicies(JsonNode? evaluations)
+    {
+        var checks = new List<CheckInfo>();
+        var approvalMissing = false;
+        foreach (var policy in (evaluations?["value"]).Items())
+        {
+            var configuration = policy["configuration"];
+            if (configuration.Bool("isDeleted") || !configuration.Bool("isEnabled") || policy.Str("status") == "notApplicable")
+            {
+                continue;
+            }
+
+            var type = configuration?["type"].Str("id") ?? "";
+            if (type is BuildPolicy or StatusPolicy || configuration?["type"].Str("displayName") == "Status")
+            {
+                var settings = configuration?["settings"];
+                var name = settings.StrOrNull("displayName") ?? settings.StrOrNull("defaultDisplayName") ?? settings.StrOrNull("statusName") ?? configuration?["type"].Str("displayName") ?? "policy";
+                var build = policy["context"].Int("buildId");
+                checks.Add(new CheckInfo(build > 0 ? $"build:{build}" : "policy:" + policy.Str("evaluationId"), name, policy.Str("status") switch
+                {
+                    "approved" => CheckState.Passed,
+                    "rejected" => CheckState.Failed,
+                    "broken" => CheckState.Stopped,
+                    _ => CheckState.Pending,
+                }));
+            }
+            else if (type is ReviewerCountPolicy or RequiredReviewersPolicy)
+            {
+                approvalMissing |= configuration.Bool("isBlocking") && policy.Str("status") != "approved";
+            }
+        }
+
+        return (checks, approvalMissing);
+    }
+
+    /// <summary>
+    /// The newest status per name counts, and only if it is about the newest commit. An older one says
+    /// that the check exists and has to report again, so it is pending.
+    /// </summary>
+    public static IReadOnlyList<CheckInfo> ParseStatuses(JsonNode? statuses, JsonNode? iterations, string headCommit)
+    {
+        var current = (iterations?["value"]).Items().LastOrDefault(i => string.Equals(i["sourceRefCommit"].Str("commitId"), headCommit, StringComparison.OrdinalIgnoreCase));
+        return (statuses?["value"]).Items()
+            .GroupBy(s => $"{s["context"].Str("genre")}/{s["context"].Str("name")}".TrimStart('/'))
+            .Select(g => (Name: g.Key, Latest: g.OrderByDescending(s => s.Int("id")).First()))
+            .Where(s => s.Latest.Str("state") is not ("notApplicable" or "notSet"))
+            .Select(s => new CheckInfo($"status:{s.Latest.Int("id")}", s.Name, !IsCurrent(s.Latest) ? CheckState.Pending : s.Latest.Str("state") switch
+            {
+                "succeeded" or "partiallySucceeded" => CheckState.Passed,
+                "failed" or "error" => CheckState.Failed,
+                _ => CheckState.Pending,
+            }, s.Latest.StrOrNull("targetUrl"), s.Latest.StrOrNull("description")))
+            .ToList();
+
+        // A status without an iteration belongs to the whole pull request; then its time decides.
+        bool IsCurrent(JsonNode status) => current is not null
+            && (status.Int("iterationId") is > 0 and var iteration ? iteration == current.Int("id") : status.Time("creationDate") >= current.Time("createdDate"));
+    }
+
+    public async Task<IReadOnlyList<CheckInfo>> GetCommitChecksAsync(string branch, string commit, CancellationToken cancellationToken)
+    {
+        var repo = await _rest.SendAsync(HttpMethod.Get, $"{_repoApi}?api-version={ApiVersion}", null, cancellationToken);
+        var url = $"{_projectApi}/build/builds?repositoryId={repo.Str("id")}&repositoryType=TfsGit&branchName={Uri.EscapeDataString("refs/heads/" + branch)}&queryOrder=queueTimeDescending&$top=100&api-version={ApiVersion}";
+        var builds = await _rest.SendAsync(HttpMethod.Get, url, null, cancellationToken);
+        return (builds?["value"]).Items()
+            .Where(b => string.Equals(b.Str("sourceVersion"), commit, StringComparison.OrdinalIgnoreCase))
+            .GroupBy(b => b["definition"].Int("id"))
+            .Select(g => g.OrderByDescending(b => b.Int("id")).First())
+            .Select(b => new CheckInfo(
+                $"build:{b.Int("id")}",
+                b["definition"].Str("name"),
+                b.Str("status") != "completed" ? CheckState.Pending : b.Str("result") switch
+                {
+                    "succeeded" => CheckState.Passed,
+                    "canceled" => CheckState.Stopped,
+                    _ => CheckState.Failed,
+                },
+                b["_links"]?["web"].StrOrNull("href")))
+            .ToList();
+    }
+
+    public async Task<string?> GetCheckLogAsync(CheckInfo check, CancellationToken cancellationToken)
+    {
+        var parts = check.Id.Split(':', 2);
+        if (parts[0] != "build")
+        {
+            return check.Summary;
+        }
+
+        var timeline = await _rest.SendAsync(HttpMethod.Get, $"{_projectApi}/build/builds/{parts[1]}/timeline?api-version={ApiVersion}", null, cancellationToken, allowNotFound: true);
+        var failed = (timeline?["records"]).Items().FirstOrDefault(r => r.Str("type") == "Task" && r.Str("result") == "failed" && r["log"].Int("id") > 0);
+        if (failed is null)
+        {
+            return check.Summary;
+        }
+
+        var log = await _rest.SendAsync(HttpMethod.Get, $"{_projectApi}/build/builds/{parts[1]}/logs/{failed["log"].Int("id")}?api-version={ApiVersion}", null, cancellationToken, allowNotFound: true);
+        var lines = (log?["value"]).Items().Select(l => l.ToString());
+        return $"{failed.Str("name")}\n{string.Join('\n', lines)}";
+    }
+
+    public async Task<MergeOutcome> MergePullRequestAsync(PullRequestInfo pullRequest, string commit, string method, CancellationToken cancellationToken)
+    {
+        // Azure Repos refuses the completion when lastMergeSourceCommit is not the newest commit.
+        // bypassPolicy stays false: the branch policies decide.
+        var body = new JsonObject
+        {
+            ["status"] = "completed",
+            ["lastMergeSourceCommit"] = new JsonObject { ["commitId"] = commit },
+            ["completionOptions"] = new JsonObject
+            {
+                ["mergeStrategy"] = method switch { "merge" => "noFastForward", "rebase" => "rebase", _ => "squash" },
+                ["bypassPolicy"] = false,
+                ["deleteSourceBranch"] = false,
+                ["transitionWorkItems"] = true,
+            },
+        };
+        var (status, answer, _) = await _rest.SendRawAsync(new HttpMethod("PATCH"), $"{_repoApi}/pullrequests/{pullRequest.Number}?api-version={ApiVersion}", body, cancellationToken, throwOnError: false);
+        if ((int)status >= 300)
+        {
+            return new MergeOutcome(Merged: false, Accepted: false, $"{(int)status} {answer.StrOrNull("message") ?? "no reason given"}");
+        }
+
+        // The server completes in the background; the next poll sees the result.
+        return new MergeOutcome(Merged: answer.Str("status") == "completed", Accepted: true);
+    }
+
+    public async Task<string?> CurrentUserAsync(CancellationToken cancellationToken)
+    {
+        var data = await _rest.SendAsync(HttpMethod.Get, $"{_organization}/_apis/connectionData?api-version=7.1-preview.1", null, cancellationToken);
+        return data?["authenticatedUser"]?["properties"]?["Account"].StrOrNull("$value");
+    }
+
+    public async Task<string> VerifyAsync(CancellationToken cancellationToken)
+    {
+        var repo = await _rest.SendAsync(HttpMethod.Get, $"{_repoApi}?api-version={ApiVersion}", null, cancellationToken, allowNotFound: true);
+        return repo.Str("id").Length > 0
+            ? $"{repo.Str("name")} reachable"
+            : throw new TrackerException($"Azure Repos does not show {_webBase} to this token. Check the name and the token's 'Code' permission.");
+    }
+
+    private static string Person(JsonNode? identity) =>
+        identity.Str("uniqueName") is { Length: > 0 } unique ? unique : identity.Str("displayName");
 
     private PullRequestInfo ToInfo(JsonNode pr, string branch)
     {

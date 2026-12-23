@@ -33,6 +33,12 @@ public enum RunPhase
     Fixing,
     Publishing,
     WaitingForMerge,
+
+    /// <summary>The agent's usage limit is reached; the run goes on by itself.</summary>
+    WaitingForLimit,
+
+    /// <summary>The implementer works on red CI, feedback or a conflict after publishing.</summary>
+    FollowingUp,
     Finished,
 }
 

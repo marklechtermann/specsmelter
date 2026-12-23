@@ -60,15 +60,16 @@ public sealed class StatusCommand : AsyncCommand<JsonSettings>
 
         if (status.Projects.Count == 0)
         {
-            AnsiConsole.MarkupLine($"{Cli.Warn} No projects configured. Add one in [grey]{Markup.Escape(status.ConfigFile)}[/].");
+            AnsiConsole.MarkupLine($"{Cli.Warn} No projects yet. Run [bold]specsmelter init[/] in your repository.");
         }
         else
         {
             var projects = new Table().Border(TableBorder.Rounded).BorderStyle(new Style(Color.Grey)).Title("[bold]Projects[/]");
-            projects.AddColumns("Project", "Tracker", "Repository", "Agents", "Ready", "Health");
+            projects.AddColumns("Project", "Tracker", "Repository", "Agents", "Merge", "Ready", "Health");
             foreach (var p in status.Projects)
             {
                 var health = p.LastError is not null ? $"[red]{Markup.Escape(Short(p.LastError, 60))}[/]"
+                    : p.SettingsProblem is not null ? $"[yellow]old settings: {Markup.Escape(Short(p.SettingsProblem, 60))}[/]"
                     : p.LanePaused ? "[yellow]lane paused[/]"
                     : !p.Enabled ? "[grey]disabled[/]"
                     : $"[green]ok[/] [grey]{Cli.Ago(p.LastPollAt)}[/]";
@@ -77,6 +78,7 @@ public sealed class StatusCommand : AsyncCommand<JsonSettings>
                     $"{Markup.Escape(p.Tracker)}\n[grey]{Markup.Escape(p.TrackerTarget)}[/]",
                     $"{Markup.Escape(p.Repository)}\n[grey]{Markup.Escape(p.BaseBranch)}[/]",
                     $"{Markup.Escape(p.Implement.Harness)} [grey]→ review[/] {Markup.Escape(p.Review.Harness)}",
+                    p.AutoMergeOff is not null ? $"[yellow]switched off[/]\n[grey]{Markup.Escape(Short(p.AutoMergeOff, 60))}[/]" : p.AutoMerge switch { "on" => "automatic", "shadow" => "people [grey](shadow)[/]", _ => "people" },
                     p.ReadyCount.ToString(System.Globalization.CultureInfo.InvariantCulture),
                     health);
             }
@@ -108,7 +110,7 @@ public sealed class CheckCommand : AsyncCommand<JsonSettings>
         Core.Configuration.FactoryConfig config;
         try
         {
-            config = Core.Configuration.ConfigLoader.Load(paths.ConfigFile);
+            config = await Core.Configuration.ConfigLoader.LoadAsync(paths, new Core.Infrastructure.GitProjectFiles(new Core.Infrastructure.Git(Core.Infrastructure.ProcessRunner.Instance)), cancellationToken);
         }
         catch (Core.Configuration.ConfigException ex)
         {

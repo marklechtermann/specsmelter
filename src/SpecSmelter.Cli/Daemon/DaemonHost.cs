@@ -67,8 +67,11 @@ public static class DaemonHost
         var http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
         var credentials = new CredentialProvider(config.Credentials, processes, time);
         IRunner runner = config.Runner.Kind == RunnerKinds.Headless
-            ? new HeadlessRunner(processes, git)
+            ? new HeadlessRunner(processes, git, config.Credentials.SecretVariables)
             : new T3CodeRunner(config.Runner.T3, processes);
+        var updates = File.Exists(paths.ConfigFile)
+            ? new ProjectUpdates(await File.ReadAllTextAsync(paths.ConfigFile, cancellationToken), paths, new GitProjectFiles(git), http, credentials)
+            : null;
         var projects = config.Projects.Select(p => ProjectContext.Create(p, config, http, credentials)).ToList();
 
         builder.Services.AddSingleton(paths);
@@ -84,12 +87,13 @@ public static class DaemonHost
             paths,
             store,
             runner,
-            new ScriptGate(processes, config.Factory),
+            new ScriptGate(processes, config.Factory, config.Credentials.SecretVariables),
             git,
             bus,
             sp.GetRequiredService<ILoggerFactory>().CreateLogger("Factory"),
             time,
-            projects));
+            projects,
+            updates));
         builder.Services.AddSingleton(new PrerequisiteChecker(processes, credentials, http));
         builder.Services.AddSingleton<ChecksCache>();
         builder.Services.AddHostedService<FactoryWorker>();

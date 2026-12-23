@@ -1,0 +1,179 @@
+using System.Text;
+using System.Text.RegularExpressions;
+using SpecSmelter.Core.Configuration;
+using YamlDotNet.RepresentationModel;
+
+namespace SpecSmelter.Core.Setup;
+
+/// <summary>Writes the two files a project needs: <c>factory.yaml</c> in the repository, and its entry in the machine config.</summary>
+public static partial class SetupFiles
+{
+    /// <summary>A commented <c>factory.yaml</c> with what was found about the project.</summary>
+    public static string FactoryYaml(IReadOnlyList<GateOptions> gates, string? user, bool azure, string? branch = null)
+    {
+        var b = new StringBuilder();
+        b.AppendLine("# Settings of this repository for SpecSmelter (https://github.com/marklechtermann/specsmelter).");
+        b.AppendLine("# Every factory that works on this repository reads this file from the base branch,");
+        b.AppendLine("# on a laptop as on a server. Agents cannot change it. No secrets belong in here.");
+        b.AppendLine();
+        b.AppendLine("# People who may start the factory, answer agents and release automatic merges.");
+        b.AppendLine($"authorizedUsers: [{(user is null ? "" : Quote(user))}]" + (user is null ? "   # add yourself; an empty list means everybody with access" : ""));
+        b.AppendLine("# People to mention when the factory needs a person.");
+        b.AppendLine($"notify: [{(user is null ? "" : Quote(user))}]");
+        b.AppendLine();
+        b.AppendLine("# The script gate: these commands must succeed before a review starts. Each run works in");
+        b.AppendLine("# a fresh worktree, so install packages first. Put your strictest checks here.");
+        if (gates.Count == 0)
+        {
+            b.AppendLine("gates: []");
+            b.AppendLine("#  - name: test");
+            b.AppendLine("#    run: make test");
+        }
+        else
+        {
+            b.AppendLine("gates:");
+            foreach (var gate in gates)
+            {
+                b.AppendLine($"  - name: {Quote(gate.Name)}");
+                b.AppendLine($"    run: {Quote(gate.Run)}");
+            }
+        }
+
+        b.AppendLine();
+        b.AppendLine("# Merging without a person. off: people merge. shadow: SpecSmelter only reports what it would");
+        b.AppendLine("# do. on: it merges when a person set the auto-merge signal and every rule passes.");
+        b.AppendLine("autoMerge:");
+        b.AppendLine("  mode: off");
+        b.AppendLine("  # maxChangedLines: 300");
+        b.AppendLine("  # sensitivePaths always need a person. A list here replaces the built-in one");
+        b.AppendLine("  # (dependencies, project files, migrations, auth, Dockerfiles).");
+        b.AppendLine();
+        if (branch is not null)
+        {
+            b.AppendLine("repository:");
+            b.AppendLine($"  baseBranch: {Quote(branch)}");
+        }
+        else
+        {
+            b.AppendLine("# Only if the default branch of the remote is not the one to work on:");
+            b.AppendLine("# repository:");
+            b.AppendLine("#   baseBranch: develop");
+        }
+
+        if (azure)
+        {
+            b.AppendLine();
+            b.AppendLine("# tracker:");
+            b.AppendLine("#   azureDevOps:");
+            b.AppendLine("#     areaPath: Toolkit\\Factory      # poll only this area");
+            b.AppendLine("#     taskType: Task                 # work item type of a ticket");
+            b.AppendLine("#     inProgressState: In Progress   # board state when a run starts");
+        }
+
+        return b.ToString().ReplaceLineEndings("\n");
+    }
+
+    /// <summary>A new machine config: the commented template with the tools of this machine filled in.</summary>
+    public static string MachineConfig(string runner, string implement, string review)
+    {
+        var text = ConfigLoader.Template();
+        text = KindRegex().Replace(text, $"  kind: {runner}", 1);
+        text = HarnessRegex("implement").Replace(text, $"${{before}}{implement}", 1);
+        return HarnessRegex("review").Replace(text, $"${{before}}{review}", 1);
+
+        static Regex HarnessRegex(string role) => new($@"(?<before>^  {role}:\n    harness: )\S+", RegexOptions.Multiline | RegexOptions.CultureInvariant);
+    }
+
+    /// <summary>
+    /// Adds a project to the machine config without touching anything else in the text. Returns null
+    /// when the file is written in a way that cannot be extended safely; then a person adds the entry.
+    /// </summary>
+    public static string? AddProject(string yaml, string url, string? localPath, string? branch = null)
+    {
+        var text = yaml.ReplaceLineEndings("\n");
+        var root = ProjectFile.LoadMapping(text, "config");
+        var key = root.Children.Keys.OfType<YamlScalarNode>().FirstOrDefault(k => k.Value == "projects");
+        string added;
+        if (key is null)
+        {
+            added = text.TrimEnd('\n') + (text.Trim().Length > 0 ? "\n\n" : "") + "projects:\n" + Entry(url, localPath, 2, branch);
+        }
+        else
+        {
+            var lines = text.Split('\n').ToList();
+            var line = (int)key.Start.Line - 1;
+            var indent = 2;
+            if (root.Children[key] is YamlSequenceNode { Children.Count: > 0 } sequence)
+            {
+                if (sequence.Style == YamlDotNet.Core.Events.SequenceStyle.Flow)
+                {
+                    return null;
+                }
+
+                indent = (int)sequence.Start.Column - 1;
+            }
+            else
+            {
+                lines[line] = EmptyListRegex().Replace(lines[line], "projects:");
+            }
+
+            lines.Insert(line + 1, Entry(url, localPath, indent, branch).TrimEnd('\n'));
+            added = string.Join('\n', lines);
+        }
+
+        return IsOnlyAnAddition(text, added) ? added : null;
+    }
+
+    /// <summary>The entry as text, also shown to people who have to add it by hand.</summary>
+    /// <param name="localPath">The clone to use; without one SpecSmelter makes its own.</param>
+    /// <param name="branch">The branch to work on, if it is not the default branch of the remote.</param>
+    public static string Entry(string url, string? localPath, int indent, string? branch = null)
+    {
+        var pad = new string(' ', indent);
+        return $"{pad}- repository:\n{pad}    url: {Quote(url)}\n" + (localPath is null ? "" : $"{pad}    localPath: {Quote(localPath)}\n")
+            + (branch is null ? "" : $"{pad}    baseBranch: {Quote(branch)}\n");
+    }
+
+    /// <summary>Writes a path below the home directory with <c>~</c>, so the config works for another user on another machine.</summary>
+    public static string Portable(string path, string? home = null)
+    {
+        home ??= Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var relative = Path.GetRelativePath(home, path);
+        return home.Length == 0 || relative == "." || relative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(relative)
+            ? path
+            : "~/" + relative.Replace('\\', '/');
+    }
+
+    private static bool IsOnlyAnAddition(string before, string after)
+    {
+        try
+        {
+            var old = ConfigLoader.Parse(before);
+            var changed = ConfigLoader.Parse(after);
+            if (changed.Projects.Count != old.Projects.Count + 1)
+            {
+                return false;
+            }
+
+            changed.Projects.RemoveAt(0);
+            return ConfigLoader.Serialize(old) == ConfigLoader.Serialize(changed);
+        }
+        catch (ConfigException)
+        {
+            return false;
+        }
+    }
+
+    private static string Quote(string value) =>
+        PlainRegex().IsMatch(value) ? value : "'" + value.Replace("'", "''", StringComparison.Ordinal) + "'";
+
+    [GeneratedRegex(@"^  kind: \S+", RegexOptions.Multiline)]
+    private static partial Regex KindRegex();
+
+    [GeneratedRegex(@"^projects:\s*(?:\[\s*\]|~|null)?")]
+    private static partial Regex EmptyListRegex();
+
+    /// <summary>Words that YAML reads as plain text, whatever stands around them.</summary>
+    [GeneratedRegex(@"^(?!(?:true|false|yes|no|on|off|null)$)[A-Za-z~./][A-Za-z0-9_./~@ -]*(?:://[A-Za-z0-9_./~@%-]+)?(?<! )$", RegexOptions.IgnoreCase)]
+    private static partial Regex PlainRegex();
+}

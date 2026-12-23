@@ -9,11 +9,11 @@ namespace SpecSmelter.Core.Runners;
 /// <summary>
 /// Runs the agent CLI (Claude Code, OpenCode, GitHub Copilot CLI, Codex) as a child process in a
 /// git worktree that SpecSmelter creates. No live view; the result file is the contract. Follow-ups
-/// start a new process in the same worktree.
+/// start a new process in the same worktree, also after SpecSmelter restarted.
 /// </summary>
-public sealed class HeadlessRunner(IProcessRunner processes, IGit git) : IRunner
+public sealed class HeadlessRunner(IProcessRunner processes, IGit git, IReadOnlyList<string> secretVariables) : IRunner
 {
-    private readonly ConcurrentDictionary<string, HeadlessRun> _runs = new();
+    private readonly ConcurrentDictionary<string, Turn> _turns = new();
 
     public string Kind => RunnerKinds.Headless;
 
@@ -29,6 +29,12 @@ public sealed class HeadlessRunner(IProcessRunner processes, IGit git) : IRunner
 
     public async Task<RunnerHandle> StartAsync(RunnerStartRequest request, CancellationToken cancellationToken)
     {
+        if (request.Role == AgentRole.Review && Directory.Exists(request.WorktreePath))
+        {
+            // Left over from an interrupted start or an older version: another commit, maybe another verdict.
+            await git.RemoveWorktreeAsync(request.RepositoryPath, request.WorktreePath, cancellationToken);
+        }
+
         if (!Directory.Exists(request.WorktreePath))
         {
             if (request.Role == AgentRole.Review)
@@ -42,44 +48,61 @@ public sealed class HeadlessRunner(IProcessRunner processes, IGit git) : IRunner
         }
 
         var id = $"{request.RunId}:{request.Role.ToString().ToLowerInvariant()}";
-        var run = new HeadlessRun(request);
-        _runs[id] = run;
-        run.Launch(processes, request.Prompt, 1);
-        return new RunnerHandle(Kind, id, request.WorktreePath, null);
+        var process = Launch(id, request.WorktreePath, request.Prompt, request.Harness, request.Model, request.LogDirectory);
+        return new RunnerHandle(Kind, id, request.WorktreePath, null, process);
     }
 
     public Task<RunnerStatus> GetStatusAsync(RunnerHandle handle, CancellationToken cancellationToken)
     {
-        if (_runs.TryGetValue(handle.Id, out var run))
+        if (_turns.TryGetValue(handle.Id, out var turn))
         {
-            return Task.FromResult(run.Status(handle.WorktreePath));
+            return Task.FromResult(turn.Status(handle.WorktreePath));
         }
 
-        // After a restart the process is gone. The result file decides what happened.
+        // SpecSmelter restarted. The agent may still be at work; otherwise the result file decides.
         var worktree = handle.WorktreePath;
-        if (worktree is not null && File.Exists(Path.Combine(worktree, handle.Id.EndsWith(":review", StringComparison.Ordinal) ? ReviewResult.RelativePath : AgentResult.RelativePath)))
+        if (ProcessReference.Parse(handle.Process)?.IsAlive() == true)
         {
-            return Task.FromResult(new RunnerStatus(RunnerActivity.Finished, worktree));
+            return Task.FromResult(new RunnerStatus(RunnerActivity.Running, worktree));
         }
 
-        return Task.FromResult(new RunnerStatus(RunnerActivity.Failed, worktree, Error: "The headless agent process was lost (SpecSmelter restarted)."));
+        return Task.FromResult(worktree is not null && File.Exists(Path.Combine(worktree, IsReview(handle) ? ReviewResult.RelativePath : AgentResult.RelativePath))
+            ? new RunnerStatus(RunnerActivity.Finished, worktree)
+            : new RunnerStatus(RunnerActivity.Lost, worktree, Error: "The headless agent process was lost (SpecSmelter or the machine restarted)."));
     }
 
-    public Task SendAsync(RunnerHandle handle, string message, CancellationToken cancellationToken)
+    public Task<RunnerHandle> SendAsync(RunnerHandle handle, RunnerFollowUp followUp, CancellationToken cancellationToken)
     {
-        if (!_runs.TryGetValue(handle.Id, out var run))
+        var worktree = handle.WorktreePath;
+        if (worktree is null || !Directory.Exists(worktree))
         {
-            throw new RunnerException("The headless run is not known any more; start a new run.");
+            throw new RunnerException($"The worktree of the run is gone ({worktree ?? "unknown path"}); set the ready signal again for a fresh run.");
         }
 
-        var prompt = $"Continue the SpecSmelter run in this worktree. The original brief is in `.specsmelter/brief.md`; read it first.\n\n{message}";
-        run.Launch(processes, prompt, run.Round + 1);
-        return Task.CompletedTask;
+        if (_turns.TryGetValue(handle.Id, out var turn) ? turn.IsRunning : ProcessReference.Parse(handle.Process)?.IsAlive() == true)
+        {
+            throw new RunnerException("The agent is still running.");
+        }
+
+        var prompt = $"Continue the SpecSmelter run in this worktree. The original brief is in `.specsmelter/brief.md`; read it first.\n\n{followUp.Message}";
+        var process = Launch(handle.Id, worktree, prompt, followUp.Harness, followUp.Model, followUp.LogDirectory);
+        return Task.FromResult(handle with { Process = process });
+    }
+
+    public async Task<bool> StopAsync(RunnerHandle handle, CancellationToken cancellationToken)
+    {
+        if (_turns.TryGetValue(handle.Id, out var turn))
+        {
+            await turn.StopAsync();
+            return true;
+        }
+
+        return ProcessReference.Parse(handle.Process)?.Kill() ?? true;
     }
 
     public async Task CleanupAsync(RunnerHandle handle, string repositoryPath, CancellationToken cancellationToken)
     {
-        _runs.TryRemove(handle.Id, out _);
+        _turns.TryRemove(handle.Id, out _);
         if (handle.WorktreePath is not null && Directory.Exists(handle.WorktreePath))
         {
             await git.RemoveWorktreeAsync(repositoryPath, handle.WorktreePath, cancellationToken);
@@ -113,31 +136,57 @@ public sealed class HeadlessRunner(IProcessRunner processes, IGit git) : IRunner
         return (command, args, usedPrompt ? null : prompt);
     }
 
-    private sealed class HeadlessRun(RunnerStartRequest request)
+    private static bool IsReview(RunnerHandle handle) => handle.Id.EndsWith(":review", StringComparison.Ordinal);
+
+    private string? Launch(string id, string worktree, string prompt, HarnessDefinition harness, string? model, string logDirectory)
     {
+        Directory.CreateDirectory(logDirectory);
+        var role = id[(id.LastIndexOf(':') + 1)..];
+
+        // The log files are the turn counter, so numbering goes on after a restart.
+        var number = Directory.GetFiles(logDirectory, role + "-*.log").Length + 1;
+        var (fileName, args, stdin) = BuildCommand(harness, prompt, model);
+        var turn = new Turn($"{id}#{number.ToString(CultureInfo.InvariantCulture)}");
+        turn.Start(processes, new ProcessSpec
+        {
+            FileName = ProcessRunner.FindOnPath(fileName) ?? fileName,
+            Arguments = args,
+            StandardInput = stdin,
+            WorkingDirectory = worktree,
+            Timeout = TimeSpan.FromHours(4),
+            LogFile = Path.Combine(logDirectory, string.Create(CultureInfo.InvariantCulture, $"{role}-{number}.log")),
+            Environment = secretVariables.ToDictionary(name => name, _ => (string?)null),
+            Started = reference => turn.Process = reference.ToString(),
+        });
+        _turns[id] = turn;
+        return turn.Process;
+    }
+
+    /// <summary>One agent process: the first brief or one follow-up.</summary>
+    private sealed class Turn(string name)
+    {
+        private readonly CancellationTokenSource _stop = new();
         private Task<ProcessResult>? _task;
 
-        public int Round { get; private set; }
+        public string? Process { get; set; }
 
-        public void Launch(IProcessRunner processes, string prompt, int round)
+        public bool IsRunning => _task is { IsCompleted: false };
+
+        public void Start(IProcessRunner processes, ProcessSpec spec) => _task = processes.RunAsync(spec, _stop.Token);
+
+        public async Task StopAsync()
         {
-            if (_task is { IsCompleted: false })
+            await _stop.CancelAsync();
+            try
             {
-                throw new RunnerException("The agent is still running.");
+                if (_task is not null)
+                {
+                    await _task;
+                }
             }
-
-            Round = round;
-            var (fileName, args, stdin) = BuildCommand(request.Harness, prompt, request.Model);
-            var log = Path.Combine(request.LogDirectory, string.Create(CultureInfo.InvariantCulture, $"{request.Role.ToString().ToLowerInvariant()}-{round}.log"));
-            _task = processes.RunAsync(new ProcessSpec
+            catch (OperationCanceledException)
             {
-                FileName = ProcessRunner.FindOnPath(fileName) ?? fileName,
-                Arguments = args,
-                StandardInput = stdin,
-                WorkingDirectory = request.WorktreePath,
-                Timeout = TimeSpan.FromHours(4),
-                LogFile = log,
-            });
+            }
         }
 
         public RunnerStatus Status(string? worktree)
@@ -147,16 +196,17 @@ public sealed class HeadlessRunner(IProcessRunner processes, IGit git) : IRunner
                 return new RunnerStatus(RunnerActivity.Running, worktree);
             }
 
-            if (_task.IsFaulted)
+            if (!_task.IsCompletedSuccessfully)
             {
-                return new RunnerStatus(RunnerActivity.Failed, worktree, Error: _task.Exception?.GetBaseException().Message);
+                return new RunnerStatus(RunnerActivity.Failed, worktree, Error: _task.Exception?.GetBaseException().Message ?? "The agent was stopped.");
             }
 
             var result = _task.Result;
-            var tail = result.Combined.Length > 2000 ? result.Combined[^2000..] : result.Combined;
-            return result.ExitCode == 127
-                ? new RunnerStatus(RunnerActivity.Failed, worktree, tail, result.StdErr)
-                : new RunnerStatus(RunnerActivity.Finished, worktree, tail);
+            var (text, usage) = AgentOutput.Parse(result.StdOut);
+            text = string.IsNullOrWhiteSpace(text) ? result.Combined : text;
+            var tail = text.Length > 2000 ? text[^2000..] : text;
+            var activity = result.ExitCode == 127 ? RunnerActivity.Failed : RunnerActivity.Finished;
+            return new RunnerStatus(activity, worktree, tail, activity == RunnerActivity.Failed || !result.Success ? result.StdErr : null) { Usage = usage, Turn = name };
         }
     }
 }

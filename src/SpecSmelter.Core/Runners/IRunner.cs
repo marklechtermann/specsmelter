@@ -1,4 +1,5 @@
 using SpecSmelter.Core.Configuration;
+using SpecSmelter.Core.Domain;
 
 namespace SpecSmelter.Core.Runners;
 
@@ -17,8 +18,14 @@ public interface IRunner
 
     Task<RunnerStatus> GetStatusAsync(RunnerHandle handle, CancellationToken cancellationToken);
 
-    /// <summary>Sends a follow-up: an answer to a question, a gate log to repair, review findings to fix.</summary>
-    Task SendAsync(RunnerHandle handle, string message, CancellationToken cancellationToken);
+    /// <summary>
+    /// Sends a follow-up: an answer to a question, a gate log to repair, review findings to fix.
+    /// Works after a restart too, so the request carries everything a new process needs.
+    /// </summary>
+    Task<RunnerHandle> SendAsync(RunnerHandle handle, RunnerFollowUp followUp, CancellationToken cancellationToken);
+
+    /// <summary>Stops the agent. Returns false when the runner cannot stop it and it may keep working.</summary>
+    Task<bool> StopAsync(RunnerHandle handle, CancellationToken cancellationToken);
 
     /// <summary>Frees what the runner created for the run. Never touches the branch.</summary>
     Task CleanupAsync(RunnerHandle handle, string repositoryPath, CancellationToken cancellationToken);
@@ -62,7 +69,19 @@ public sealed record RunnerStartRequest
 }
 
 /// <summary>What SpecSmelter stores to find a run again, also after a restart.</summary>
-public sealed record RunnerHandle(string Kind, string Id, string? WorktreePath, string? Link);
+/// <param name="Process">The agent process, if the runner starts one itself.</param>
+public sealed record RunnerHandle(string Kind, string Id, string? WorktreePath, string? Link, string? Process = null);
+
+public sealed record RunnerFollowUp
+{
+    public required string Message { get; init; }
+
+    public required HarnessDefinition Harness { get; init; }
+
+    public string? Model { get; init; }
+
+    public required string LogDirectory { get; init; }
+}
 
 public enum RunnerActivity
 {
@@ -70,9 +89,19 @@ public enum RunnerActivity
     WaitingForInput,
     Finished,
     Failed,
+
+    /// <summary>The agent process is gone without a result, for example after a restart of the machine.</summary>
+    Lost,
     Unknown,
 }
 
-public sealed record RunnerStatus(RunnerActivity Activity, string? WorktreePath = null, string? LastMessage = null, string? Error = null, string? Link = null);
+public sealed record RunnerStatus(RunnerActivity Activity, string? WorktreePath = null, string? LastMessage = null, string? Error = null, string? Link = null)
+{
+    /// <summary>What the last turn used, if the agent reports it.</summary>
+    public AgentUsage? Usage { get; init; }
+
+    /// <summary>Names the turn that <see cref="Usage"/> belongs to.</summary>
+    public string? Turn { get; init; }
+}
 
 public sealed class RunnerException(string message) : Exception(message);

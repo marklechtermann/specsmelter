@@ -1,6 +1,8 @@
 using System.ComponentModel;
 using SpecSmelter.Cli.Daemon;
 using SpecSmelter.Core.Configuration;
+using SpecSmelter.Core.Infrastructure;
+using SpecSmelter.Core.Setup;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
@@ -35,12 +37,12 @@ internal static class Cli
     public static string Skip => "[grey]–[/]";
 
     /// <summary>Loads and validates the config; prints the problems and returns null when it is invalid.</summary>
-    public static FactoryConfig? LoadConfig(AppPaths paths, bool quiet = false)
+    public static async Task<FactoryConfig?> LoadConfigAsync(AppPaths paths, CancellationToken cancellationToken, bool quiet = false)
     {
         FactoryConfig config;
         try
         {
-            config = ConfigLoader.Load(paths.ConfigFile);
+            config = await ConfigLoader.LoadAsync(paths, new GitProjectFiles(new Git(ProcessRunner.Instance)), cancellationToken);
         }
         catch (ConfigException ex)
         {
@@ -63,7 +65,35 @@ internal static class Cli
             return null;
         }
 
+        foreach (var project in quiet ? [] : config.Projects.Where(p => p.SettingsError is not null))
+        {
+            AnsiConsole.MarkupLine($"{Fail} Project [bold]{Markup.Escape(project.Name)}[/] waits until its settings are repaired; the others go on. {Markup.Escape(project.SettingsError!)}");
+        }
+
         return config;
+    }
+
+    /// <summary>
+    /// Clones the repositories that the config names by URL and this machine does not have yet, then
+    /// reads the config again, because the clones bring their <c>factory.yaml</c>.
+    /// </summary>
+    public static async Task<FactoryConfig?> LoadWithClonesAsync(AppPaths paths, CancellationToken cancellationToken, bool quiet = false)
+    {
+        var config = await LoadConfigAsync(paths, cancellationToken, quiet);
+        if (config is null || MissingClones.Of(config) is not { Count: > 0 } missing)
+        {
+            return config;
+        }
+
+        var git = new Git(ProcessRunner.Instance);
+        var credentials = new CredentialProvider(config.Credentials, ProcessRunner.Instance, TimeProvider.System);
+        foreach (var project in missing)
+        {
+            AnsiConsole.MarkupLine($"{Skip} Cloning {Markup.Escape(project.Repository.Url!)} to {Markup.Escape(project.Repository.LocalPath)} ...");
+            await MissingClones.CloneAsync(project, git, credentials, cancellationToken);
+        }
+
+        return await LoadConfigAsync(paths, cancellationToken, quiet);
     }
 
     public static async Task<DaemonClient?> RequireDaemonAsync(AppPaths paths, CancellationToken cancellationToken)

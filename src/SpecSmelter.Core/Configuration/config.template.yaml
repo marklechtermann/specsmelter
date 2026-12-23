@@ -1,9 +1,12 @@
-# SpecSmelter configuration
+# SpecSmelter configuration of this machine
+#
+# What belongs to a project (gates, people, merge rules) is in the file factory.yaml
+# in its repository. 'specsmelter init', run in a repository, writes both.
 #
 # SpecSmelter is the control unit of an Agentic Software Factory. It polls your
 # tracker (GitHub Issues or Azure Boards) for tickets that people marked as
 # ready, runs one agent per ticket in T3 Code, checks the result with your own
-# gate commands, starts an independent review run and opens the pull request.
+# gate commands, starts an independent review run and hands over the pull request.
 #
 # This file holds no secrets. Credentials come from environment variables or
 # from the logged-in `gh` and `az` command line tools (see `credentials`).
@@ -23,6 +26,9 @@ factory:
   gateTimeoutMinutes: 20
   repairRounds: 2             # script gate repair rounds, then needs-human
   reviewRounds: 3             # review and fix rounds, then needs-human
+  pullRequestRounds: 3        # red CI, feedback or a conflict after publishing; 0 = off
+  usageLimitWaitMinutes: 30   # an agent at its usage limit: wait, then try again
+  usageLimitRetries: 20       # tries in a row before a person is asked
   failuresBeforePause: 3      # circuit breaker per project
   shadowMode: false           # true: find and check work, but claim nothing
   startPaused: false
@@ -30,11 +36,13 @@ factory:
   implementSkill: .agents/skills/implement/SKILL.md
   cleanupWorktrees: true
 
-# Tag (Azure Boards) or label (GitHub) names. People set `ready` and
-# `specApproved`; everything else belongs to SpecSmelter.
+# Tag (Azure Boards) or label (GitHub) names. People set the first four;
+# everything else belongs to SpecSmelter.
 signals:
   ready: ready-for-agent
   specApproved: spec-approved
+  autoMerge: auto-merge       # may be merged automatically, if the project allows it
+  hold: do-not-merge          # never merge this automatically
   claimed: agent-claimed
   running: agent-running
   review: agent-review
@@ -43,15 +51,13 @@ signals:
   needsHuman: needs-human
 
 runner:
-  # t3: every run is a T3 Code thread you can watch and steer (default).
+  # t3: every run is a T3 Code thread you can watch and steer.
   # headless: the agent CLI runs as a child process in a git worktree.
   kind: t3
   t3:
     executable: t3
     autoAddProjects: true
 
-# Which harness implements and which one reviews. Use another model family
-# for the review than for the implementation.
 # Who implements and who reviews. With the T3 runner, set a model: T3 Code takes the
 # provider only together with a model and otherwise falls back to the project's default.
 # Use the model slugs T3 Code shows, for example claude-opus-5-5 for claude or
@@ -80,6 +86,14 @@ credentials:
     patEnv: SPECSMELTER_AZDO_PAT         # checked first
     useAzCli: true                       # then an Entra token from `az`
 
+# 'specsmelter init' adds entries here. One needs only the repository; owner, name and
+# base branch come from the git remote, the rest from its factory.yaml:
+#
+#   - repository:
+#       url: https://github.com/your-user/demo.git   # cloned if the folder is missing
+#       localPath: ~/git/demo                        # leave it out for a clone of its own
+#
+# Every key of factory.yaml can also be set here and wins over the file.
 projects: []
 # Example for GitHub:
 #

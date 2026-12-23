@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 
 namespace SpecSmelter.Core.Infrastructure;
@@ -26,6 +27,72 @@ public sealed class ProcessSpec
 
     /// <summary>Optional file that receives stdout and stderr as they arrive.</summary>
     public string? LogFile { get; init; }
+
+    /// <summary>Called once the process runs, with a reference that also identifies it after a restart.</summary>
+    public Action<ProcessReference>? Started { get; init; }
+}
+
+/// <summary>Names one process on this machine. The start time guards against a reused process id.</summary>
+public sealed record ProcessReference(int Id, long StartTicks)
+{
+    public static ProcessReference? Of(Process process)
+    {
+        try
+        {
+            return new ProcessReference(process.Id, process.StartTime.ToUniversalTime().Ticks);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+            // It ended already.
+            return null;
+        }
+    }
+
+    public static ProcessReference? Parse(string? text)
+    {
+        var parts = text?.Split('@');
+        return parts is { Length: 2 }
+            && int.TryParse(parts[0], CultureInfo.InvariantCulture, out var id)
+            && long.TryParse(parts[1], CultureInfo.InvariantCulture, out var ticks)
+            ? new ProcessReference(id, ticks)
+            : null;
+    }
+
+    public bool IsAlive() => With(_ => { });
+
+    /// <summary>Ends the process and everything it started. Returns true if it is gone.</summary>
+    public bool Kill()
+    {
+        With(process =>
+        {
+            process.Kill(entireProcessTree: true);
+            process.WaitForExit(5000);
+        });
+        return !IsAlive();
+    }
+
+    public override string ToString() => string.Create(CultureInfo.InvariantCulture, $"{Id}@{StartTicks}");
+
+    private bool With(Action<Process> action)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(Id);
+
+            // Linux derives the start time from clock ticks, so two reads may differ slightly.
+            if (process.HasExited || Math.Abs(process.StartTime.ToUniversalTime().Ticks - StartTicks) > TimeSpan.TicksPerSecond * 2)
+            {
+                return false;
+            }
+
+            action(process);
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+            return false;
+        }
+    }
 }
 
 public interface IProcessRunner
@@ -99,6 +166,11 @@ public sealed class ProcessRunner : IProcessRunner
         {
             log?.Dispose();
             return new ProcessResult(127, "", $"Cannot start '{spec.FileName}': {ex.Message}", false, stopwatch.Elapsed);
+        }
+
+        if (spec.Started is not null && ProcessReference.Of(process) is { } reference)
+        {
+            spec.Started(reference);
         }
 
         process.BeginOutputReadLine();

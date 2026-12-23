@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -45,7 +46,7 @@ public sealed class RestClient(HttpClient http, Func<CancellationToken, Task<Acc
             request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(contentType);
         }
 
-        using var response = await http.SendAsync(request, cancellationToken);
+        using var response = await SendAsync(request, cancellationToken);
         var text = await response.Content.ReadAsStringAsync(cancellationToken);
         JsonNode? parsed = null;
         if (!string.IsNullOrWhiteSpace(text))
@@ -69,6 +70,30 @@ public sealed class RestClient(HttpClient http, Func<CancellationToken, Task<Acc
         return (response.StatusCode, parsed, response.Headers);
     }
 
+    /// <summary>Reads plain text, for example a build log. Returns null when the server does not give it.</summary>
+    public async Task<string?> GetTextAsync(string url, CancellationToken cancellationToken)
+    {
+        var token = await tokenSource(cancellationToken);
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.TryAddWithoutValidation("Authorization", token.AuthorizationHeader);
+        request.Headers.UserAgent.ParseAdd(UserAgent);
+        using var response = await SendAsync(request, cancellationToken);
+        return response.IsSuccessStatusCode ? await response.Content.ReadAsStringAsync(cancellationToken) : null;
+    }
+
+    /// <summary>A timeout of the client is an error of the host, not a wish to stop SpecSmelter.</summary>
+    private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await http.SendAsync(request, cancellationToken);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TrackerException($"{request.Method} {RedactUrl(request.RequestUri!.ToString())} got no answer in time.");
+        }
+    }
+
     private static string RedactUrl(string url)
     {
         var q = url.IndexOf('?', StringComparison.Ordinal);
@@ -86,6 +111,9 @@ internal static class JsonNodeExtensions
 
     public static int Int(this JsonNode? node, string property) =>
         node?[property] is JsonValue v && v.TryGetValue<int>(out var i) ? i : 0;
+
+    public static DateTimeOffset Time(this JsonNode? node, string property) =>
+        DateTimeOffset.TryParse(node.Str(property), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var time) ? time : DateTimeOffset.MinValue;
 
     public static bool Bool(this JsonNode? node, string property) =>
         node?[property] is JsonValue v && v.TryGetValue<bool>(out var b) && b;

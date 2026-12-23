@@ -3,7 +3,7 @@ using SpecSmelter.Core.Runners;
 
 namespace SpecSmelter.Tests;
 
-public sealed class FactoryEngineTests
+public sealed partial class FactoryEngineTests
 {
     [Fact]
     public async Task Ticket_goes_from_ready_to_done_through_gate_review_and_merge()
@@ -63,7 +63,7 @@ public sealed class FactoryEngineTests
         Assert.Equal(FactoryState.Done, run.State);
         Assert.NotNull(run.FinishedAt);
         Assert.DoesNotContain(f.Tracker.TagsOf("12"), t => f.Config.Signals.All.Contains(t));
-        Assert.Equal(["thread-1", "thread-2"], f.Runner.Cleaned);
+        Assert.Equal(["thread-1", "thread-2"], f.Runner.Cleaned.Order(StringComparer.Ordinal));
         Assert.All(f.Tracker.Comments, c => Assert.StartsWith("**SpecSmelter**", c.Text, StringComparison.Ordinal));
     }
 
@@ -297,10 +297,10 @@ public sealed class FactoryEngineTests
         f.AddTicket("12");
         await f.TickAsync();
 
-        f.Time.Advance(TimeSpan.FromMinutes(31));
-        await f.TickAsync();
+        await f.WorkAsync(TimeSpan.FromMinutes(31));
 
         Assert.Contains("timeout", f.SingleRun().Question, StringComparison.Ordinal);
+        Assert.Equal(["thread-1"], f.Runner.Stopped);
     }
 
     [Fact]

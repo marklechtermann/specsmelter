@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using SpecSmelter.Core.Configuration;
 using SpecSmelter.Core.Domain;
 using SpecSmelter.Core.Trackers;
@@ -9,7 +10,7 @@ namespace SpecSmelter.Core.Engine;
 /// Writes the prompts for agent runs. Ticket and spec text are untrusted: they are sanitized and fenced
 /// as data. The rules come first and say that the text cannot change them.
 /// </summary>
-public static class Briefs
+public static partial class Briefs
 {
     public static string Implement(RunRecord run, WorkItem item, ProjectOptions project, FactoryOptions factory)
     {
@@ -35,7 +36,8 @@ public static class Briefs
         }
 
         b.AppendLine("- If the ticket or spec is unclear, contradicts itself or the code, stop and ask one precise question. Never guess, never deviate silently.");
-        b.AppendLine("- Commit your work (do not push). End every commit message with these trailers:");
+        b.AppendLine("- If you notice a problem outside the ticket, leave it alone and name it under `discoveries`. A person decides what happens with it.");
+        b.AppendLine("- Commit your work (do not push). Never amend, rebase or reset commits that existed when you started a turn. End every commit message with these trailers:");
         b.AppendLine("  ```");
         b.AppendLine($"  Agent-Run: {run.RunId}");
         b.AppendLine($"  Refs: {item.CommitReference}");
@@ -47,7 +49,11 @@ public static class Briefs
         b.AppendLine("    \"summary\": \"What changed and why, for the pull request description.\",");
         b.AppendLine("    \"blockedReason\": null,        // why you could not finish");
         b.AppendLine("    \"questions\": [],              // open questions for a human");
-        b.AppendLine("    \"testsAdded\": []              // names of the tests you added");
+        b.AppendLine("    \"testsAdded\": [],             // names of the tests you added");
+        b.AppendLine("    \"criteria\": [                // one entry per acceptance criterion");
+        b.AppendLine("      { \"criterion\": \"the criterion in a few words\", \"proof\": \"the test that proves it, or the command and what it shows\" }");
+        b.AppendLine("    ],");
+        b.AppendLine("    \"discoveries\": []             // problems outside the ticket, one sentence each");
         b.AppendLine("  }");
         b.AppendLine("  ```");
         b.AppendLine();
@@ -71,10 +77,13 @@ public static class Briefs
 
         b.AppendLine($"- The change is `git diff {baseRef}...HEAD` with the commits `git log {baseRef}..HEAD`.");
         b.AppendLine("- Check it against the spec and the acceptance criteria: is every criterion covered by a test that can fail? Is anything built that the ticket did not ask for?");
+        b.AppendLine("- The implementer names a proof for each criterion below. Treat it as a claim: open the test or run the command, and report a criterion without a real proof as `major`.");
         b.AppendLine("- Check that no test was weakened: removed assertions, skipped or deleted tests.");
         b.AppendLine("- Check the repository's own rules: AGENTS.md, coding standards, ADRs, glossary.");
         b.AppendLine("- Every finding names its source: the spec, a guideline, an ADR or the acceptance criterion it relies on.");
         b.AppendLine("- Use `blocker` or `major` only for problems that must be fixed before a human reviews; everything else is `minor`.");
+        b.AppendLine("- If a person should look at this change before it is merged, although nothing is wrong with it, say why in `needsPerson`: for example a decision the spec leaves open, a risk for existing data, or a security question.");
+        b.AppendLine("- Problems outside the ticket are not findings. Name them under `discoveries`.");
         b.AppendLine("- Do not push, do not change issues or work items, do not commit.");
         b.AppendLine($"- Write your verdict to `{ReviewResult.RelativePath}` (do not commit it):");
         b.AppendLine("  ```json");
@@ -83,10 +92,14 @@ public static class Briefs
         b.AppendLine("    \"summary\": \"One paragraph for the pull request.\",");
         b.AppendLine("    \"findings\": [");
         b.AppendLine("      { \"severity\": \"major\", \"file\": \"src/Foo.cs\", \"line\": 42, \"message\": \"...\", \"source\": \"spec: rule 2\" }");
-        b.AppendLine("    ]");
+        b.AppendLine("    ],");
+        b.AppendLine("    \"needsPerson\": null,         // why a person should look before the merge");
+        b.AppendLine("    \"discoveries\": []            // problems outside the ticket, one sentence each");
         b.AppendLine("  }");
         b.AppendLine("  ```");
         b.AppendLine();
+        AppendEarlierReviews(b, run);
+        AppendProofs(b, run);
         AppendTicket(b, item);
         return b.ToString();
     }
@@ -100,9 +113,7 @@ public static class Briefs
         {
             var status = gate.TimedOut ? "timed out" : $"exited with {gate.ExitCode}";
             b.AppendLine($"Gate `{gate.Name}` (`{gate.Command}`) {status}. Last lines of its output:");
-            b.AppendLine("```text");
-            b.AppendLine(gate.OutputTail);
-            b.AppendLine("```");
+            AppendLog(b, gate.OutputTail);
             b.AppendLine();
         }
 
@@ -163,7 +174,7 @@ public static class Briefs
         b.AppendLine($"<ticket id=\"{Clean(item.Id)}\" url=\"{item.Url}\">");
         b.AppendLine($"# {Clean(item.Title)}");
         b.AppendLine();
-        b.AppendLine(TrackerText.Sanitize(item.Description));
+        b.AppendLine(Data(item.Description));
         b.AppendLine("</ticket>");
         if (item.Parent is { } parent)
         {
@@ -173,9 +184,32 @@ public static class Briefs
             b.AppendLine($"<spec id=\"{Clean(parent.Id)}\" url=\"{parent.Url}\">");
             b.AppendLine($"# {Clean(parent.Title)}");
             b.AppendLine();
-            b.AppendLine(TrackerText.Sanitize(parent.Description));
+            b.AppendLine(Data(parent.Description));
             b.AppendLine("</spec>");
         }
+    }
+
+    /// <summary>Text from the tracker cannot end the block it stands in.</summary>
+    private static string Data(string text) => MarkerRegex().Replace(TrackerText.Sanitize(text), "&lt;$1");
+
+    [GeneratedRegex(@"<(\s*/?\s*(?:ticket|spec)\b)", RegexOptions.IgnoreCase)]
+    private static partial Regex MarkerRegex();
+
+    /// <summary>A log as a code block. The fence is longer than any row of the same character in the log.</summary>
+    private static void AppendLog(StringBuilder b, string log)
+    {
+        var longest = 0;
+        var current = 0;
+        foreach (var c in log)
+        {
+            current = c == '~' ? current + 1 : 0;
+            longest = Math.Max(longest, current);
+        }
+
+        var fence = new string('~', Math.Max(3, longest) + 1);
+        b.AppendLine(fence + "text");
+        b.AppendLine(log);
+        b.AppendLine(fence);
     }
 
     private static string Clean(string text) => TrackerText.Sanitize(text).Replace('"', '\'').Replace('\n', ' ');

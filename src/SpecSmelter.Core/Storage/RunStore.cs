@@ -107,6 +107,16 @@ public sealed class RunStore
     /// <summary>Runs that are not done or cancelled.</summary>
     public IReadOnlyList<RunRecord> OpenRuns() => Query("SELECT data FROM runs WHERE state NOT IN ('Done', 'Cancelled') ORDER BY created_at");
 
+    /// <summary>Ended runs whose agent could not be stopped and may still work.</summary>
+    public IReadOnlyList<RunRecord> LeftoverRuns() => Query("SELECT data FROM runs WHERE json_extract(data, '$.leftoverThreadId') IS NOT NULL ORDER BY created_at");
+
+    /// <summary>Runs whose ticket still misses a signal or a comment, also ended ones.</summary>
+    public IReadOnlyList<RunRecord> UnsentRuns() =>
+        Query("SELECT data FROM runs WHERE json_extract(data, '$.signalUnsent') = 1 OR json_array_length(data, '$.unsentComments') > 0 ORDER BY created_at");
+
+    public IReadOnlyList<RunRecord> Since(DateTimeOffset time) =>
+        Query("SELECT data FROM runs WHERE created_at >= $since ORDER BY created_at", ("$since", time.ToString("O", CultureInfo.InvariantCulture)));
+
     public IReadOnlyList<RunRecord> Recent(int limit = 50) =>
         Query("SELECT data FROM runs ORDER BY updated_at DESC LIMIT $limit", ("$limit", limit));
 

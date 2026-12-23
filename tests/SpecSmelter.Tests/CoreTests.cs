@@ -487,7 +487,7 @@ public sealed class RunnerTests
     {
         var (file, args, stdin) = HeadlessRunner.BuildCommand(HarnessDefinition.BuiltIn("claude")!, "Do it", "claude-opus-5-5");
         Assert.Equal("claude", file);
-        Assert.Equal(["-p", "--dangerously-skip-permissions", "--output-format", "text", "--model", "claude-opus-5-5"], args);
+        Assert.Equal(["-p", "--dangerously-skip-permissions", "--output-format", "json", "--model", "claude-opus-5-5"], args);
         Assert.Equal("Do it", stdin);
     }
 

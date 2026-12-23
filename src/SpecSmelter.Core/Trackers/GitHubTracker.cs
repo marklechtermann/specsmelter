@@ -52,7 +52,7 @@ public sealed class GitHubTracker : ITracker
 
         var parent = await GetParentAsync(id, body, cancellationToken);
         var predecessors = await GetPredecessorsAsync(id, body, cancellationToken);
-        var readySetBy = await FindReadySetterAsync(id, cancellationToken);
+        var readySetBy = await FindSignalSetterAsync(id, _signals.Ready, cancellationToken);
 
         return ToLightItem(issue) with
         {
@@ -93,7 +93,7 @@ public sealed class GitHubTracker : ITracker
             {
                 var text = c.Str("body");
                 var created = DateTimeOffset.TryParse(c.Str("created_at"), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var d) ? d : DateTimeOffset.MinValue;
-                return new TrackerComment(c["id"]?.ToString() ?? "", c["user"].Str("login"), text, created, TrackerText.IsFactoryComment(text));
+                return new TrackerComment(c["id"]?.ToString() ?? "", c["user"].Str("login"), text, created, TrackerText.IsFactoryComment(text), HasAccess(c.Str("author_association")));
             })
             .Where(c => c.CreatedAt > since)
             .OrderBy(c => c.CreatedAt)
@@ -176,7 +176,50 @@ public sealed class GitHubTracker : ITracker
         return result;
     }
 
-    private async Task<string?> FindReadySetterAsync(string id, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<string>> MissingSignalsAsync(bool create, CancellationToken cancellationToken)
+    {
+        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var page = 1; page <= 10; page++)
+        {
+            var labels = (await _rest.SendAsync(HttpMethod.Get, $"{_repoApi}/labels?per_page=100&page={page}", null, cancellationToken)).Items().ToList();
+            existing.UnionWith(labels.Select(l => l.Str("name")));
+            if (labels.Count < 100)
+            {
+                break;
+            }
+        }
+
+        var missing = SignalLabels().Where(l => !existing.Contains(l.Name)).ToList();
+        if (create)
+        {
+            foreach (var (name, color, description) in missing)
+            {
+                var body = new JsonObject { ["name"] = name, ["color"] = color, ["description"] = description };
+                await _rest.SendAsync(HttpMethod.Post, $"{_repoApi}/labels", body, cancellationToken);
+            }
+        }
+
+        return missing.Select(l => l.Name).ToList();
+    }
+
+    private (string Name, string Color, string Description)[] SignalLabels() =>
+    [
+        (_signals.SpecApproved, "0e8a16", "Person: this spec is approved"),
+        (_signals.Ready, "0e8a16", "Person: the factory may start this ticket"),
+        (_signals.AutoMerge, "0e8a16", "Person: may be merged automatically when every rule passes"),
+        (_signals.Hold, "b60205", "Person: never merge this automatically"),
+        (_signals.Claimed, "c5def5", "SpecSmelter: preparing the run"),
+        (_signals.Running, "c5def5", "SpecSmelter: an agent is at work"),
+        (_signals.Review, "c5def5", "SpecSmelter: independent review"),
+        (_signals.Published, "c5def5", "SpecSmelter: the pull request is ready"),
+        (_signals.NeedsInfo, "fbca04", "SpecSmelter: the ticket is not ready, see the comment"),
+        (_signals.NeedsHuman, "fbca04", "SpecSmelter: a person is needed, see the comment"),
+    ];
+
+    /// <summary>People who belong to the repository or its organization, as opposed to passers-by.</summary>
+    internal static bool HasAccess(string association) => association is "OWNER" or "MEMBER" or "COLLABORATOR";
+
+    public async Task<string?> FindSignalSetterAsync(string id, string signal, CancellationToken cancellationToken)
     {
         string? setter = null;
         for (var page = 1; page <= 10; page++)
@@ -185,7 +228,7 @@ public sealed class GitHubTracker : ITracker
             var list = events.Items().ToList();
             foreach (var e in list)
             {
-                if (e.Str("event") == "labeled" && string.Equals(e["label"].Str("name"), _signals.Ready, StringComparison.OrdinalIgnoreCase))
+                if (e.Str("event") == "labeled" && string.Equals(e["label"].Str("name"), signal, StringComparison.OrdinalIgnoreCase))
                 {
                     setter = e["actor"].Str("login");
                 }
@@ -206,8 +249,9 @@ public sealed class GitHubHost : IGitHost
 {
     private readonly RestClient _rest;
     private readonly ICredentialProvider _credentials;
-    private readonly string _apiUrl;
     private readonly string _repoApi;
+    private readonly string _userApi;
+    private readonly string _graphQlUrl;
     private readonly string _ownerRepo;
 
     public GitHubHost(string ownerRepo, GitHubTrackerOptions options, HttpClient http, ICredentialProvider credentials)
@@ -215,8 +259,9 @@ public sealed class GitHubHost : IGitHost
         _ownerRepo = ownerRepo;
         _credentials = credentials;
         _rest = GitHubTracker.CreateClient(http, credentials);
-        _apiUrl = options.ApiUrl.TrimEnd('/');
-        _repoApi = $"{_apiUrl}/repos/{ownerRepo}";
+        _repoApi = $"{options.ApiUrl.TrimEnd('/')}/repos/{ownerRepo}";
+        _userApi = $"{options.ApiUrl.TrimEnd('/')}/user";
+        _graphQlUrl = GitHubBoardMirror.GraphQlUrl(options.ApiUrl);
         PushUrl = $"{options.WebUrl.TrimEnd('/')}/{ownerRepo}.git";
     }
 
@@ -268,18 +313,255 @@ public sealed class GitHubHost : IGitHost
             return;
         }
 
-        var mutation = new JsonObject
-        {
-            ["query"] = "mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } } }",
-            ["variables"] = new JsonObject { ["id"] = pr.Str("node_id") },
-        };
-        var graphQlUrl = _apiUrl.EndsWith("/api/v3", StringComparison.Ordinal) ? _apiUrl[..^3] + "graphql" : _apiUrl + "/graphql";
-        var result = await _rest.SendAsync(HttpMethod.Post, graphQlUrl, mutation, cancellationToken);
-        if (result?["errors"] is JsonArray errors && errors.Count > 0)
-        {
-            throw new TrackerException($"Marking pull request #{pullRequest.Number} ready failed: {errors.ToJsonString()}");
-        }
+        await GraphQlAsync(
+            "mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } } }",
+            new JsonObject { ["id"] = pr.Str("node_id") },
+            $"Marking pull request #{pullRequest.Number} ready",
+            cancellationToken);
     }
+
+    public async Task<PullRequestDetails> GetPullRequestAsync(PullRequestInfo pullRequest, CancellationToken cancellationToken)
+    {
+        var parts = _ownerRepo.Split('/', 2);
+        var result = await GraphQlAsync(
+            PullRequestQuery,
+            new JsonObject { ["owner"] = parts[0], ["name"] = parts[^1], ["number"] = pullRequest.Number },
+            $"Reading pull request #{pullRequest.Number}",
+            cancellationToken);
+        var details = ParsePullRequest(result?["data"]?["repository"]?["pullRequest"]);
+        if (details.Status is not (PullRequestStatus.Open or PullRequestStatus.Draft))
+        {
+            return details;
+        }
+
+        var (checks, problem) = await ChecksAsync(details.HeadCommit, cancellationToken);
+        return details with { Checks = WithUnseen(checks, (result?["data"]?["repository"]?["pullRequest"]).Str("mergeStateStatus")), ChecksProblem = problem };
+    }
+
+    /// <summary>
+    /// Fine-grained tokens cannot read the checks of other apps, but GitHub's own summary of the pull
+    /// request covers them. When everything SpecSmelter sees is green and the summary is not, a check is
+    /// running or red that it cannot see. Public for tests.
+    /// </summary>
+    public static IReadOnlyList<CheckInfo> WithUnseen(IReadOnlyList<CheckInfo> checks, string mergeState) =>
+        mergeState is not ("UNSTABLE" or "UNKNOWN" or "") || checks.Any(c => c.State is not (CheckState.Passed or CheckState.Skipped))
+            ? checks
+            : [.. checks, new CheckInfo("unseen", UnseenCheck, CheckState.Pending)];
+
+    public const string UnseenCheck = "a check that is running or red, but not readable with this token";
+
+    /// <summary>Maps the GraphQL answer. Public for tests.</summary>
+    public static PullRequestDetails ParsePullRequest(JsonNode? pr)
+    {
+        if (pr is null)
+        {
+            return new PullRequestDetails { Status = PullRequestStatus.Unknown };
+        }
+
+        var feedback = new List<PullRequestFeedback>();
+        foreach (var review in Nodes(pr, "reviews"))
+        {
+            var asksForChanges = review.Str("state") == "CHANGES_REQUESTED";
+            if (asksForChanges || review.Str("body").Trim().Length > 0)
+            {
+                Add(review, "submittedAt", asksForChanges ? FeedbackKind.ChangeRequest : FeedbackKind.Comment);
+            }
+        }
+
+        foreach (var comment in Nodes(pr, "comments"))
+        {
+            Add(comment, "createdAt", FeedbackKind.Comment);
+        }
+
+        var threads = Nodes(pr, "reviewThreads").ToList();
+        foreach (var thread in threads.Where(t => !t.Bool("isResolved")))
+        {
+            foreach (var comment in Nodes(thread, "comments"))
+            {
+                Add(comment, "createdAt", FeedbackKind.ReviewComment, thread.StrOrNull("path"), thread.Int("line") is > 0 and var line ? line : null);
+            }
+        }
+
+        // The query reads the newest 100 threads; older ones that it did not see count as open.
+        var unseen = Math.Max(0, pr["reviewThreads"].Int("totalCount") - threads.Count);
+        return new PullRequestDetails
+        {
+            Status = pr.Str("state") switch
+            {
+                "MERGED" => PullRequestStatus.Merged,
+                "CLOSED" => PullRequestStatus.Closed,
+                "OPEN" => pr.Bool("isDraft") ? PullRequestStatus.Draft : PullRequestStatus.Open,
+                _ => PullRequestStatus.Unknown,
+            },
+            HeadCommit = pr.Str("headRefOid"),
+            MergeCommit = pr["mergeCommit"].StrOrNull("oid"),
+            HasConflicts = pr.Str("mergeable") switch { "CONFLICTING" => true, "MERGEABLE" => false, _ => null },
+            Labels = Nodes(pr, "labels").Select(l => l.Str("name")).ToList(),
+            Feedback = feedback.OrderBy(f => f.CreatedAt).ToList(),
+            OpenThreads = unseen + threads.Count(t => !t.Bool("isResolved")),
+            ChangesRequestedBy = Nodes(pr, "latestOpinionatedReviews").Where(r => r.Str("state") == "CHANGES_REQUESTED").Select(r => r["author"].Str("login")).ToList(),
+            ApprovalMissing = pr.Str("reviewDecision") == "REVIEW_REQUIRED",
+        };
+
+        void Add(JsonNode node, string time, FeedbackKind kind, string? file = null, int? line = null)
+        {
+            var text = node.Str("body");
+            if (text.Trim().Length == 0)
+            {
+                text = "(asks for changes; see the comments on the code)";
+            }
+
+            if (!TrackerText.IsFactoryComment(text))
+            {
+                feedback.Add(new PullRequestFeedback(node["author"].Str("login"), text, node.Time(time), kind, file, line, GitHubTracker.HasAccess(node.Str("authorAssociation"))));
+            }
+        }
+
+        static IEnumerable<JsonNode> Nodes(JsonNode node, string property) => node[property]?["nodes"].Items() ?? [];
+    }
+
+    public async Task<IReadOnlyList<CheckInfo>> GetCommitChecksAsync(string branch, string commit, CancellationToken cancellationToken)
+    {
+        var (checks, problem) = await ChecksAsync(commit, cancellationToken);
+        return problem is null ? checks : throw new TrackerException(problem);
+    }
+
+    /// <summary>
+    /// Reads check runs, workflow runs of GitHub Actions and commit statuses. Fine-grained tokens cannot
+    /// read check runs; then the workflow runs stand for them. Otherwise only unfinished workflow runs
+    /// matter: a job that waits for another job has no check run yet.
+    /// </summary>
+    private async Task<(IReadOnlyList<CheckInfo> Checks, string? Problem)> ChecksAsync(string commit, CancellationToken cancellationToken)
+    {
+        var checks = new List<CheckInfo>();
+        string? problem = null;
+
+        var (status, body, _) = await _rest.SendRawAsync(HttpMethod.Get, $"{_repoApi}/commits/{commit}/check-runs?filter=latest&per_page=100", null, cancellationToken, throwOnError: false);
+        if (IsSuccess(status))
+        {
+            checks.AddRange((body?["check_runs"]).Items().Select(c => new CheckInfo(
+                (c["app"].Str("slug") == "github-actions" ? "job:" : "check:") + c["id"],
+                c.Str("name"),
+                State(c.Str("status"), c.Str("conclusion")),
+                c.StrOrNull("html_url"),
+                c["output"].StrOrNull("summary") ?? c["output"].StrOrNull("title"))));
+            if ((body?["total_count"] is JsonValue total && total.TryGetValue<int>(out var count) ? count : 0) > 100)
+            {
+                problem = "The commit has more than 100 checks; SpecSmelter reads only the first 100.";
+            }
+        }
+        else if (status is not (System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Unauthorized))
+        {
+            // No missing permission but an outage or a rate limit: the next poll asks again.
+            throw new TrackerException($"GitHub did not return the checks of commit {commit} ({(int)status}).");
+        }
+
+        var readable = IsSuccess(status);
+        var (runStatus, runs, _) = await _rest.SendRawAsync(HttpMethod.Get, $"{_repoApi}/actions/runs?head_sha={commit}&per_page=100", null, cancellationToken, throwOnError: false);
+        if (IsSuccess(runStatus))
+        {
+            checks.AddRange((runs?["workflow_runs"]).Items()
+                .GroupBy(r => (r["workflow_id"]?.ToString(), r.Str("event")))
+                .Select(g => g.OrderByDescending(r => r.Int("run_number")).First())
+                .Select(r => new CheckInfo("run:" + r["id"], r.Str("name"), State(r.Str("status"), r.Str("conclusion")), r.StrOrNull("html_url")))
+                .Where(r => !readable || r.State == CheckState.Pending));
+        }
+        else if (!readable)
+        {
+            problem = $"SpecSmelter cannot read the CI result ({(int)status}). Give the token 'Actions: read' and 'Commit statuses: read'.";
+        }
+
+        var (combinedStatus, combined, _) = await _rest.SendRawAsync(HttpMethod.Get, $"{_repoApi}/commits/{commit}/status?per_page=100", null, cancellationToken, throwOnError: false);
+        if (IsSuccess(combinedStatus))
+        {
+            checks.AddRange((combined?["statuses"]).Items().Select(s => new CheckInfo(
+                "status:" + s["id"],
+                s.Str("context"),
+                s.Str("state") switch { "success" => CheckState.Passed, "pending" => CheckState.Pending, _ => CheckState.Failed },
+                s.StrOrNull("target_url"),
+                s.StrOrNull("description"))));
+        }
+        else
+        {
+            problem ??= $"SpecSmelter cannot read the commit statuses ({(int)combinedStatus}). Give the token 'Commit statuses: read'.";
+        }
+
+        return (checks, problem);
+
+        static bool IsSuccess(System.Net.HttpStatusCode code) => (int)code is >= 200 and < 300;
+
+        static CheckState State(string status, string conclusion) => status != "completed"
+            ? CheckState.Pending
+            : conclusion switch
+            {
+                "success" => CheckState.Passed,
+                "neutral" or "skipped" => CheckState.Skipped,
+                "cancelled" or "stale" or "action_required" => CheckState.Stopped,
+                _ => CheckState.Failed,
+            };
+    }
+
+    public async Task<string?> GetCheckLogAsync(CheckInfo check, CancellationToken cancellationToken)
+    {
+        var parts = check.Id.Split(':', 2);
+        var job = parts[0] == "job" ? parts[1] : null;
+        if (parts[0] == "run")
+        {
+            var (status, jobs, _) = await _rest.SendRawAsync(HttpMethod.Get, $"{_repoApi}/actions/runs/{parts[1]}/jobs?filter=latest&per_page=100", null, cancellationToken, throwOnError: false);
+            job = (int)status < 300 ? (jobs?["jobs"]).Items().FirstOrDefault(j => j.Str("conclusion") == "failure")?["id"]?.ToString() : null;
+        }
+
+        return (job is null ? null : await _rest.GetTextAsync($"{_repoApi}/actions/jobs/{job}/logs", cancellationToken)) ?? check.Summary;
+    }
+
+    public async Task<MergeOutcome> MergePullRequestAsync(PullRequestInfo pullRequest, string commit, string method, CancellationToken cancellationToken)
+    {
+        // 'sha' makes GitHub refuse the merge when someone pushed in the meantime.
+        var body = new JsonObject { ["sha"] = commit, ["merge_method"] = method };
+        var (status, answer, _) = await _rest.SendRawAsync(HttpMethod.Put, $"{_repoApi}/pulls/{pullRequest.Number}/merge", body, cancellationToken, throwOnError: false);
+        return (int)status < 300 && answer.Bool("merged")
+            ? new MergeOutcome(Merged: true, Accepted: true)
+            : new MergeOutcome(Merged: false, Accepted: false, $"{(int)status} {answer.StrOrNull("message") ?? "no reason given"}");
+    }
+
+    public async Task<string?> CurrentUserAsync(CancellationToken cancellationToken) =>
+        (await _rest.SendAsync(HttpMethod.Get, _userApi, null, cancellationToken)).StrOrNull("login");
+
+    public async Task<string> VerifyAsync(CancellationToken cancellationToken)
+    {
+        var repo = await _rest.SendAsync(HttpMethod.Get, _repoApi, null, cancellationToken, allowNotFound: true)
+            ?? throw new TrackerException($"GitHub does not show {_ownerRepo} to this token. Check the name and the token's repository access.");
+        return repo["permissions"] is { } permissions && !permissions.Bool("push")
+            ? throw new TrackerException($"The token may read {_ownerRepo} but not push to it.")
+            : $"{_ownerRepo} reachable, push allowed";
+    }
+
+    private async Task<JsonNode?> GraphQlAsync(string query, JsonObject variables, string what, CancellationToken cancellationToken)
+    {
+        var result = await _rest.SendAsync(HttpMethod.Post, _graphQlUrl, new JsonObject { ["query"] = query, ["variables"] = variables }, cancellationToken);
+        return result?["errors"] is JsonArray { Count: > 0 } errors
+            ? throw new TrackerException($"{what} failed: {errors.ToJsonString()}")
+            : result;
+    }
+
+    private const string PullRequestQuery = """
+        query($owner: String!, $name: String!, $number: Int!) {
+          repository(owner: $owner, name: $name) {
+            pullRequest(number: $number) {
+              state isDraft mergeable mergeStateStatus reviewDecision headRefOid
+              mergeCommit { oid }
+              labels(first: 50) { nodes { name } }
+              latestOpinionatedReviews(first: 50) { nodes { state author { login } } }
+              reviews(last: 50) { nodes { state body submittedAt author { login } authorAssociation } }
+              comments(last: 50) { nodes { body createdAt author { login } authorAssociation } }
+              reviewThreads(last: 100) {
+                totalCount
+                nodes { isResolved path line comments(last: 20) { nodes { body createdAt author { login } authorAssociation } } }
+              }
+            }
+          }
+        }
+        """;
 
     public async Task<PullRequestStatus> GetPullRequestStatusAsync(PullRequestInfo pullRequest, CancellationToken cancellationToken)
     {

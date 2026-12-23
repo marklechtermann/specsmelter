@@ -1,0 +1,265 @@
+using System.Globalization;
+using SpecSmelter.Core.Domain;
+using SpecSmelter.Core.Runners;
+using SpecSmelter.Core.Trackers;
+
+namespace SpecSmelter.Core.Engine;
+
+/// <summary>Everything around an agent turn: sending, stopping, usage limits, lost processes, what it used and noticed.</summary>
+public sealed partial class FactoryEngine
+{
+    private const int MaxLostTurns = 3;
+    private const int MaxDiscoveries = 20;
+    private const int MaxUnsentComments = 20;
+    private static readonly TimeSpan LeftoverLimit = TimeSpan.FromHours(12);
+
+    /// <summary>Run slots in use: active runs, and ended runs whose agent could not be stopped yet.</summary>
+    public int BusySlots => _store.OpenRuns().Count(r => r.State.UsesSlot()) + _store.LeftoverRuns().Count;
+
+    private int FreeSlots() => _config.Factory.MaxParallelRuns - BusySlots;
+
+    private async Task SendToImplementerAsync(RunRecord run, ProjectContext context, string message, CancellationToken cancellationToken)
+    {
+        if (run.WorktreePath is not null)
+        {
+            ResultFiles.Clear(run.WorktreePath, AgentResult.RelativePath);
+        }
+
+        var handle = await _runner.SendAsync(
+            ImplementationHandle(run),
+            new RunnerFollowUp
+            {
+                Message = message,
+                Harness = _config.ResolveHarness(run.Harness ?? context.Agents.Implement.Harness),
+                Model = run.Model,
+                LogDirectory = _paths.RunDirectory(run.RunId),
+            },
+            cancellationToken);
+        run.AgentProcess = handle.Process;
+        run.LastInstruction = message;
+        run.AwaitingTurnSince = _time.GetUtcNow();
+        _store.Save(run);
+    }
+
+    private static void NoteTurnEnded(RunRecord run)
+    {
+        run.AwaitingTurnSince = null;
+        run.LostTurns = 0;
+        run.LimitRetries = 0;
+    }
+
+    private static bool CountUsage(RunRecord run, RunnerStatus status)
+    {
+        if (status.Usage is null || status.Turn is null || run.LastCountedTurn == status.Turn)
+        {
+            return false;
+        }
+
+        run.Usage = run.Usage?.Add(status.Usage) ?? status.Usage;
+        run.LastCountedTurn = status.Turn;
+        return true;
+    }
+
+    // ------------------------------------------------------------------ stopping
+
+    /// <summary>
+    /// Stops the agent of a run that ends early. Returns a sentence for the ticket. An agent that
+    /// cannot be stopped keeps its slot, so the limit on parallel runs stays true.
+    /// </summary>
+    private async Task<string> StopAgentsAsync(RunRecord run, CancellationToken cancellationToken)
+    {
+        var handle = run.ReviewThreadId is not null && run.State == FactoryState.Review ? ReviewHandle(run)
+            : run.ThreadId is not null ? ImplementationHandle(run)
+            : null;
+        if (handle is null)
+        {
+            return "No agent was at work.";
+        }
+
+        try
+        {
+            var status = await _runner.GetStatusAsync(handle, cancellationToken);
+            if (status.Activity is not (RunnerActivity.Running or RunnerActivity.Unknown))
+            {
+                return "No agent was at work.";
+            }
+
+            if (await _runner.StopAsync(handle, cancellationToken))
+            {
+                _store.AddEvent(run.RunId, "agent", "The agent was stopped.");
+                return "The agent was stopped.";
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _store.AddEvent(run.RunId, "agent", "Stopping the agent failed: " + ex.Message);
+        }
+
+        run.LeftoverThreadId = handle.Id;
+        run.LeftoverSince = _time.GetUtcNow();
+        _store.Save(run);
+        return "SpecSmelter cannot stop the agent thread. Stop it in T3 Code; until it ends, it keeps its run slot.";
+    }
+
+    private async Task ReleaseLeftoversAsync(CancellationToken cancellationToken)
+    {
+        foreach (var run in _store.LeftoverRuns())
+        {
+            var status = await _runner.GetStatusAsync(new RunnerHandle(run.Runner ?? _runner.Kind, run.LeftoverThreadId!, null, null), cancellationToken);
+            var expired = _time.GetUtcNow() - run.LeftoverSince > LeftoverLimit;
+            if (!expired && status.Activity is RunnerActivity.Running or RunnerActivity.Unknown)
+            {
+                continue;
+            }
+
+            run.LeftoverThreadId = null;
+            run.LeftoverSince = null;
+            _store.Save(run);
+            _store.AddEvent(run.RunId, "agent", expired ? "Gave up waiting for the old agent thread; its run slot is free." : "The old agent thread ended; its run slot is free.");
+        }
+    }
+
+    // ------------------------------------------------------------------ interruptions
+
+    /// <summary>
+    /// The agent's process is gone without a result: the machine or SpecSmelter restarted. The
+    /// worktree is still there, so the agent continues in it.
+    /// </summary>
+    private async Task RestartLostTurnAsync(RunRecord run, ProjectContext context, RunnerStatus status, CancellationToken cancellationToken)
+    {
+        if (++run.LostTurns > MaxLostTurns)
+        {
+            await ToNeedsHumanAsync(run, context, $"The agent was lost {MaxLostTurns} times in a row. {status.Error}", RunPhase.AwaitingAnswer, cancellationToken);
+            return;
+        }
+
+        run.WorkingSince = _time.GetUtcNow();
+        _store.AddEvent(run.RunId, "agent", $"{status.Error} It starts again in the same worktree ({run.LostTurns} of {MaxLostTurns}).");
+        _bus.Publish("agent", $"{run.RunId}: the agent was lost and starts again.", run.RunId, "warn");
+        await RestartTurnAsync(run, context, "You were interrupted because SpecSmelter or the machine restarted.", cancellationToken);
+    }
+
+    /// <summary>
+    /// The provider refuses work until later. That is nobody's mistake: the run waits and goes on by
+    /// itself. Returns false when the turn did not end because of a limit.
+    /// </summary>
+    private async Task<bool> WaitForLimitAsync(RunRecord run, ProjectContext context, RunnerStatus status, CancellationToken cancellationToken)
+    {
+        if (!AgentOutput.IsUsageLimit(status.Error) && !AgentOutput.IsUsageLimit(status.LastMessage))
+        {
+            return false;
+        }
+
+        var harness = run.State == FactoryState.Review ? run.ReviewHarness : run.Harness;
+        if (run.LimitRetries >= _config.Factory.UsageLimitRetries)
+        {
+            var phase = run.State == FactoryState.Review ? RunPhase.Finished : RunPhase.AwaitingAnswer;
+            await ToNeedsHumanAsync(run, context, $"The usage limit of {harness} is still reached after {run.LimitRetries} tries.", phase, cancellationToken, countsAsFailure: false);
+            return true;
+        }
+
+        var first = run.LimitRetries == 0;
+        run.LimitRetries++;
+        run.RetryAt = _time.GetUtcNow().AddMinutes(_config.Factory.UsageLimitWaitMinutes);
+        run.Phase = RunPhase.WaitingForLimit;
+        _store.Save(run);
+        _store.AddEvent(run.RunId, "limit", $"Usage limit of {harness} reached. Next try at {run.RetryAt:u} ({run.LimitRetries} of {_config.Factory.UsageLimitRetries}).");
+        _bus.Publish("limit", $"{run.RunId}: usage limit of {harness} reached, next try at {run.RetryAt:u}.", run.RunId, "warn");
+        if (first)
+        {
+            await SafeCommentAsync(run, context, $"The usage limit of {harness} is reached. The run waits and tries again every {_config.Factory.UsageLimitWaitMinutes} minutes. You do not need to do anything.", cancellationToken);
+        }
+
+        return true;
+    }
+
+    private async Task ResumeAfterLimitAsync(RunRecord run, ProjectContext context, CancellationToken cancellationToken)
+    {
+        run.RetryAt = null;
+        run.WorkingSince = _time.GetUtcNow();
+        _store.AddEvent(run.RunId, "limit", "Trying again after the usage limit.");
+        await RestartTurnAsync(run, context, "You were interrupted because your usage limit was reached.", cancellationToken);
+    }
+
+    /// <summary>When the next ticket for the project's implementing agent makes sense, if it is at its limit now.</summary>
+    private DateTimeOffset? LimitedUntil(ProjectContext context) =>
+        _store.OpenRuns()
+            .Where(r => r.State == FactoryState.Running && r.Harness == context.Agents.Implement.Harness)
+            .Max(r => r.RetryAt);
+
+    private async Task RestartTurnAsync(RunRecord run, ProjectContext context, string reason, CancellationToken cancellationToken)
+    {
+        if (run.State == FactoryState.Review)
+        {
+            // A review has no state worth keeping; the next step starts a fresh one.
+            await CleanupReviewAsync(run, context, cancellationToken);
+            run.ReviewThreadId = null;
+            run.Phase = RunPhase.Reviewing;
+            _store.Save(run);
+            return;
+        }
+
+        var instruction = run.LastInstruction;
+        run.Phase = RunPhase.Implementing;
+        await SendToImplementerAsync(run, context, Briefs.Continue(reason, instruction), cancellationToken);
+
+        // Keep the original instruction, not the wrapped one, in case this turn is cut off too.
+        run.LastInstruction = instruction;
+        _store.Save(run);
+    }
+
+    /// <summary>
+    /// Time in which nobody worked does not count against the run timeout: the factory was down, or
+    /// the laptop slept.
+    /// </summary>
+    private void ExcuseDowntime(DateTimeOffset now)
+    {
+        if (!DateTimeOffset.TryParse(_store.GetSetting(LastTickSetting), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var last))
+        {
+            return;
+        }
+
+        var gap = now - last;
+        if (gap <= DowntimeAfter)
+        {
+            return;
+        }
+
+        foreach (var run in _store.OpenRuns().Where(r => r.State.IsActive()))
+        {
+            run.WorkingSince = (run.WorkingSince ?? run.StartedAt) + gap;
+            if (run.AwaitingTurnSince is not null)
+            {
+                run.AwaitingTurnSince = now;
+            }
+
+            _store.Save(run);
+        }
+    }
+
+    // ------------------------------------------------------------------ side findings
+
+    /// <summary>What agents notice outside their ticket goes to the ticket as a comment. Nothing else happens with it.</summary>
+    private async Task PostDiscoveriesAsync(RunRecord run, ProjectContext context, IReadOnlyList<string> discoveries, CancellationToken cancellationToken)
+    {
+        var fresh = discoveries
+            .Select(d => TrackerText.Truncate(OneLine(d), 500))
+            .Where(d => d.Length > 0 && !run.Discoveries.Contains(d, StringComparer.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(Math.Max(0, MaxDiscoveries - run.Discoveries.Count))
+            .ToList();
+        if (fresh.Count == 0)
+        {
+            return;
+        }
+
+        run.Discoveries.AddRange(fresh);
+        _store.Save(run);
+        _store.AddEvent(run.RunId, "discovery", $"{fresh.Count} side finding(s) outside the ticket.");
+        await SafeCommentAsync(run, context,
+            "The agent noticed something outside this ticket and left it alone:\n\n"
+            + string.Join('\n', fresh.Select(d => $"- {d}"))
+            + "\n\nIf a point matters, create a ticket for it. The run goes on without it.",
+            cancellationToken);
+    }
+}

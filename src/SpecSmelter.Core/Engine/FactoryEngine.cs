@@ -21,8 +21,12 @@ namespace SpecSmelter.Core.Engine;
 public sealed partial class FactoryEngine
 {
     private const string PausedSetting = "paused";
+    private const string LastTickSetting = "last-tick";
     private static readonly TimeSpan WatchInterval = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan TurnGrace = TimeSpan.FromSeconds(90);
+
+    /// <summary>A longer break between two ticks means that the factory was down or the machine slept.</summary>
+    private static readonly TimeSpan DowntimeAfter = TimeSpan.FromMinutes(5);
 
     private readonly FactoryConfig _config;
     private readonly AppPaths _paths;
@@ -33,10 +37,12 @@ public sealed partial class FactoryEngine
     private readonly EventBus _bus;
     private readonly ILogger _logger;
     private readonly TimeProvider _time;
+    private readonly IProjectUpdates? _updates;
     private readonly Dictionary<string, ProjectContext> _projects;
     private readonly SemaphoreSlim _tickLock = new(1, 1);
     private readonly SemaphoreSlim _wake = new(0, 1);
     private readonly HashSet<string> _shadowSeen = [];
+    private readonly HashSet<string> _ignoredComments = [];
     private DateTimeOffset _lastPoll = DateTimeOffset.MinValue;
     private bool _forcePoll = true;
 
@@ -50,7 +56,8 @@ public sealed partial class FactoryEngine
         EventBus bus,
         ILogger logger,
         TimeProvider time,
-        IEnumerable<ProjectContext> projects)
+        IEnumerable<ProjectContext> projects,
+        IProjectUpdates? updates = null)
     {
         _config = config;
         _paths = paths;
@@ -61,6 +68,7 @@ public sealed partial class FactoryEngine
         _bus = bus;
         _logger = logger;
         _time = time;
+        _updates = updates;
         _projects = projects.ToDictionary(p => p.Name, StringComparer.OrdinalIgnoreCase);
         StartedAt = time.GetUtcNow();
 
@@ -73,6 +81,7 @@ public sealed partial class FactoryEngine
         {
             project.Health.LanePaused = _store.GetSetting(LaneKey(project.Name)) == "true";
             project.Health.ConsecutiveFailures = int.TryParse(_store.GetSetting(FailureKey(project.Name)), CultureInfo.InvariantCulture, out var f) ? f : 0;
+            project.Health.AutoMergeOff = _store.GetSetting(AutoMergeOffKey(project.Name));
         }
     }
 
@@ -117,8 +126,10 @@ public sealed partial class FactoryEngine
 
         context.Health.LanePaused = false;
         context.Health.ConsecutiveFailures = 0;
+        context.Health.AutoMergeOff = null;
         _store.SetSetting(LaneKey(project), null);
         _store.SetSetting(FailureKey(project), null);
+        _store.SetSetting(AutoMergeOffKey(project), null);
         _bus.Publish("lane", $"Lane of project {project} resumed.");
         Wake(forcePoll: true);
         return true;
@@ -191,7 +202,19 @@ public sealed partial class FactoryEngine
             TickCount++;
             var now = _time.GetUtcNow();
             LastTickAt = now;
+            ExcuseDowntime(now);
+            _store.SetSetting(LastTickSetting, now.ToString("O", CultureInfo.InvariantCulture));
             var pollDue = _forcePoll || now - _lastPoll >= TimeSpan.FromSeconds(_config.Factory.PollIntervalSeconds);
+
+            if (pollDue)
+            {
+                await ReleaseLeftoversAsync(cancellationToken);
+                await SendUnsentAsync(cancellationToken);
+                foreach (var context in _projects.Values.ToList())
+                {
+                    await WatchBaseAfterMergeAsync(context, cancellationToken);
+                }
+            }
 
             foreach (var run in _store.OpenRuns())
             {
@@ -205,6 +228,8 @@ public sealed partial class FactoryEngine
                 _lastPoll = now;
                 await PollAsync(cancellationToken);
             }
+
+            _store.SetSetting(LastTickSetting, _time.GetUtcNow().ToString("O", CultureInfo.InvariantCulture));
         }
         finally
         {
@@ -224,8 +249,9 @@ public sealed partial class FactoryEngine
             }
 
             var context = _projects.GetValueOrDefault(run.Project);
+            var stopped = await StopAgentsAsync(run, cancellationToken);
             await MoveAsync(run, context, FactoryState.Cancelled, RunPhase.Finished, $"Cancelled: {reason}",
-                comment: $"Run cancelled from SpecSmelter: {reason}. An agent thread that is still working keeps running until you stop it in T3 Code.",
+                comment: $"Run cancelled from SpecSmelter: {reason}. {stopped}",
                 cancellationToken: cancellationToken);
             return true;
         }
@@ -240,11 +266,16 @@ public sealed partial class FactoryEngine
     private async Task PollAsync(CancellationToken cancellationToken)
     {
         var paused = Paused;
-        var slots = _config.Factory.MaxParallelRuns - _store.OpenRuns().Count(r => r.State.UsesSlot());
-
-        foreach (var context in _projects.Values.Where(p => p.Options.Enabled))
+        foreach (var project in _projects.Values.Where(p => p.Options.Enabled).ToList())
         {
+            var context = await RefreshProjectAsync(project, cancellationToken);
             context.Health.Waiting.Clear();
+            if (context.Options.SettingsError is { } broken)
+            {
+                context.Health.LastError = broken;
+                continue;
+            }
+
             IReadOnlyList<WorkItem> ready;
             try
             {
@@ -253,7 +284,7 @@ public sealed partial class FactoryEngine
                 context.Health.LastError = null;
                 context.Health.ReadyCount = ready.Count;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 context.Health.LastError = ex.Message;
                 _bus.Publish("poll", $"{context.Name}: polling failed: {ex.Message}", level: "error");
@@ -265,6 +296,16 @@ public sealed partial class FactoryEngine
                 if (ready.Count > 0)
                 {
                     context.Health.Waiting.Add(paused ? "factory paused" : "lane paused by the circuit breaker");
+                }
+
+                continue;
+            }
+
+            if (LimitedUntil(context) is { } until)
+            {
+                if (ready.Count > 0)
+                {
+                    context.Health.Waiting.Add($"usage limit of {context.Agents.Implement.Harness} reached, next try at {until.ToLocalTime():HH:mm}");
                 }
 
                 continue;
@@ -282,49 +323,51 @@ public sealed partial class FactoryEngine
                     }
 
                     // A person set the ready signal again: the old run ends, a fresh one starts.
+                    await StopAgentsAsync(existing, cancellationToken);
                     await MoveAsync(existing, context, FactoryState.Cancelled, RunPhase.Finished,
                         "Superseded: the ready signal was set again.", writeTracker: false, cancellationToken: cancellationToken);
                 }
 
-                if (slots <= 0)
+                if (FreeSlots() <= 0)
                 {
                     context.Health.Waiting.Add($"{light.Id}: waiting for a free run slot");
                     continue;
                 }
 
-                if (await TryDispatchAsync(context, light, cancellationToken))
-                {
-                    slots--;
-                }
+                await TryDispatchAsync(context, light, cancellationToken);
             }
         }
     }
 
-    private async Task<bool> TryDispatchAsync(ProjectContext context, WorkItem light, CancellationToken cancellationToken)
+    private async Task TryDispatchAsync(ProjectContext context, WorkItem light, CancellationToken cancellationToken)
     {
         WorkItem item;
         try
         {
             item = await context.Tracker.GetAsync(light.Id, cancellationToken);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             context.Health.Waiting.Add($"{light.Id}: cannot read the ticket: {ex.Message}");
-            return false;
+            return;
         }
 
-        // Tickets of the same spec run one after the other.
-        if (item.Parent is not null && _store.OpenRuns().Any(r => r.Project == context.Name && r.ParentId == item.Parent.Id && r.State.UsesSlot()))
+        // Tickets of the same spec build on each other: the next one starts from the base branch, so it
+        // waits until the one before is merged. A run that gave up does not block the others.
+        var sibling = item.Parent is null ? null : _store.OpenRuns().FirstOrDefault(r =>
+            r.Project == context.Name && r.ParentId == item.Parent.Id && r.WorkItemId != item.Id
+            && (r.State.IsActive() || r.State == FactoryState.Published || r is { State: FactoryState.NeedsHuman, Phase: RunPhase.AwaitingAnswer }));
+        if (sibling is not null)
         {
-            context.Health.Waiting.Add($"{item.Id}: another ticket of spec {item.Parent.Id} is running");
-            return false;
+            context.Health.Waiting.Add($"{item.Id}: waits until ticket {sibling.WorkItemId} of the same spec {item.Parent!.Id} is merged");
+            return;
         }
 
         var intake = IntakeCheck.Evaluate(item, context.Options, _config.Signals);
         if (IntakeCheck.OnlyWaitingForPredecessors(intake))
         {
             context.Health.Waiting.Add($"{item.Id}: {intake.Problems[0]}");
-            return false;
+            return;
         }
 
         if (_config.Factory.ShadowMode)
@@ -336,7 +379,7 @@ public sealed partial class FactoryEngine
             }
 
             context.Health.Waiting.Add($"{item.Id}: shadow mode");
-            return false;
+            return;
         }
 
         var run = new RunRecord
@@ -347,6 +390,7 @@ public sealed partial class FactoryEngine
             WorkItemTitle = item.Title,
             WorkItemUrl = item.Url,
             ParentId = item.Parent?.Id,
+            Ticket = item,
             State = FactoryState.Ready,
             Phase = RunPhase.Intake,
             CreatedAt = _time.GetUtcNow(),
@@ -361,14 +405,13 @@ public sealed partial class FactoryEngine
                 comment: NeedsText("The ticket is not ready for the factory yet:", intake.Problems, context) +
                          $"\n\nFix it and set `{_config.Signals.Ready}` again.",
                 cancellationToken: cancellationToken);
-            return false;
+            return;
         }
 
         await MoveAsync(run, context, FactoryState.Claimed, RunPhase.Preparing, $"Claimed by run {run.RunId}.",
             comment: $"Claimed by run `{run.RunId}`. SpecSmelter now prepares the workspace and starts the agent.",
             cancellationToken: cancellationToken);
         await StartImplementationAsync(run, context, item, cancellationToken);
-        return true;
     }
 
     // ------------------------------------------------------------------ advancing runs
@@ -386,6 +429,18 @@ public sealed partial class FactoryEngine
             return;
         }
 
+        if (context.Options.SettingsError is not null)
+        {
+            // Without the settings there are no gates, and nobody knows whose word counts.
+            if (run.LastError is null)
+            {
+                run.LastError = "The run waits: the settings of the project cannot be read.";
+                _store.Save(run);
+            }
+
+            return;
+        }
+
         try
         {
             await AdvanceAsync(run, context, pollDue, cancellationToken);
@@ -395,11 +450,17 @@ public sealed partial class FactoryEngine
                 _store.Save(run);
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             _logger.LogWarning(ex, "Advancing run {RunId} failed", run.RunId);
+            var repeated = run.LastError == ex.Message;
             run.LastError = ex.Message;
             _store.Save(run);
+            if (repeated)
+            {
+                return;
+            }
+
             _store.AddEvent(run.RunId, "error", ex.Message);
             _bus.Publish("error", $"{run.RunId}: {ex.Message}", run.RunId, "error");
         }
@@ -407,10 +468,28 @@ public sealed partial class FactoryEngine
 
     private async Task AdvanceAsync(RunRecord run, ProjectContext context, bool pollDue, CancellationToken cancellationToken)
     {
-        if (run.State is FactoryState.Running or FactoryState.Review && run.StartedAt is { } started
-            && _time.GetUtcNow() - started > TimeSpan.FromMinutes(_config.Factory.RunTimeoutMinutes))
+        if (run.RetryAt is { } retryAt)
         {
-            await ToNeedsHumanAsync(run, context, $"The run exceeded the timeout of {_config.Factory.RunTimeoutMinutes} minutes.", RunPhase.Finished, cancellationToken);
+            if (_time.GetUtcNow() >= retryAt)
+            {
+                await ResumeAfterLimitAsync(run, context, cancellationToken);
+            }
+
+            return;
+        }
+
+        if (run.State is FactoryState.Running or FactoryState.Review && (run.WorkingSince ?? run.StartedAt) is { } since
+            && _time.GetUtcNow() - since > TimeSpan.FromMinutes(_config.Factory.RunTimeoutMinutes))
+        {
+            var stopped = await StopAgentsAsync(run, cancellationToken);
+            await ToNeedsHumanAsync(run, context, $"The run exceeded the timeout of {_config.Factory.RunTimeoutMinutes} minutes. {stopped}", RunPhase.Finished, cancellationToken);
+            return;
+        }
+
+        if (pollDue && run.PullRequestNumber is not null && run.State != FactoryState.Published
+            && (run.PublishedAt is not null || run.State == FactoryState.NeedsHuman)
+            && await FinishedByPeopleAsync(run, context, cancellationToken))
+        {
             return;
         }
 
@@ -432,6 +511,9 @@ public sealed partial class FactoryEngine
             case FactoryState.Review when run.PullRequestNumber is null || run.Phase == RunPhase.OpeningPullRequest:
                 await HandOverAsync(run, context, cancellationToken);
                 break;
+            case FactoryState.Review when run.Verdict is not null:
+                await ApplyVerdictAsync(run, context, run.Verdict, cancellationToken);
+                break;
             case FactoryState.Review when run.ReviewThreadId is null:
                 await StartReviewAsync(run, context, cancellationToken);
                 break;
@@ -439,7 +521,7 @@ public sealed partial class FactoryEngine
                 await WatchReviewAsync(run, context, cancellationToken);
                 break;
             case FactoryState.Published when pollDue:
-                await CheckMergeAsync(run, context, cancellationToken);
+                await CheckPullRequestAsync(run, context, cancellationToken);
                 break;
             case FactoryState.NeedsHuman when run.Phase == RunPhase.AwaitingAnswer:
                 await CheckForAnswerAsync(run, context, pollDue, cancellationToken);
@@ -455,7 +537,7 @@ public sealed partial class FactoryEngine
         {
             item ??= await context.Tracker.GetAsync(run.WorkItemId, cancellationToken);
             var repo = context.Options.Repository;
-            await _git.FetchAsync(repo.LocalPath, repo.Remote, cancellationToken);
+            await FetchAsync(context, cancellationToken);
             await _git.EnsureLocalExcludeAsync(repo.LocalPath, ".specsmelter/", cancellationToken);
             await _runner.PrepareAsync(repo.LocalPath, cancellationToken);
 
@@ -489,9 +571,11 @@ public sealed partial class FactoryEngine
             run.ThreadId = handle.Id;
             run.ThreadLink = handle.Link;
             run.WorktreePath = handle.WorktreePath;
+            run.AgentProcess = handle.Process;
             run.Harness = harnessRef.Harness;
             run.Model = harnessRef.Model ?? harness.DefaultModel;
             run.StartedAt ??= _time.GetUtcNow();
+            run.WorkingSince = _time.GetUtcNow();
             run.AwaitingTurnSince = _time.GetUtcNow();
 
             if (run.State == FactoryState.Claimed)
@@ -508,7 +592,7 @@ public sealed partial class FactoryEngine
                 _store.AddEvent(run.RunId, "agent", $"Agent started again on branch {run.Branch}.");
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             _logger.LogWarning(ex, "Starting run {RunId} failed", run.RunId);
             await ToNeedsHumanAsync(run, context, "Could not start the agent run: " + ex.Message, RunPhase.Finished, cancellationToken);
@@ -519,7 +603,7 @@ public sealed partial class FactoryEngine
     {
         var handle = ImplementationHandle(run);
         var status = await _runner.GetStatusAsync(handle, cancellationToken);
-        await NoteRunnerDetailsAsync(run, status, cancellationToken);
+        NoteRunnerDetails(run, status);
 
         switch (status.Activity)
         {
@@ -539,8 +623,11 @@ public sealed partial class FactoryEngine
             case RunnerActivity.WaitingForInput:
                 await ToNeedsHumanAsync(run, context, "The agent asks: " + (status.LastMessage ?? "(see the thread)"), RunPhase.AwaitingAnswer, cancellationToken);
                 return;
+            case RunnerActivity.Lost:
+                await RestartLostTurnAsync(run, context, status, cancellationToken);
+                return;
             case RunnerActivity.Failed:
-                if (WithinTurnGrace(run))
+                if (WithinTurnGrace(run) || await WaitForLimitAsync(run, context, status, cancellationToken))
                 {
                     return;
                 }
@@ -568,7 +655,7 @@ public sealed partial class FactoryEngine
         var result = ResultFiles.ReadAgentResult(worktree);
         if (result is null)
         {
-            if (WithinTurnGrace(run))
+            if (WithinTurnGrace(run) || await WaitForLimitAsync(run, context, status, cancellationToken))
             {
                 return;
             }
@@ -579,7 +666,8 @@ public sealed partial class FactoryEngine
             return;
         }
 
-        run.AwaitingTurnSince = null;
+        NoteTurnEnded(run);
+        await PostDiscoveriesAsync(run, context, result.Discoveries, cancellationToken);
         if (result.IsBlocked || !result.IsDone)
         {
             var questions = result.Questions.Count > 0 ? " Questions: " + string.Join(" ", result.Questions.Select((q, i) => $"({i + 1}) {q}")) : "";
@@ -588,10 +676,15 @@ public sealed partial class FactoryEngine
         }
 
         run.Summary = result.Summary;
-        await RunGatesAsync(run, context, worktree, handle, cancellationToken);
+        if (result.Criteria.Count > 0)
+        {
+            run.Proofs = result.Criteria.Where(c => !string.IsNullOrWhiteSpace(c.Criterion)).Take(50).ToList();
+        }
+
+        await RunGatesAsync(run, context, worktree, cancellationToken);
     }
 
-    private async Task RunGatesAsync(RunRecord run, ProjectContext context, string worktree, RunnerHandle handle, CancellationToken cancellationToken)
+    private async Task RunGatesAsync(RunRecord run, ProjectContext context, string worktree, CancellationToken cancellationToken)
     {
         run.Phase = RunPhase.Gating;
         _store.Save(run);
@@ -611,6 +704,11 @@ public sealed partial class FactoryEngine
             problems.Add($"There are no commits on the branch compared to {context.BaseRef}.");
         }
 
+        if (run.PushedCommit is { } pushed && !await _git.ContainsCommitAsync(worktree, pushed, cancellationToken))
+        {
+            problems.Add($"The branch does not contain the pushed commit {pushed} any more. Do not rewrite pushed commits: bring it back (see `git reflog`) and commit on top of it.");
+        }
+
         var changed = await _git.ChangedFilesAsync(worktree, context.BaseRef, cancellationToken);
         var violations = DiffScope.Violations(changed, context.Options.ProtectedPaths);
         if (violations.Count > 0)
@@ -624,20 +722,14 @@ public sealed partial class FactoryEngine
 
         if (problems.Count > 0)
         {
-            await RepairOrEscalateAsync(run, context, handle, Briefs.Scope(problems), "Worktree check failed: " + string.Join(" ", problems), cancellationToken);
+            await RepairOrEscalateAsync(run, context, Briefs.Scope(problems), "Worktree check failed: " + string.Join(" ", problems), cancellationToken);
             return;
         }
 
-        var results = await _gate.RunAsync(worktree, context.Options, _paths.RunDirectory(run.RunId), run.RepairRound, cancellationToken);
-        run.GateSummary = results.Count == 0
-            ? "no gates configured"
-            : string.Join(", ", results.Select(r => $"{r.Name} {(r.Passed ? "passed" : r.TimedOut ? "timed out" : $"failed ({r.ExitCode})")}"));
-        _store.AddEvent(run.RunId, "gate", "Script gate: " + run.GateSummary);
-
-        var failed = results.Where(r => !r.Passed).ToList();
+        var failed = await RunScriptGateAsync(run, context, worktree, cancellationToken);
         if (failed.Count > 0)
         {
-            await RepairOrEscalateAsync(run, context, handle, Briefs.Repair(failed, run.RepairRound + 1, _config.Factory.RepairRounds), "Script gate failed: " + run.GateSummary, cancellationToken);
+            await RepairOrEscalateAsync(run, context, Briefs.Repair(failed, run.RepairRound + 1, _config.Factory.RepairRounds), "Script gate failed: " + run.GateSummary, cancellationToken);
             return;
         }
 
@@ -647,7 +739,22 @@ public sealed partial class FactoryEngine
         await HandOverAsync(run, context, cancellationToken);
     }
 
-    private async Task RepairOrEscalateAsync(RunRecord run, ProjectContext context, RunnerHandle handle, string message, string reason, CancellationToken cancellationToken)
+    /// <summary>Runs the project's commands on the current commit. Returns the failed ones; when none failed, the commit counts as tested.</summary>
+    private async Task<IReadOnlyList<GateResult>> RunScriptGateAsync(RunRecord run, ProjectContext context, string worktree, CancellationToken cancellationToken)
+    {
+        var commit = await _git.CommitAsync(worktree, "HEAD", cancellationToken);
+        var results = await _gate.RunAsync(worktree, context.Options, _paths.RunDirectory(run.RunId), run.RepairRound, cancellationToken);
+        run.GateSummary = results.Count == 0
+            ? "no gates configured"
+            : string.Join(", ", results.Select(r => $"{r.Name} {(r.Passed ? "passed" : r.TimedOut ? "timed out" : $"failed ({r.ExitCode})")}"));
+        _store.AddEvent(run.RunId, "gate", "Script gate: " + run.GateSummary);
+        var failed = results.Where(r => !r.Passed).ToList();
+        run.GatedCommit = failed.Count == 0 ? commit : null;
+        _store.Save(run);
+        return failed;
+    }
+
+    private async Task RepairOrEscalateAsync(RunRecord run, ProjectContext context, string message, string reason, CancellationToken cancellationToken)
     {
         if (run.RepairRound >= _config.Factory.RepairRounds)
         {
@@ -656,9 +763,7 @@ public sealed partial class FactoryEngine
         }
 
         run.RepairRound++;
-        ResultFiles.Clear(run.WorktreePath!, AgentResult.RelativePath);
-        await _runner.SendAsync(handle, message, cancellationToken);
-        run.AwaitingTurnSince = _time.GetUtcNow();
+        await SendToImplementerAsync(run, context, message, cancellationToken);
         await MoveAsync(run, context, FactoryState.Running, RunPhase.Repairing, $"{reason}. Repair round {run.RepairRound} of {_config.Factory.RepairRounds}.", cancellationToken: cancellationToken);
     }
 
@@ -667,9 +772,7 @@ public sealed partial class FactoryEngine
         run.Phase = RunPhase.OpeningPullRequest;
         _store.Save(run);
         var repo = context.Options.Repository;
-        var token = await context.GitHost.GetPushTokenAsync(cancellationToken);
-        await _git.PushAsync(repo.LocalPath, context.GitHost.PushUrl, run.Branch!, token, cancellationToken);
-        _store.AddEvent(run.RunId, "push", $"Pushed {run.Branch} to {context.GitHost.PushUrl}.");
+        await PushAsync(run, context, cancellationToken);
 
         var item = await context.Tracker.GetAsync(run.WorkItemId, cancellationToken);
         var pr = await context.GitHost.CreatePullRequestAsync(
@@ -685,13 +788,14 @@ public sealed partial class FactoryEngine
         run.PullRequestNumber = pr.Number;
         run.PullRequestId = pr.Id;
         run.PullRequestUrl = pr.Url;
+        run.FeedbackSince ??= _time.GetUtcNow();
         run.Phase = RunPhase.Reviewing;
         run.ReviewThreadId = null;
         _store.Save(run);
-        _store.AddEvent(run.RunId, "pull-request", $"Draft pull request {pr.Url}");
-        _bus.Publish("pull-request", $"{run.RunId}: draft pull request {pr.Url}", run.RunId);
         if (isNew)
         {
+            _store.AddEvent(run.RunId, "pull-request", $"Draft pull request {pr.Url}");
+            _bus.Publish("pull-request", $"{run.RunId}: draft pull request {pr.Url}", run.RunId);
             await SafeCommentAsync(run, context, $"Draft pull request opened: {pr.Url}", cancellationToken);
         }
 
@@ -703,22 +807,24 @@ public sealed partial class FactoryEngine
         var item = await context.Tracker.GetAsync(run.WorkItemId, cancellationToken);
         var harnessRef = context.Agents.Review;
         var harness = _config.ResolveHarness(harnessRef.Harness);
-        var round = run.ReviewRound + 1;
-        var brief = Briefs.Review(run, item, context.Options, _config.Factory, context.BaseRef);
+        var number = Math.Max(run.ReviewsStarted, run.ReviewRound) + 1;
+
+        // The review judges against the text that passed the intake check, not against a later edit.
+        var brief = Briefs.Review(run, run.Ticket ?? item, context.Options, _config.Factory, context.BaseRef);
         var runDirectory = _paths.RunDirectory(run.RunId);
-        await File.WriteAllTextAsync(Path.Combine(runDirectory, $"review-brief-{round}.md"), brief, cancellationToken);
+        await File.WriteAllTextAsync(Path.Combine(runDirectory, $"review-brief-{number}.md"), brief, cancellationToken);
 
         var handle = await _runner.StartAsync(
             new RunnerStartRequest
             {
                 RunId = run.RunId,
                 Role = AgentRole.Review,
-                Title = $"Review {context.Name} {item.CommitReference} round {round}",
+                Title = $"Review {context.Name} {item.CommitReference} round {number}",
                 Prompt = brief,
                 RepositoryPath = context.Options.Repository.LocalPath,
                 StartPoint = run.Branch!,
-                Branch = string.Create(CultureInfo.InvariantCulture, $"{run.Branch}-review-{round}"),
-                WorktreePath = Path.Combine(_paths.WorktreeDirectory, run.RunId, string.Create(CultureInfo.InvariantCulture, $"review-{round}")),
+                Branch = string.Create(CultureInfo.InvariantCulture, $"{run.Branch}-review-{number}"),
+                WorktreePath = Path.Combine(_paths.WorktreeDirectory, run.RunId, string.Create(CultureInfo.InvariantCulture, $"review-{number}")),
                 HarnessName = harnessRef.Harness,
                 Harness = harness,
                 Model = harnessRef.Model,
@@ -729,18 +835,21 @@ public sealed partial class FactoryEngine
         run.ReviewThreadId = handle.Id;
         run.ReviewThreadLink = handle.Link;
         run.ReviewWorktreePath = handle.WorktreePath;
+        run.ReviewProcess = handle.Process;
+        run.ReviewsStarted = number;
+        run.ReviewCommit = run.GatedCommit;
         run.ReviewHarness = harnessRef.Harness;
         run.ReviewModel = harnessRef.Model ?? harness.DefaultModel;
         run.Phase = RunPhase.Reviewing;
         run.AwaitingTurnSince = _time.GetUtcNow();
         _store.Save(run);
-        _store.AddEvent(run.RunId, "review", $"Review round {round} started with {run.ReviewHarness}{ModelSuffix(run.ReviewModel)}.");
-        _bus.Publish("review", $"{run.RunId}: review round {round} started with {run.ReviewHarness}.", run.RunId);
+        _store.AddEvent(run.RunId, "review", $"Review {number} started with {run.ReviewHarness}{ModelSuffix(run.ReviewModel)}.");
+        _bus.Publish("review", $"{run.RunId}: review {number} started with {run.ReviewHarness}.", run.RunId);
     }
 
     private async Task WatchReviewAsync(RunRecord run, ProjectContext context, CancellationToken cancellationToken)
     {
-        var handle = new RunnerHandle(run.Runner ?? _runner.Kind, run.ReviewThreadId!, run.ReviewWorktreePath, run.ReviewThreadLink);
+        var handle = ReviewHandle(run);
         var status = await _runner.GetStatusAsync(handle, cancellationToken);
         if (status.WorktreePath is not null && run.ReviewWorktreePath != status.WorktreePath)
         {
@@ -752,6 +861,7 @@ public sealed partial class FactoryEngine
             run.ReviewThreadLink = status.Link;
         }
 
+        CountUsage(run, status);
         switch (status.Activity)
         {
             case RunnerActivity.Running:
@@ -763,8 +873,11 @@ public sealed partial class FactoryEngine
             case RunnerActivity.WaitingForInput:
                 await ToNeedsHumanAsync(run, context, "The review agent asks: " + (status.LastMessage ?? "(see the thread)"), RunPhase.Finished, cancellationToken);
                 return;
+            case RunnerActivity.Lost:
+                await RestartLostTurnAsync(run, context, status, cancellationToken);
+                return;
             case RunnerActivity.Failed:
-                if (!WithinTurnGrace(run))
+                if (!WithinTurnGrace(run) && !await WaitForLimitAsync(run, context, status, cancellationToken))
                 {
                     await ToNeedsHumanAsync(run, context, "The review run failed: " + (status.Error ?? "unknown error"), RunPhase.Finished, cancellationToken);
                 }
@@ -777,7 +890,7 @@ public sealed partial class FactoryEngine
         var review = run.ReviewWorktreePath is null ? null : ResultFiles.ReadReviewResult(run.ReviewWorktreePath);
         if (review is null)
         {
-            if (!WithinTurnGrace(run))
+            if (!WithinTurnGrace(run) && !await WaitForLimitAsync(run, context, status, cancellationToken))
             {
                 await ToNeedsHumanAsync(run, context, $"The review run ended without `{ReviewResult.RelativePath}`.", RunPhase.Finished, cancellationToken);
             }
@@ -786,51 +899,83 @@ public sealed partial class FactoryEngine
         }
 
         run.ReviewRound++;
-        run.AwaitingTurnSince = null;
-        var pr = new PullRequestInfo(run.PullRequestId ?? "", run.PullRequestNumber ?? 0, run.PullRequestUrl ?? "", run.Branch!);
-        await context.GitHost.CommentOnPullRequestAsync(pr, ReviewComment(run, review), cancellationToken);
-        _store.AddEvent(run.RunId, "review", $"Review round {run.ReviewRound}: {review.Verdict}, {review.Findings.Count} finding(s), {review.BlockingFindings.Count} blocking.");
+        NoteTurnEnded(run);
+        run.Reviews.Add(new ReviewNote(run.ReviewsStarted, run.ReviewCommit, review.Verdict, Shorten(review.Summary) ?? "", review.Findings.Select(f => f.ToString()).ToList(), review.NeedsPerson));
+        run.Verdict = review;
+        run.VerdictPosted = false;
+        _store.Save(run);
+        _store.AddEvent(run.RunId, "review", $"Review {run.ReviewsStarted}: {review.Verdict}, {review.Findings.Count} finding(s), {review.BlockingFindings.Count} blocking.");
+        await ApplyVerdictAsync(run, context, review, cancellationToken);
+    }
 
-        if (review.Approves)
+    /// <summary>
+    /// Acts on a verdict that is already in the run record. When the host fails in between, the next
+    /// tick goes on here; the review itself is never paid for or counted twice.
+    /// </summary>
+    private async Task ApplyVerdictAsync(RunRecord run, ProjectContext context, ReviewResult review, CancellationToken cancellationToken)
+    {
+        var pr = PullRequestOf(run);
+        if (!run.VerdictPosted)
         {
+            await context.GitHost.CommentOnPullRequestAsync(pr, ReviewComment(run, review), cancellationToken);
+            run.VerdictPosted = true;
+            _store.Save(run);
+        }
+
+        await PostDiscoveriesAsync(run, context, review.Discoveries, cancellationToken);
+
+        // The verdict is about one commit. If the branch moved on during the review, it says nothing about the rest.
+        var head = await _git.CommitAsync(run.WorktreePath!, "HEAD", cancellationToken);
+        var moved = run.ReviewCommit is not null && head != run.ReviewCommit;
+
+        if (review.Approves && !moved)
+        {
+            run.ReviewedChangeId = await _git.ChangeIdAsync(run.WorktreePath!, context.BaseRef, cancellationToken);
             await context.GitHost.PublishPullRequestAsync(pr, cancellationToken);
-            await MoveAsync(run, context, FactoryState.Published, RunPhase.WaitingForMerge, $"Review approved in round {run.ReviewRound}; pull request published.",
-                comment: $"Independent review approved. The pull request is ready for human review: {run.PullRequestUrl}\n\nThe branch policies and the risk tier decide the merge.",
+            var again = run.PublishedAt is not null;
+            run.PublishedAt ??= _time.GetUtcNow();
+            run.ReviewsToPublish ??= run.Reviews.Count;
+            await CleanupReviewAsync(run, context, cancellationToken);
+            run.Verdict = null;
+            await MoveAsync(run, context, FactoryState.Published, RunPhase.WaitingForMerge, $"Review approved in round {run.ReviewRound}; pull request {(again ? "updated" : "published")}.",
+                comment: $"Independent review approved. The pull request is {(again ? "updated and " : "")}ready for people: {run.PullRequestUrl}\n\n{WhoMerges(context)}",
                 cancellationToken: cancellationToken);
             return;
         }
 
         if (run.ReviewRound >= _config.Factory.ReviewRounds)
         {
-            await ToNeedsHumanAsync(run, context, $"The review still has blocking findings after {run.ReviewRound} round(s). See {run.PullRequestUrl}.", RunPhase.Finished, cancellationToken);
+            await CleanupReviewAsync(run, context, cancellationToken);
+            run.Verdict = null;
+            await ToNeedsHumanAsync(run, context,
+                moved
+                    ? $"The branch changed during the review, and no review round is left ({run.ReviewRound} used). See {run.PullRequestUrl}."
+                    : $"The review still has blocking findings after {run.ReviewRound} round(s). See {run.PullRequestUrl}.",
+                RunPhase.Finished, cancellationToken);
             return;
         }
 
-        ResultFiles.Clear(run.WorktreePath!, AgentResult.RelativePath);
-        run.ReviewThreadId = null;
-        await _runner.SendAsync(ImplementationHandle(run), Briefs.Fix(review, run.ReviewRound, _config.Factory.ReviewRounds), cancellationToken);
-        run.AwaitingTurnSince = _time.GetUtcNow();
-        run.RepairRound = 0;
+        if (review.Approves)
+        {
+            // The result file is still there, so the next step runs the gates and a review of the new commit.
+            await EndReviewAsync(run, context, cancellationToken);
+            await MoveAsync(run, context, FactoryState.Running, RunPhase.Gating, $"The branch moved to {head} during the review of {run.ReviewCommit}; gates and review run again.", cancellationToken: cancellationToken);
+            return;
+        }
+
+        await SendToImplementerAsync(run, context, Briefs.Fix(review, run.ReviewRound, _config.Factory.ReviewRounds), cancellationToken);
+        run.FixRounds++;
+        await EndReviewAsync(run, context, cancellationToken);
         await MoveAsync(run, context, FactoryState.Running, RunPhase.Fixing, $"Review found {review.BlockingFindings.Count} blocking finding(s); fix round {run.ReviewRound}.", cancellationToken: cancellationToken);
     }
 
-    private async Task CheckMergeAsync(RunRecord run, ProjectContext context, CancellationToken cancellationToken)
+    /// <summary>Forgets a verdict that led back to the implementer. The next move saves the record.</summary>
+    private async Task EndReviewAsync(RunRecord run, ProjectContext context, CancellationToken cancellationToken)
     {
-        var pr = new PullRequestInfo(run.PullRequestId ?? "", run.PullRequestNumber ?? 0, run.PullRequestUrl ?? "", run.Branch ?? "");
-        var status = await context.GitHost.GetPullRequestStatusAsync(pr, cancellationToken);
-        if (status == PullRequestStatus.Merged)
-        {
-            await MoveAsync(run, context, FactoryState.Done, RunPhase.Finished, "Pull request merged.",
-                comment: $"Pull request merged: {run.PullRequestUrl}. The factory is done with this ticket.",
-                cancellationToken: cancellationToken);
-            context.Health.ConsecutiveFailures = 0;
-            _store.SetSetting(FailureKey(context.Name), null);
-            await CleanupAsync(run, context, cancellationToken);
-        }
-        else if (status == PullRequestStatus.Closed)
-        {
-            await ToNeedsHumanAsync(run, context, $"The pull request was closed without a merge: {run.PullRequestUrl}", RunPhase.Finished, cancellationToken);
-        }
+        await CleanupReviewAsync(run, context, cancellationToken);
+        run.Verdict = null;
+        run.ReviewThreadId = null;
+        run.RepairRound = 0;
     }
 
     private async Task CheckForAnswerAsync(RunRecord run, ProjectContext context, bool pollDue, CancellationToken cancellationToken)
@@ -856,21 +1001,21 @@ public sealed partial class FactoryEngine
             return;
         }
 
-        var comments = (await context.Tracker.GetCommentsAsync(run.WorkItemId, run.WaitingSince.Value, cancellationToken))
+        var written = (await context.Tracker.GetCommentsAsync(run.WorkItemId, run.WaitingSince.Value, cancellationToken))
             .Where(c => !c.IsFromFactory)
             .ToList();
+        foreach (var ignored in written.Where(c => !context.Trusts(c.Author, c.AuthorHasAccess) && _ignoredComments.Add($"{run.RunId}:{c.Id}")))
+        {
+            _bus.Publish("answer", $"{run.RunId}: the comment by {ignored.Author} was not forwarded; only people in authorizedUsers answer agents.", run.RunId, "warn");
+        }
+
+        var comments = written.Where(c => context.Trusts(c.Author, c.AuthorHasAccess)).ToList();
         if (comments.Count == 0)
         {
             return;
         }
 
-        if (run.WorktreePath is not null)
-        {
-            ResultFiles.Clear(run.WorktreePath, AgentResult.RelativePath);
-        }
-
-        await _runner.SendAsync(handle, Briefs.Answer(comments), cancellationToken);
-        run.AwaitingTurnSince = _time.GetUtcNow();
+        await SendToImplementerAsync(run, context, Briefs.Answer(comments), cancellationToken);
         run.RepairRound = 0;
         await MoveAsync(run, context, FactoryState.Running, RunPhase.Implementing, $"Forwarded {comments.Count} answer(s) from the ticket to the agent.",
             comment: "Thanks. SpecSmelter forwarded the answer to the agent, which continues now.", cancellationToken: cancellationToken);
@@ -890,20 +1035,38 @@ public sealed partial class FactoryEngine
                 await _runner.CleanupAsync(ImplementationHandle(run), context.Options.Repository.LocalPath, cancellationToken);
             }
 
-            if (run.ReviewThreadId is not null)
-            {
-                await _runner.CleanupAsync(new RunnerHandle(run.Runner ?? _runner.Kind, run.ReviewThreadId, run.ReviewWorktreePath, null), context.Options.Repository.LocalPath, cancellationToken);
-            }
+            await CleanupReviewAsync(run, context, cancellationToken);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             _logger.LogWarning(ex, "Cleanup of run {RunId} failed", run.RunId);
         }
     }
 
+    /// <summary>A review worktree is of no use after the verdict; the findings are in the run record.</summary>
+    private async Task CleanupReviewAsync(RunRecord run, ProjectContext context, CancellationToken cancellationToken)
+    {
+        if (!_config.Factory.CleanupWorktrees || run.ReviewThreadId is null || run.ReviewWorktreePath is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _runner.CleanupAsync(ReviewHandle(run), context.Options.Repository.LocalPath, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "Removing the review worktree of run {RunId} failed", run.RunId);
+        }
+
+        run.ReviewWorktreePath = null;
+        _store.Save(run);
+    }
+
     // ------------------------------------------------------------------ transitions
 
-    private async Task ToNeedsHumanAsync(RunRecord run, ProjectContext context, string reason, RunPhase phase, CancellationToken cancellationToken)
+    private async Task ToNeedsHumanAsync(RunRecord run, ProjectContext context, string reason, RunPhase phase, CancellationToken cancellationToken, bool countsAsFailure = true)
     {
         if (!StateMachine.CanMove(run.State, FactoryState.NeedsHuman))
         {
@@ -923,7 +1086,7 @@ public sealed partial class FactoryEngine
             comment: NeedsText("The factory needs a human.", [reason], context) + "\n\n" + answerHint + LinkLine(run),
             cancellationToken: cancellationToken);
 
-        if (wasWorking && phase != RunPhase.AwaitingAnswer)
+        if (wasWorking && countsAsFailure && phase != RunPhase.AwaitingAnswer)
         {
             context.Health.ConsecutiveFailures++;
             _store.SetSetting(FailureKey(context.Name), context.Health.ConsecutiveFailures.ToString(CultureInfo.InvariantCulture));
@@ -955,6 +1118,15 @@ public sealed partial class FactoryEngine
             run.FinishedAt = _time.GetUtcNow();
         }
 
+        if (!to.IsActive())
+        {
+            run.RetryAt = null;
+        }
+        else if (!from.IsActive())
+        {
+            run.WorkingSince = _time.GetUtcNow();
+        }
+
         if (!to.WaitsForHuman())
         {
             run.Question = null;
@@ -976,8 +1148,9 @@ public sealed partial class FactoryEngine
             {
                 await context.Tracker.SetStateAsync(run.WorkItemId, to, cancellationToken);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
+                run.SignalUnsent = true;
                 run.LastError = "Could not update the ticket's signal: " + ex.Message;
                 _store.Save(run);
                 _bus.Publish("tracker", $"{run.RunId}: {run.LastError}", run.RunId, "error");
@@ -991,7 +1164,7 @@ public sealed partial class FactoryEngine
             {
                 await board.SyncAsync(run.WorkItemId, to, cancellationToken);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 _logger.LogWarning("Board {Board}: {Message}", board.Name, ex.Message);
                 _bus.Publish("board", $"{run.RunId}: could not move the card on {board.Name}: {ex.Message}", run.RunId, "warn");
@@ -1006,22 +1179,69 @@ public sealed partial class FactoryEngine
 
     private async Task SafeCommentAsync(RunRecord run, ProjectContext context, string text, CancellationToken cancellationToken)
     {
+        var state = StateMachine.SignalFor(run.State, _config.Signals) ?? run.State.ToString().ToLowerInvariant();
+        var comment = $"{TrackerText.CommentPrefix} · run `{run.RunId}` · `{state}`\n\n{text}";
         try
         {
-            var state = StateMachine.SignalFor(run.State, _config.Signals) ?? run.State.ToString().ToLowerInvariant();
-            await context.Tracker.CommentAsync(run.WorkItemId, $"{TrackerText.CommentPrefix} · run `{run.RunId}` · `{state}`\n\n{text}", cancellationToken);
+            await context.Tracker.CommentAsync(run.WorkItemId, comment, cancellationToken);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            _bus.Publish("tracker", $"{run.RunId}: comment failed: {ex.Message}", run.RunId, "error");
+            if (run.UnsentComments.Count < MaxUnsentComments)
+            {
+                run.UnsentComments.Add(comment);
+                _store.Save(run);
+            }
+
+            _bus.Publish("tracker", $"{run.RunId}: comment failed, SpecSmelter tries again: {ex.Message}", run.RunId, "error");
+        }
+    }
+
+    /// <summary>
+    /// Writes what the ticket still misses after an outage of the tracker, so that nobody waits for a
+    /// signal that never came. The signal of a run that another run replaced is dropped.
+    /// </summary>
+    private async Task SendUnsentAsync(CancellationToken cancellationToken)
+    {
+        foreach (var run in _store.UnsentRuns())
+        {
+            if (!_projects.TryGetValue(run.Project, out var context))
+            {
+                continue;
+            }
+
+            try
+            {
+                if (run.SignalUnsent)
+                {
+                    if ((_store.OpenRunFor(run.Project, run.WorkItemId)?.RunId ?? run.RunId) == run.RunId)
+                    {
+                        await context.Tracker.SetStateAsync(run.WorkItemId, run.State, cancellationToken);
+                    }
+
+                    run.SignalUnsent = false;
+                    _store.Save(run);
+                }
+
+                while (run.UnsentComments.Count > 0)
+                {
+                    await context.Tracker.CommentAsync(run.WorkItemId, run.UnsentComments[0], cancellationToken);
+                    run.UnsentComments.RemoveAt(0);
+                    _store.Save(run);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogWarning("Ticket {Ticket} of run {RunId} is still not up to date: {Message}", run.WorkItemId, run.RunId, ex.Message);
+            }
         }
     }
 
     // ------------------------------------------------------------------ helpers
 
-    private async Task NoteRunnerDetailsAsync(RunRecord run, RunnerStatus status, CancellationToken cancellationToken)
+    private void NoteRunnerDetails(RunRecord run, RunnerStatus status)
     {
-        var changed = false;
+        var changed = CountUsage(run, status);
         if (status.WorktreePath is not null && run.WorktreePath != status.WorktreePath)
         {
             run.WorktreePath = status.WorktreePath;
@@ -1052,12 +1272,16 @@ public sealed partial class FactoryEngine
         {
             _store.Save(run);
         }
-
-        await Task.CompletedTask;
     }
 
     private RunnerHandle ImplementationHandle(RunRecord run) =>
-        new(run.Runner ?? _runner.Kind, run.ThreadId!, run.WorktreePath, run.ThreadLink);
+        new(run.Runner ?? _runner.Kind, run.ThreadId!, run.WorktreePath, run.ThreadLink, run.AgentProcess);
+
+    private RunnerHandle ReviewHandle(RunRecord run) =>
+        new(run.Runner ?? _runner.Kind, run.ReviewThreadId!, run.ReviewWorktreePath, run.ReviewThreadLink, run.ReviewProcess);
+
+    private static PullRequestInfo PullRequestOf(RunRecord run) =>
+        new(run.PullRequestId ?? "", run.PullRequestNumber ?? 0, run.PullRequestUrl ?? "", run.Branch ?? "");
 
     private bool WithinTurnGrace(RunRecord run) =>
         run.AwaitingTurnSince is { } since && _time.GetUtcNow() - since < TurnGrace;
@@ -1137,11 +1361,23 @@ public sealed partial class FactoryEngine
         b.AppendLine();
         b.AppendLine("## Evidence");
         b.AppendLine();
+        if (run.Proofs.Count > 0)
+        {
+            b.AppendLine("The agent names these proofs for the acceptance criteria; the review checks them:");
+            b.AppendLine();
+            foreach (var proof in run.Proofs)
+            {
+                b.AppendLine($"- {OneLine(proof.Criterion)}: {OneLine(proof.Proof)}");
+            }
+
+            b.AppendLine();
+        }
+
         b.AppendLine($"- Script gate: {run.GateSummary}");
         b.AppendLine($"- Agent: {run.Harness}{ModelSuffix(run.Model)}; review: {context.Agents.Review.Harness}{ModelSuffix(context.Agents.Review.Model)}");
         b.AppendLine($"- Run: `{run.RunId}`" + (run.ThreadLink is null ? "" : $" ([agent thread]({run.ThreadLink}))"));
         b.AppendLine();
-        b.AppendLine("Opened by SpecSmelter. An independent review run comments on this pull request; a person approves the merge.");
+        b.AppendLine("Opened by SpecSmelter. An independent review run comments on this pull request. " + WhoMerges(context));
         if (context.Options.Repository.Kind == RepositoryKinds.GitHub && context.Options.Tracker.Kind == TrackerKinds.GitHub)
         {
             b.AppendLine();
@@ -1151,12 +1387,18 @@ public sealed partial class FactoryEngine
         return b.ToString();
     }
 
+    private static string WhoMerges(ProjectContext context) => context.Options.AutoMerge.Mode == AutoMergeModes.On
+        ? "A person merges it, or SpecSmelter does when a person released it and every rule for automatic merging passes."
+        : "A person merges it.";
+
+    private static string OneLine(string? text) => TrackerText.Sanitize(text).ReplaceLineEndings(" ");
+
     private static string ReviewComment(RunRecord run, ReviewResult review)
     {
         var b = new StringBuilder();
-        b.AppendLine($"{TrackerText.CommentPrefix} · independent review, round {run.ReviewRound} ({run.ReviewHarness}{ModelSuffix(run.ReviewModel)})");
+        b.AppendLine($"{TrackerText.CommentPrefix} · independent review {run.ReviewsStarted} ({run.ReviewHarness}{ModelSuffix(run.ReviewModel)})");
         b.AppendLine();
-        b.AppendLine($"**Verdict:** {review.Verdict}");
+        b.AppendLine($"**Verdict:** {review.Verdict}" + (run.ReviewCommit is null ? "" : $" for commit `{run.ReviewCommit}`"));
         if (!string.IsNullOrWhiteSpace(review.Summary))
         {
             b.AppendLine();
@@ -1173,6 +1415,12 @@ public sealed partial class FactoryEngine
             }
         }
 
+        if (!string.IsNullOrWhiteSpace(review.NeedsPerson))
+        {
+            b.AppendLine();
+            b.AppendLine($"**A person should look at this before the merge:** {OneLine(review.NeedsPerson)}");
+        }
+
         b.AppendLine();
         b.AppendLine("An AI review is decision support, not an approval.");
         return b.ToString();
@@ -1185,6 +1433,10 @@ public sealed partial class FactoryEngine
     private static string LaneKey(string project) => $"lane-paused:{project}";
 
     private static string FailureKey(string project) => $"failures:{project}";
+
+    private static string AutoMergeOffKey(string project) => $"auto-merge-off:{project}";
+
+    private static string MergeWatchKey(string project) => $"auto-merge-watch:{project}";
 
     [GeneratedRegex("[^a-z0-9]+")]
     private static partial Regex SlugRegex();

@@ -59,7 +59,7 @@
     <section class="card">
       <div class="card-head">
         <h2>Pipeline</h2>
-        <span class="hint">People start work with <span class="tag" id="sig-approved">spec-approved</span> and <span class="tag" id="sig-ready">ready-for-agent</span>. Everything else is the factory's.</span>
+        <span class="hint">People start work with <span class="tag" id="sig-approved">spec-approved</span> and <span class="tag" id="sig-ready">ready-for-agent</span>, and may release merges with <span class="tag" id="sig-merge">auto-merge</span>. Everything else is the factory's.</span>
       </div>
       <div class="pipeline" id="pipeline"></div>
       <div class="returns" id="returns"></div>
@@ -81,22 +81,28 @@
       <div id="active" class="run-grid"></div>
     </section>
 
-    <div class="two-col">
-      <section class="card">
-        <div class="card-head">
-          <h2>Projects</h2>
-        </div>
-        <div id="projects" class="table-wrap"></div>
-      </section>
+    <section class="card">
+      <div class="card-head">
+        <h2>Projects</h2>
+      </div>
+      <div id="projects" class="table-wrap"></div>
+    </section>
 
-      <section class="card">
-        <div class="card-head">
-          <h2>Live events</h2>
-          <span class="live-dot" id="live-dot" title="Event stream"></span>
-        </div>
-        <ol id="events" class="events"></ol>
-      </section>
-    </div>
+    <section class="card">
+      <div class="card-head">
+        <h2>Live events</h2>
+        <span class="live-dot" id="live-dot" title="Event stream"></span>
+      </div>
+      <ol id="events" class="events"></ol>
+    </section>
+
+    <section class="card" id="metrics-card" hidden>
+      <div class="card-head">
+        <h2>Last 30 days</h2>
+        <span class="hint">Cost is known only for agents that report it.</span>
+      </div>
+      <div id="metrics" class="table-wrap"></div>
+    </section>
 
     <section class="card">
       <div class="card-head">

@@ -81,14 +81,22 @@ public sealed partial class T3CodeRunner(T3Options options, IProcessRunner proce
         return ParseStatus(result.StdOut);
     }
 
-    public async Task SendAsync(RunnerHandle handle, string message, CancellationToken cancellationToken)
+    public async Task<RunnerHandle> SendAsync(RunnerHandle handle, RunnerFollowUp followUp, CancellationToken cancellationToken)
     {
-        var result = await T3Async(["thread", "send", handle.Id, "-"], message, cancellationToken);
+        var result = await T3Async(["thread", "send", handle.Id, "-"], followUp.Message, cancellationToken);
         if (!result.Success)
         {
             throw new RunnerException($"t3 thread send failed ({result.ExitCode}): {result.Combined}");
         }
+
+        return handle;
     }
+
+    /// <summary>
+    /// The t3 command line has no way to interrupt a thread: a message only queues behind the current
+    /// turn. The engine keeps the run slot taken until the thread ends.
+    /// </summary>
+    public Task<bool> StopAsync(RunnerHandle handle, CancellationToken cancellationToken) => Task.FromResult(false);
 
     public Task CleanupAsync(RunnerHandle handle, string repositoryPath, CancellationToken cancellationToken)
     {

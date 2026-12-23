@@ -35,18 +35,8 @@ public sealed record WorkItemParent(string Id, string Title, string Url, string 
 
 public sealed record PredecessorInfo(string Id, string Title, bool IsDone);
 
-public sealed record TrackerComment(string Id, string Author, string Text, DateTimeOffset CreatedAt, bool IsFromFactory);
-
-public sealed record PullRequestInfo(string Id, int Number, string Url, string Branch);
-
-public enum PullRequestStatus
-{
-    Open,
-    Draft,
-    Merged,
-    Closed,
-    Unknown,
-}
+/// <param name="AuthorHasAccess">False when the host says that the author has no rights on the repository.</param>
+public sealed record TrackerComment(string Id, string Author, string Text, DateTimeOffset CreatedAt, bool IsFromFactory, bool AuthorHasAccess = true);
 
 /// <summary>The durable record of one run: one ticket on its way through the state machine.</summary>
 public sealed class RunRecord
@@ -118,6 +108,11 @@ public sealed class RunRecord
 
     public DateTimeOffset? FinishedAt { get; set; }
 
+    /// <summary>When the agents last got to work: the run timeout counts from here, so waiting for people is free.</summary>
+    public DateTimeOffset? WorkingSince { get; set; }
+
+    public DateTimeOffset? PublishedAt { get; set; }
+
     /// <summary>When the run last went to a needs-* state; tracker comments after this are answers.</summary>
     public DateTimeOffset? WaitingSince { get; set; }
 
@@ -127,7 +122,160 @@ public sealed class RunRecord
     /// <summary>The worktree path that received the brief file.</summary>
     public string? BriefWrittenTo { get; set; }
 
+    /// <summary>The agent process of the headless runner, to find or stop it after a restart.</summary>
+    public string? AgentProcess { get; set; }
+
+    public string? ReviewProcess { get; set; }
+
+    /// <summary>How often an agent process was lost in a row (restart, crash) and started again.</summary>
+    public int LostTurns { get; set; }
+
+    /// <summary>A thread that could not be stopped. It keeps its run slot until it ends.</summary>
+    public string? LeftoverThreadId { get; set; }
+
+    public DateTimeOffset? LeftoverSince { get; set; }
+
+    /// <summary>The agent's provider refused work because of a usage limit; try again at this time.</summary>
+    public DateTimeOffset? RetryAt { get; set; }
+
+    public int LimitRetries { get; set; }
+
+    /// <summary>The last message to the implementer, to send it again when a turn was cut off.</summary>
+    public string? LastInstruction { get; set; }
+
+    /// <summary>Tokens and cost, as far as the agents report them.</summary>
+    public AgentUsage? Usage { get; set; }
+
+    /// <summary>The agent turn whose usage was added last, so no turn counts twice.</summary>
+    public string? LastCountedTurn { get; set; }
+
+    /// <summary>The commit the script gate last passed on.</summary>
+    public string? GatedCommit { get; set; }
+
+    /// <summary>The commit SpecSmelter pushed last. Agents must build on it, not rewrite it.</summary>
+    public string? PushedCommit { get; set; }
+
+    public DateTimeOffset? PushedAt { get; set; }
+
+    /// <summary>Checks that ran on a commit of this pull request. A new commit is not green before they ran on it too.</summary>
+    public List<string> KnownChecks { get; set; } = [];
+
+    /// <summary>The ticket and its spec as the intake check saw them. The review judges the change against this text.</summary>
+    public WorkItem? Ticket { get; set; }
+
+    /// <summary>All review runs of this run; <see cref="ReviewRound"/> starts again for each follow-up.</summary>
+    public int ReviewsStarted { get; set; }
+
+    /// <summary>The commit the current review looks at.</summary>
+    public string? ReviewCommit { get; set; }
+
+    /// <summary>The change the last review approved, by content (see <c>IGit.ChangeIdAsync</c>).</summary>
+    public string? ReviewedChangeId { get; set; }
+
+    public List<ReviewNote> Reviews { get; set; } = [];
+
+    /// <summary>A verdict whose consequences (comment, publishing, fix round) are not all done yet.</summary>
+    public ReviewResult? Verdict { get; set; }
+
+    public bool VerdictPosted { get; set; }
+
+    /// <summary>How many reviews it took until the pull request was published.</summary>
+    public int? ReviewsToPublish { get; set; }
+
+    /// <summary>Rounds in which the implementer had to correct its work after a review, red CI or feedback from people.</summary>
+    public int FixRounds { get; set; }
+
+    public List<CriterionProof> Proofs { get; set; } = [];
+
+    /// <summary>Side findings outside the ticket, already posted as a comment.</summary>
+    public List<string> Discoveries { get; set; } = [];
+
+    /// <summary>Follow-up rounds after the pull request was published.</summary>
+    public int PullRequestRound { get; set; }
+
+    /// <summary>Feedback on the pull request up to this time was handed to the agent.</summary>
+    public DateTimeOffset? FeedbackSince { get; set; }
+
+    /// <summary>The last reason a published pull request waits for, so people are told once.</summary>
+    public string? PullRequestNote { get; set; }
+
+    public AutoMergeRecord? AutoMerge { get; set; }
+
+    /// <summary>The ticket does not show the state of the run yet, because the tracker could not be reached.</summary>
+    public bool SignalUnsent { get; set; }
+
+    /// <summary>Comments for the ticket that could not be written yet.</summary>
+    public List<string> UnsentComments { get; set; } = [];
+
     public string Key => $"{Project}:{WorkItemId}";
+}
+
+/// <summary>What one review said, kept so that the next review can check it.</summary>
+public sealed record ReviewNote(int Number, string? Commit, string Verdict, string Summary, IReadOnlyList<string> Findings, string? NeedsPerson = null);
+
+/// <summary>Tokens and cost of the agent turns of a run.</summary>
+public sealed record AgentUsage(long InputTokens, long CachedInputTokens, long OutputTokens, decimal? CostUsd)
+{
+    public AgentUsage Add(AgentUsage other) => new(
+        InputTokens + other.InputTokens,
+        CachedInputTokens + other.CachedInputTokens,
+        OutputTokens + other.OutputTokens,
+        CostUsd is null && other.CostUsd is null ? null : (CostUsd ?? 0) + (other.CostUsd ?? 0));
+}
+
+/// <summary>What the automatic merge decided about a pull request, and what it did.</summary>
+public sealed class AutoMergeRecord
+{
+    public AutoMergeVerdict Verdict { get; set; }
+
+    /// <summary>Why the pull request waits for a person or for a check.</summary>
+    public List<string> Reasons { get; set; } = [];
+
+    /// <summary>The commit the verdict is about.</summary>
+    public string? Commit { get; set; }
+
+    /// <summary>When every rule passed for the first time.</summary>
+    public DateTimeOffset? PassedAt { get; set; }
+
+    /// <summary>Set when people sent back or closed a pull request that had passed every rule: the rules were wrong.</summary>
+    public bool Contradicted { get; set; }
+
+    /// <summary>The reasons people were told last, so the same comment is not written twice.</summary>
+    public string? Reported { get; set; }
+
+    public int Comments { get; set; }
+
+    /// <summary>How often SpecSmelter merged the base branch into this pull request.</summary>
+    public int BranchUpdates { get; set; }
+
+    /// <summary>A commit in the worktree whose gates are red. It goes to the agent as soon as a run slot is free.</summary>
+    public string? RedCommit { get; set; }
+
+    public List<RedGate> RedGates { get; set; } = [];
+
+    public string? RequestedCommit { get; set; }
+
+    public DateTimeOffset? RequestedAt { get; set; }
+
+    /// <summary>The host refused the last request. If the pull request is merged later, a person did it.</summary>
+    public bool Refused { get; set; }
+
+    /// <summary>SpecSmelter merged the pull request.</summary>
+    public bool Merged { get; set; }
+}
+
+public sealed record RedGate(string Name, string Log);
+
+public enum AutoMergeVerdict
+{
+    /// <summary>Something is still running, for example CI.</summary>
+    Waiting,
+
+    /// <summary>A rule says no; a person merges.</summary>
+    Person,
+
+    /// <summary>Every rule passed.</summary>
+    Passed,
 }
 
 public sealed record RunEvent(long Id, string RunId, DateTimeOffset At, string Kind, string Message, FactoryState? From, FactoryState? To);

@@ -9,6 +9,9 @@ namespace SpecSmelter.Core.Domain;
 /// running --script gate FAIL, repair round left--> running
 /// review --findings, fix round left--> running
 /// review --no open findings--> published --merged--> done
+/// published --red CI, feedback from people or a conflict, follow-up round left--> running
+/// published --the base branch changed the reviewed change--> review
+/// running | review --a person merged the pull request during a follow-up--> done
 /// any running state --BLOCKED, limit, timeout or budget--> needs-human
 /// needs-human --answer forwarded to the agent--> running
 /// needs-info | needs-human --person sets ready again--> ready
@@ -20,9 +23,9 @@ public static class StateMachine
     {
         [FactoryState.Ready] = [FactoryState.Claimed, FactoryState.NeedsInfo, FactoryState.Cancelled],
         [FactoryState.Claimed] = [FactoryState.Running, FactoryState.NeedsHuman, FactoryState.Ready, FactoryState.Cancelled],
-        [FactoryState.Running] = [FactoryState.Running, FactoryState.Review, FactoryState.NeedsHuman, FactoryState.Cancelled],
-        [FactoryState.Review] = [FactoryState.Running, FactoryState.Published, FactoryState.NeedsHuman, FactoryState.Cancelled],
-        [FactoryState.Published] = [FactoryState.Done, FactoryState.NeedsHuman, FactoryState.Cancelled],
+        [FactoryState.Running] = [FactoryState.Running, FactoryState.Review, FactoryState.Done, FactoryState.NeedsHuman, FactoryState.Cancelled],
+        [FactoryState.Review] = [FactoryState.Running, FactoryState.Published, FactoryState.Done, FactoryState.NeedsHuman, FactoryState.Cancelled],
+        [FactoryState.Published] = [FactoryState.Running, FactoryState.Review, FactoryState.Done, FactoryState.NeedsHuman, FactoryState.Cancelled],
         [FactoryState.NeedsInfo] = [FactoryState.Ready, FactoryState.Cancelled],
         [FactoryState.NeedsHuman] = [FactoryState.Ready, FactoryState.Running, FactoryState.Published, FactoryState.Done, FactoryState.Cancelled],
         [FactoryState.Done] = [],

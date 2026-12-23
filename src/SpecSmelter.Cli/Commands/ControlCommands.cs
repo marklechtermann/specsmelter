@@ -39,7 +39,7 @@ public sealed class ResumeCommand : AsyncCommand<ResumeCommand.Settings>
     public sealed class Settings : ConfigSettings
     {
         [CommandOption("--project <NAME>")]
-        [Description("Resume only this project's lane after the circuit breaker paused it.")]
+        [Description("Resume this project: its lane after the circuit breaker, and automatic merging after a red base branch.")]
         public string? Project { get; init; }
     }
 
@@ -139,7 +139,7 @@ public sealed class RunsCommand : AsyncCommand<RunsCommand.Settings>
                 $"[bold]{Markup.Escape(run.RunId)}[/]\n[grey]{Markup.Escape(run.Project)}[/]",
                 $"{Markup.Escape(run.WorkItemId)} {Markup.Escape(StatusCommand.Short(run.WorkItemTitle, 48))}",
                 Cli.StateMarkup(run.State.ToString()) + phase,
-                $"repair {run.RepairRound}\nreview {run.ReviewRound}",
+                $"repair {run.RepairRound}\nreview {run.ReviewRound}" + (run.PullRequestRound > 0 ? $"\nfollow-up {run.PullRequestRound}" : ""),
                 Markup.Escape(run.Harness ?? "-"),
                 Cli.Ago(run.CreatedAt),
                 links.Count == 0 ? "-" : string.Join(" ", links));
@@ -204,6 +204,27 @@ public sealed class ShowCommand : AsyncCommand<ShowCommand.Settings>
         if (run.PullRequestUrl is not null)
         {
             grid.AddRow("[grey]Pull request[/]", $"[link]{Markup.Escape(run.PullRequestUrl)}[/]");
+        }
+
+        if (run.PullRequestNote is not null)
+        {
+            grid.AddRow("[grey]Note[/]", Markup.Escape(run.PullRequestNote));
+        }
+
+        if (run.AutoMerge is { } merge)
+        {
+            var verdict = merge.Merged ? "merged by SpecSmelter" : merge.Verdict switch
+            {
+                AutoMergeVerdict.Passed => "every rule passed",
+                AutoMergeVerdict.Waiting => "waits: ",
+                _ => "a person merges: ",
+            } + string.Join(" ", merge.Reasons);
+            grid.AddRow("[grey]Automatic merge[/]", Markup.Escape(verdict));
+        }
+
+        if (run.Usage is { } usage)
+        {
+            grid.AddRow("[grey]Usage[/]", StatsCommand.Describe(usage));
         }
 
         if (run.Question is not null)

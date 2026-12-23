@@ -43,6 +43,9 @@ public sealed class AppPaths
 
     public string WorktreeDirectory => Path.Combine(StateDirectory, "worktrees");
 
+    /// <summary>Clones that SpecSmelter made itself, for projects that only name a URL.</summary>
+    public string RepositoriesDirectory => Path.Combine(StateDirectory, "repos");
+
     public string RunDirectory(string runId) => Path.Combine(RunsDirectory, runId);
 
     public static AppPaths Resolve(string? configFileOverride = null)

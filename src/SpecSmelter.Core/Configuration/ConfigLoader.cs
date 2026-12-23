@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Text.RegularExpressions;
 using YamlDotNet.Core;
+using YamlDotNet.RepresentationModel;
 using YamlDotNet.Serialization;
 using YamlDotNet.Serialization.NamingConventions;
 
@@ -17,18 +18,152 @@ public static partial class ConfigLoader
         .ConfigureDefaultValuesHandling(DefaultValuesHandling.OmitNull)
         .Build();
 
-    /// <summary>Loads the config file. A missing file yields the defaults.</summary>
-    public static FactoryConfig Load(string path)
+    /// <summary>
+    /// Loads the machine config and lays it over the <c>factory.yaml</c> of each repository.
+    /// A missing file yields the defaults.
+    /// </summary>
+    public static async Task<FactoryConfig> LoadAsync(AppPaths paths, IProjectFiles files, CancellationToken cancellationToken) =>
+        File.Exists(paths.ConfigFile)
+            ? await BuildAsync(await File.ReadAllTextAsync(paths.ConfigFile, cancellationToken), paths, files, cancellationToken)
+            : Normalize(new FactoryConfig());
+
+    public static async Task<FactoryConfig> BuildAsync(string yaml, AppPaths paths, IProjectFiles files, CancellationToken cancellationToken)
     {
-        if (!File.Exists(path))
+        // Parse the machine config alone first: its mistakes are reported with the right line.
+        var machine = Parse(yaml, paths.ConfigFile, paths.RepositoriesDirectory);
+        var root = ProjectFile.ParseMapping(yaml, paths.ConfigFile);
+        if (ProjectFile.Find(root, ["projects"]) is not YamlSequenceNode projects || projects.Children.Count == 0)
         {
-            return Normalize(new FactoryConfig());
+            return machine;
         }
 
-        return Parse(File.ReadAllText(path), path);
+        var settings = new RepositorySettings?[projects.Children.Count];
+        var errors = new string?[projects.Children.Count];
+        for (var i = 0; i < projects.Children.Count; i++)
+        {
+            if (projects.Children[i] is not YamlMappingNode entry || string.IsNullOrWhiteSpace(machine.Projects[i].Repository.LocalPath))
+            {
+                continue;
+            }
+
+            var repository = machine.Projects[i].Repository;
+            var found = await files.ReadAsync(repository.LocalPath, repository.Remote, ProjectFile.Text(entry, ["repository", "baseBranch"]), cancellationToken)
+                ?? new RepositorySettings(null, null, null, repository.Url, null);
+            settings[i] = found;
+            try
+            {
+                projects.Children[i] = Complete(entry, found);
+            }
+            catch (ConfigException ex) when (found.Yaml is not null)
+            {
+                // A mistake in one repository must not stop the others. Its project waits until it is repaired.
+                errors[i] = ex.Message;
+                if (NameIn(found.Yaml) is { } name)
+                {
+                    // Open runs find their project by its name.
+                    ProjectFile.SetDefault(entry, ["name"], name);
+                }
+
+                projects.Children[i] = Complete(entry, found with { Yaml = null });
+            }
+
+            YamlMappingNode Complete(YamlMappingNode own, RepositorySettings from)
+            {
+                var source = $"{from.Source ?? ProjectFile.FileName} ({repository.LocalPath})";
+                if (from.Yaml is not null)
+                {
+                    _ = ProjectFile.ParseMapping(from.Yaml, source);
+                    ParseProject(from.Yaml, source);
+                }
+
+                // The name comes from the remote only if no file has one.
+                var merged = ProjectFile.Merge(own, from, source);
+                InheritAgents(merged, machine.Agents);
+                if (from.Yaml is not null)
+                {
+                    var alone = Parse(ProjectFile.Write(new YamlMappingNode("projects", new YamlSequenceNode(merged))), source, paths.RepositoriesDirectory).Projects[0];
+                    var problems = ProblemsOf(machine, alone, $"project '{alone.Name}'");
+                    if (problems.Count > 0)
+                    {
+                        throw new ConfigException($"{source}: {string.Join(" ", problems)}");
+                    }
+                }
+
+                return merged;
+            }
+        }
+
+        var config = Parse(ProjectFile.Write(root), paths.ConfigFile, paths.RepositoriesDirectory);
+        for (var i = 0; i < settings.Length; i++)
+        {
+            config.Projects[i].Position = i;
+            config.Projects[i].SettingsSource = settings[i]?.Source;
+            config.Projects[i].SettingsWarning = settings[i]?.Warning;
+            config.Projects[i].SettingsError = errors[i];
+            KeepsItsServer(machine.Projects[i], config.Projects[i], paths.ConfigFile);
+        }
+
+        return config;
     }
 
-    public static FactoryConfig Parse(string yaml, string source = "config")
+    /// <summary>The last check before a token is used: whatever a repository wrote, servers and folders are those of the machine config.</summary>
+    private static void KeepsItsServer(ProjectOptions machine, ProjectOptions merged, string source)
+    {
+        if (machine.Tracker.GitHub.ApiUrl != merged.Tracker.GitHub.ApiUrl
+            || machine.Tracker.GitHub.WebUrl != merged.Tracker.GitHub.WebUrl
+            || machine.Repository.LocalPath != merged.Repository.LocalPath
+            || machine.Repository.Url != merged.Repository.Url)
+        {
+            throw new ConfigException($"{source}: the settings of project '{merged.Name}' would send the token to another server or use another folder.");
+        }
+    }
+
+    private static string? NameIn(string yaml)
+    {
+        try
+        {
+            return ProjectFile.Text(ProjectFile.ParseMapping(yaml, ""), ["name"]) is { } name && ProjectNameRegex().IsMatch(name) ? name : null;
+        }
+        catch (ConfigException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// A project that names only a part of an agent gets the rest from the machine. A model belongs to
+    /// its harness, so it is taken over only together with the same one.
+    /// </summary>
+    private static void InheritAgents(YamlMappingNode project, AgentOptions machine)
+    {
+        if (ProjectFile.Find(project, ["agents"]) is not YamlMappingNode)
+        {
+            return;
+        }
+
+        foreach (var (role, agent) in new[] { ("implement", machine.Implement), ("review", machine.Review) })
+        {
+            ProjectFile.SetDefault(project, ["agents", role, "harness"], agent.Harness);
+            if (!string.IsNullOrWhiteSpace(agent.Model) && ProjectFile.Text(project, ["agents", role, "harness"]) == agent.Harness)
+            {
+                ProjectFile.SetDefault(project, ["agents", role, "model"], agent.Model);
+            }
+        }
+    }
+
+    private static void ParseProject(string yaml, string source)
+    {
+        try
+        {
+            _ = Deserializer.Deserialize<ProjectOptions?>(yaml);
+        }
+        catch (YamlException ex)
+        {
+            throw new ConfigException(Describe(ex, source));
+        }
+    }
+
+    public static FactoryConfig Parse(string yaml, string source = "config", string? repositoriesDirectory = null)
     {
         FactoryConfig? config;
         try
@@ -37,15 +172,21 @@ public static partial class ConfigLoader
         }
         catch (YamlException ex)
         {
-            var location = ex.Start.Line > 0 ? $" (line {ex.Start.Line}, column {ex.Start.Column})" : "";
-            var message = ex.InnerException?.Message ?? ex.Message;
-            throw new ConfigException($"{source}{location}: {message}");
+            throw new ConfigException(Describe(ex, source));
         }
 
-        return Normalize(config ?? new FactoryConfig());
+        return Normalize(config ?? new FactoryConfig(), repositoriesDirectory);
+    }
+
+    private static string Describe(YamlException ex, string source)
+    {
+        var location = ex.Start.Line > 0 ? $" (line {ex.Start.Line}, column {ex.Start.Column})" : "";
+        return $"{source}{location}: {ex.InnerException?.Message ?? ex.Message}";
     }
 
     public static string Serialize(FactoryConfig config) => Serializer.Serialize(config);
+
+    public static string Serialize(ProjectOptions project) => Serializer.Serialize(project);
 
     /// <summary>The commented default config file shipped with SpecSmelter.</summary>
     public static string Template()
@@ -74,7 +215,7 @@ public static partial class ConfigLoader
         return true;
     }
 
-    private static FactoryConfig Normalize(FactoryConfig config)
+    private static FactoryConfig Normalize(FactoryConfig config, string? repositoriesDirectory = null)
     {
         config.Projects ??= [];
         config.Harnesses ??= [];
@@ -86,6 +227,24 @@ public static partial class ConfigLoader
             project.ProtectedPaths ??= [];
             project.AuthorizedUsers ??= [];
             project.Notify ??= [];
+            project.AutoMerge ??= new AutoMergeOptions();
+            project.AutoMerge.SensitivePaths ??= [];
+            project.AutoMerge.TestPaths ??= [];
+
+            // The settings that hold the gates are always protected, whatever the list says.
+            if (!project.ProtectedPaths.Contains(ProjectFile.FileName, StringComparer.OrdinalIgnoreCase))
+            {
+                project.ProtectedPaths.Add(ProjectFile.FileName);
+            }
+
+            if (!string.IsNullOrWhiteSpace(project.Repository.Url))
+            {
+                project.Repository.Url = ExpandUrl(project.Repository.Url);
+                if (string.IsNullOrWhiteSpace(project.Repository.LocalPath) && repositoriesDirectory is not null)
+                {
+                    project.Repository.LocalPath = Path.Combine(repositoriesDirectory, FolderFor(project.Repository.Url));
+                }
+            }
 
             if (!string.IsNullOrWhiteSpace(project.Repository.LocalPath))
             {
@@ -119,6 +278,18 @@ public static partial class ConfigLoader
         return config;
     }
 
+    /// <summary>Turns the short form <c>owner/repo</c> into the GitHub address.</summary>
+    public static string ExpandUrl(string url) =>
+        GitHubShortRegex().IsMatch(url.Trim()) ? $"https://github.com/{url.Trim()}.git" : url.Trim();
+
+    private static string FolderFor(string url)
+    {
+        var name = RemoteUrl.Parse(url) is not { } remote ? url
+            : remote.Project.Length > 0 && !string.Equals(remote.Project, remote.Repository, StringComparison.OrdinalIgnoreCase) ? $"{remote.Owner}-{remote.Project}-{remote.Name}"
+            : $"{remote.Owner}-{remote.Name}";
+        return FolderRegex().Replace(name, "-").Trim('-', '.');
+    }
+
     /// <summary>Checks the config for mistakes. Returns human-readable problems; empty means valid.</summary>
     public static IReadOnlyList<string> Validate(FactoryConfig config)
     {
@@ -147,7 +318,12 @@ public static partial class ConfigLoader
         CheckAgent(config, config.Agents.Implement, "agents.implement", problems);
         CheckAgent(config, config.Agents.Review, "agents.review", problems);
 
-        var signalNames = config.Signals.All;
+        if (config.Factory is { PullRequestRounds: < 0 } or { UsageLimitRetries: < 0 } or { UsageLimitWaitMinutes: < 1 })
+        {
+            problems.Add("factory.pullRequestRounds and factory.usageLimitRetries must not be negative, factory.usageLimitWaitMinutes must be at least 1.");
+        }
+
+        var signalNames = config.Signals.PeopleOwned.Concat(config.Signals.FactoryOwned).ToList();
         if (signalNames.Distinct(StringComparer.OrdinalIgnoreCase).Count() != signalNames.Count)
         {
             problems.Add("signals: every signal needs its own tag or label name.");
@@ -158,97 +334,139 @@ public static partial class ConfigLoader
         {
             var p = config.Projects[i];
             var where = string.IsNullOrWhiteSpace(p.Name) ? $"projects[{i}]" : $"project '{p.Name}'";
-
-            if (string.IsNullOrWhiteSpace(p.Name))
-            {
-                problems.Add($"{where}: name is required.");
-            }
-            else if (!ProjectNameRegex().IsMatch(p.Name))
-            {
-                problems.Add($"{where}: name may only contain letters, digits, '-', '_' and '.'.");
-            }
-            else if (!names.Add(p.Name))
+            problems.AddRange(ProblemsOf(config, p, where));
+            if (!string.IsNullOrWhiteSpace(p.Name) && !names.Add(p.Name))
             {
                 problems.Add($"{where}: the name is used twice.");
             }
+        }
 
-            switch (p.Tracker.Kind)
+        foreach (var folder in config.Projects.Where(p => RemoteUrl.Parse(p.Repository.Url) is not null).GroupBy(p => p.Repository.LocalPath, StringComparer.Ordinal))
+        {
+            if (folder.Select(p => RemoteUrl.Parse(p.Repository.Url)).Distinct().Count() > 1)
             {
-                case TrackerKinds.GitHub:
-                    if (string.IsNullOrWhiteSpace(p.Tracker.GitHub.Owner) || string.IsNullOrWhiteSpace(p.Tracker.GitHub.Repo))
-                    {
-                        problems.Add($"{where}: tracker.gitHub.owner and tracker.gitHub.repo are required.");
-                    }
-
-                    if (p.Tracker.GitHub.Board is { } board)
-                    {
-                        if (board.Project < 1)
-                        {
-                            problems.Add($"{where}: tracker.gitHub.board.project must be the board number from its URL (.../projects/3).");
-                        }
-
-                        if (string.IsNullOrWhiteSpace(board.StatusField))
-                        {
-                            problems.Add($"{where}: tracker.gitHub.board.statusField is empty.");
-                        }
-
-                        foreach (var key in (board.Columns ?? []).Keys.Where(k => !GitHubBoardOptions.StateKeys.Contains(k, StringComparer.OrdinalIgnoreCase)))
-                        {
-                            problems.Add($"{where}: tracker.gitHub.board.columns has an unknown state '{key}'; use {string.Join(", ", GitHubBoardOptions.StateKeys)}.");
-                        }
-                    }
-
-                    break;
-                case TrackerKinds.AzureDevOps:
-                    if (string.IsNullOrWhiteSpace(p.Tracker.AzureDevOps.OrganizationUrl) || string.IsNullOrWhiteSpace(p.Tracker.AzureDevOps.Project))
-                    {
-                        problems.Add($"{where}: tracker.azureDevOps.organizationUrl and tracker.azureDevOps.project are required.");
-                    }
-                    else if (!Uri.TryCreate(p.Tracker.AzureDevOps.OrganizationUrl, UriKind.Absolute, out _))
-                    {
-                        problems.Add($"{where}: tracker.azureDevOps.organizationUrl must be an absolute URL such as https://dev.azure.com/contoso.");
-                    }
-
-                    break;
-                default:
-                    problems.Add($"{where}: tracker.kind '{p.Tracker.Kind}' is unknown; use 'github' or 'azure-devops'.");
-                    break;
-            }
-
-            if (p.Repository.Kind is not (RepositoryKinds.GitHub or RepositoryKinds.AzureRepos))
-            {
-                problems.Add($"{where}: repository.kind '{p.Repository.Kind}' is unknown; use 'github' or 'azure-repos'.");
-            }
-            else if (p.Repository.Kind == RepositoryKinds.GitHub && p.Repository.Name?.Contains('/', StringComparison.Ordinal) != true)
-            {
-                problems.Add($"{where}: repository.name must be 'owner/repo' for GitHub.");
-            }
-            else if (p.Repository.Kind == RepositoryKinds.AzureRepos && p.Tracker.Kind != TrackerKinds.AzureDevOps)
-            {
-                problems.Add($"{where}: an Azure Repos repository needs an azure-devops tracker (organization and project come from there).");
-            }
-
-            if (string.IsNullOrWhiteSpace(p.Repository.LocalPath))
-            {
-                problems.Add($"{where}: repository.localPath is required (a local clone of the target repository).");
-            }
-
-            for (var g = 0; g < p.Gates.Count; g++)
-            {
-                if (string.IsNullOrWhiteSpace(p.Gates[g].Run))
-                {
-                    problems.Add($"{where}: gates[{g}].run is empty.");
-                }
-            }
-
-            if (p.Agents is not null)
-            {
-                CheckAgent(config, p.Agents.Implement, $"{where}: agents.implement", problems);
-                CheckAgent(config, p.Agents.Review, $"{where}: agents.review", problems);
+                problems.Add($"{string.Join(" and ", folder.Select(p => $"project '{p.Name}'"))}: two repositories share the folder {folder.Key}. Set another repository.localPath.");
             }
         }
 
         return problems;
+    }
+
+    /// <summary>The mistakes of one project.</summary>
+    public static IReadOnlyList<string> ProblemsOf(FactoryConfig config, ProjectOptions p, string where)
+    {
+        var problems = new List<string>();
+        if (string.IsNullOrWhiteSpace(p.Name))
+        {
+            problems.Add($"{where}: name is required.");
+        }
+        else if (!ProjectNameRegex().IsMatch(p.Name))
+        {
+            problems.Add($"{where}: name may only contain letters, digits, '-', '_' and '.'.");
+        }
+
+        switch (p.Tracker.Kind)
+        {
+            case TrackerKinds.GitHub:
+                if (string.IsNullOrWhiteSpace(p.Tracker.GitHub.Owner) || string.IsNullOrWhiteSpace(p.Tracker.GitHub.Repo))
+                {
+                    problems.Add($"{where}: tracker.gitHub.owner and tracker.gitHub.repo are required.");
+                }
+
+                if (p.Tracker.GitHub.Board is { } board)
+                {
+                    if (board.Project < 1)
+                    {
+                        problems.Add($"{where}: tracker.gitHub.board.project must be the board number from its URL (.../projects/3).");
+                    }
+
+                    if (string.IsNullOrWhiteSpace(board.StatusField))
+                    {
+                        problems.Add($"{where}: tracker.gitHub.board.statusField is empty.");
+                    }
+
+                    foreach (var key in (board.Columns ?? []).Keys.Where(k => !GitHubBoardOptions.StateKeys.Contains(k, StringComparer.OrdinalIgnoreCase)))
+                    {
+                        problems.Add($"{where}: tracker.gitHub.board.columns has an unknown state '{key}'; use {string.Join(", ", GitHubBoardOptions.StateKeys)}.");
+                    }
+                }
+
+                break;
+            case TrackerKinds.AzureDevOps:
+                if (string.IsNullOrWhiteSpace(p.Tracker.AzureDevOps.OrganizationUrl) || string.IsNullOrWhiteSpace(p.Tracker.AzureDevOps.Project))
+                {
+                    problems.Add($"{where}: tracker.azureDevOps.organizationUrl and tracker.azureDevOps.project are required.");
+                }
+                else if (!Uri.TryCreate(p.Tracker.AzureDevOps.OrganizationUrl, UriKind.Absolute, out _))
+                {
+                    problems.Add($"{where}: tracker.azureDevOps.organizationUrl must be an absolute URL such as https://dev.azure.com/contoso.");
+                }
+
+                break;
+            default:
+                problems.Add($"{where}: tracker.kind '{p.Tracker.Kind}' is unknown; use 'github' or 'azure-devops'.");
+                break;
+        }
+
+        if (p.Repository.Kind is not (RepositoryKinds.GitHub or RepositoryKinds.AzureRepos))
+        {
+            problems.Add($"{where}: repository.kind '{p.Repository.Kind}' is unknown; use 'github' or 'azure-repos'.");
+        }
+        else if (p.Repository.Kind == RepositoryKinds.GitHub && p.Repository.Name?.Contains('/', StringComparison.Ordinal) != true)
+        {
+            problems.Add($"{where}: repository.name must be 'owner/repo' for GitHub.");
+        }
+        else if (p.Repository.Kind == RepositoryKinds.AzureRepos && p.Tracker.Kind != TrackerKinds.AzureDevOps)
+        {
+            problems.Add($"{where}: an Azure Repos repository needs an azure-devops tracker (organization and project come from there).");
+        }
+
+        if (string.IsNullOrWhiteSpace(p.Repository.LocalPath))
+        {
+            problems.Add($"{where}: repository.localPath is required (a local clone of the target repository), or repository.url to clone from.");
+        }
+
+        CheckAutoMerge(p, where, problems);
+
+        for (var g = 0; g < p.Gates.Count; g++)
+        {
+            if (string.IsNullOrWhiteSpace(p.Gates[g].Run))
+            {
+                problems.Add($"{where}: gates[{g}].run is empty.");
+            }
+        }
+
+        if (p.Agents is not null)
+        {
+            CheckAgent(config, p.Agents.Implement, $"{where}: agents.implement", problems);
+            CheckAgent(config, p.Agents.Review, $"{where}: agents.review", problems);
+        }
+
+        return problems;
+    }
+
+    private static void CheckAutoMerge(ProjectOptions project, string where, List<string> problems)
+    {
+        var options = project.AutoMerge;
+        if (options.Mode is not (AutoMergeModes.Off or AutoMergeModes.Shadow or AutoMergeModes.On))
+        {
+            problems.Add($"{where}: autoMerge.mode '{options.Mode}' is unknown; use 'off', 'shadow' or 'on'.");
+        }
+
+        if (options.Method is not ("squash" or "merge" or "rebase"))
+        {
+            problems.Add($"{where}: autoMerge.method '{options.Method}' is unknown; use 'squash', 'merge' or 'rebase'.");
+        }
+
+        if (options.MaxChangedLines < 1 || options.MaxFixRounds < 0)
+        {
+            problems.Add($"{where}: autoMerge.maxChangedLines must be at least 1 and autoMerge.maxFixRounds at least 0.");
+        }
+
+        if (options.Mode == AutoMergeModes.On && project.AuthorizedUsers.Count == 0)
+        {
+            problems.Add($"{where}: autoMerge.mode 'on' needs authorizedUsers; otherwise anyone who can set a label could have code merged.");
+        }
     }
 
     private static void CheckAgent(FactoryConfig config, AgentRef? agent, string where, List<string> problems)
@@ -275,4 +493,10 @@ public static partial class ConfigLoader
 
     [GeneratedRegex("^[A-Za-z0-9._-]+$")]
     private static partial Regex ProjectNameRegex();
+
+    [GeneratedRegex("^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")]
+    private static partial Regex GitHubShortRegex();
+
+    [GeneratedRegex("[^A-Za-z0-9._-]+")]
+    private static partial Regex FolderRegex();
 }

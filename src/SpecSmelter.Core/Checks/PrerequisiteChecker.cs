@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text.RegularExpressions;
 using SpecSmelter.Core.Configuration;
+using SpecSmelter.Core.Engine;
 using SpecSmelter.Core.Infrastructure;
 
 namespace SpecSmelter.Core.Checks;
@@ -93,6 +94,8 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
         foreach (var project in config.Projects)
         {
             tasks.Add(ProjectAsync(project, config, cancellationToken));
+            tasks.Add(AccessAsync(project, config, cancellationToken));
+            tasks.Add(IdentityAsync(project, cancellationToken));
             if (project.Tracker.Kind == TrackerKinds.GitHub && project.Tracker.GitHub.Board is { Project: > 0 })
             {
                 tasks.Add(BoardAsync(project, cancellationToken));
@@ -110,7 +113,7 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
         var results = new List<CheckResult>();
         if (!File.Exists(paths.ConfigFile))
         {
-            results.Add(new CheckResult("Config", "config file", CheckStatus.Warn, $"{paths.ConfigFile} does not exist; defaults apply.", "Create it with 'specsmelter config init'."));
+            results.Add(new CheckResult("Config", "config file", CheckStatus.Warn, $"{paths.ConfigFile} does not exist; defaults apply.", "Run 'specsmelter init' in your repository."));
         }
         else
         {
@@ -124,10 +127,15 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
 
         if (config.Projects.Count == 0)
         {
-            results.Add(new CheckResult("Config", "projects", CheckStatus.Warn, "No projects configured; the factory has nothing to poll.", "Add a project under 'projects:' in the config file."));
+            results.Add(new CheckResult("Config", "projects", CheckStatus.Warn, "No projects configured; the factory has nothing to poll.", "Run 'specsmelter init' in your repository."));
         }
 
-        foreach (var project in config.Projects.Where(p => p.AuthorizedUsers.Count == 0))
+        foreach (var project in config.Projects.Where(p => p.SettingsError is not null))
+        {
+            results.Add(new CheckResult("Config", $"{project.Name}: settings", CheckStatus.Fail, project.SettingsError!, $"The project waits until {ProjectFile.FileName} is repaired. Other projects go on."));
+        }
+
+        foreach (var project in config.Projects.Where(p => HasSettings(p) && p.AuthorizedUsers.Count == 0))
         {
             results.Add(new CheckResult("Config", $"{project.Name}: authorizedUsers", CheckStatus.Warn,
                 "Anyone who can label or tag tickets can start the factory.", "List the people allowed to set the ready signal under 'authorizedUsers'."));
@@ -149,13 +157,69 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
             }
         }
 
-        foreach (var project in config.Projects.Where(p => p.Gates.Count == 0))
+        foreach (var project in config.Projects)
+        {
+            var missing = project.Gates.Select(g => GateCommand(g.Run)).OfType<string>().Distinct(StringComparer.Ordinal)
+                .Where(command => ProcessRunner.FindOnPath(command) is null).ToList();
+            if (missing.Count > 0)
+            {
+                results.Add(new CheckResult("Config", $"{project.Name}: gates", CheckStatus.Fail,
+                    $"The gates need {string.Join(", ", missing)}, which is not on the PATH of this machine. Every run would fail.", "Install it, or change 'gates'."));
+            }
+        }
+
+        foreach (var project in config.Projects.Where(p => HasSettings(p) && p.Gates.Count == 0))
         {
             results.Add(new CheckResult("Config", $"{project.Name}: gates", CheckStatus.Warn,
                 "No script gate configured; nothing checks the agent's work before the review.", "Add build and test commands under 'gates'."));
         }
 
+        foreach (var project in config.Projects.Where(HasSettings))
+        {
+            results.Add(project.SettingsWarning is not null
+                ? new CheckResult("Config", $"{project.Name}: settings", CheckStatus.Warn, $"{project.SettingsSource}. {project.SettingsWarning}")
+                : new CheckResult("Config", $"{project.Name}: settings", CheckStatus.Ok, project.SettingsSource ?? $"machine config only; {ProjectFile.FileName} in the repository would work on every machine"));
+            if (project.AutoMerge.Enabled)
+            {
+                results.Add(CheckAutoMerge(project, config));
+            }
+        }
+
         return results;
+    }
+
+    /// <summary>
+    /// The program a gate starts with, or null when it cannot be told: a file of the repository, a
+    /// shell word, or a line that begins with an assignment. Public for tests.
+    /// </summary>
+    public static string? GateCommand(string line)
+    {
+        var word = line.TrimStart().Split([' ', '\t', '\n', ';', '&', '|'], 2)[0];
+        return GateCommandRegex().IsMatch(word) && word is not ("cd" or "if" or "for" or "while" or "set" or "export" or "test" or "echo" or "true" or "exit" or "call" or "source" or "eval" or "exec" or "time" or "command")
+            ? word
+            : null;
+    }
+
+    /// <summary>Before the first clone nobody knows what the repository's settings say.</summary>
+    private static bool HasSettings(ProjectOptions project) => project.SettingsError is null && (string.IsNullOrWhiteSpace(project.Repository.Url) || Directory.Exists(project.Repository.LocalPath));
+
+    private static CheckResult CheckAutoMerge(ProjectOptions project, FactoryConfig config)
+    {
+        var name = $"{project.Name}: autoMerge";
+        var agents = project.Agents ?? config.Agents;
+        if (project.AutoMerge.RequireDifferentReviewModel
+            && (Model(agents.Implement) is not { } implement || Model(agents.Review) is not { } review || string.Equals(implement, review, StringComparison.OrdinalIgnoreCase)))
+        {
+            return new CheckResult("Config", name, CheckStatus.Warn, "The rules ask for a review on another model, but the two agents have no or the same model; nothing will be merged.",
+                "Set two different models under 'agents', or 'requireDifferentReviewModel: false'.");
+        }
+
+        return project.Gates.Count == 0
+            ? new CheckResult("Config", name, CheckStatus.Warn, "There is no script gate, so only CI and the review stand before a merge.", "Add build and test commands under 'gates'.")
+            : new CheckResult("Config", name, CheckStatus.Ok, project.AutoMerge.Mode == AutoMergeModes.On ? $"on; released with '{config.Signals.AutoMerge}'" : "shadow; reports only");
+
+        string? Model(AgentRef agent) => !string.IsNullOrWhiteSpace(agent.Model) ? agent.Model
+            : HasDefaultModel(config, agent.Harness) ? config.ResolveHarness(agent.Harness).DefaultModel : null;
     }
 
     private static bool HasDefaultModel(FactoryConfig config, string harness)
@@ -246,6 +310,43 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
         }
     }
 
+    /// <summary>Asks the host with the real token: is the repository visible, and do the signal labels exist?</summary>
+    private async Task<CheckResult> AccessAsync(ProjectOptions project, FactoryConfig config, CancellationToken cancellationToken)
+    {
+        var name = $"{project.Name}: access";
+        try
+        {
+            var context = ProjectContext.Create(project, config, http ?? SharedHttp, credentials);
+            var detail = await context.GitHost.VerifyAsync(cancellationToken);
+            var missing = await context.Tracker.MissingSignalsAsync(create: false, cancellationToken);
+            return missing.Count == 0
+                ? new CheckResult("Projects", name, CheckStatus.Ok, detail)
+                : new CheckResult("Projects", name, CheckStatus.Warn, $"{detail}, but these labels are missing: {string.Join(", ", missing)}", "Run 'specsmelter init' in the repository; it creates them.");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            return new CheckResult("Projects", name, CheckStatus.Fail, ex.Message, "Check the network, the repository name and what the token may do (see README, Credentials).");
+        }
+    }
+
+    /// <summary>Agents commit with the identity git has on this machine. A fresh server has none.</summary>
+    private async Task<CheckResult> IdentityAsync(ProjectOptions project, CancellationToken cancellationToken)
+    {
+        var name = $"{project.Name}: git identity";
+        if (!Directory.Exists(project.Repository.LocalPath))
+        {
+            return new CheckResult("Projects", name, CheckStatus.Skip, "no clone yet");
+        }
+
+        var git = new Git(processes);
+        var user = await git.RunAsync(project.Repository.LocalPath, ["config", "user.name"], cancellationToken);
+        var email = await git.RunAsync(project.Repository.LocalPath, ["config", "user.email"], cancellationToken);
+        return user.Success && email.Success
+            ? new CheckResult("Projects", name, CheckStatus.Ok, $"agents commit as {user.StdOut.Trim()}")
+            : new CheckResult("Projects", name, CheckStatus.Fail, "git has no user.name or user.email, so agents cannot commit.",
+                "git config --global user.name \"...\" && git config --global user.email \"...\"");
+    }
+
     private async Task<CheckResult> ProjectAsync(ProjectOptions project, FactoryConfig config, CancellationToken cancellationToken)
     {
         var category = "Projects";
@@ -253,7 +354,9 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
         var path = project.Repository.LocalPath;
         if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
         {
-            return new CheckResult(category, name, CheckStatus.Fail, $"local clone '{path}' does not exist", $"Clone the repository to {path}.");
+            return project.Repository.Url is { Length: > 0 } url
+                ? new CheckResult(category, name, CheckStatus.Warn, $"not cloned yet; 'specsmelter up' clones {url} to {path}")
+                : new CheckResult(category, name, CheckStatus.Fail, $"local clone '{path}' does not exist", $"Clone the repository to {path}, or set repository.url.");
         }
 
         var git = new Git(processes);
@@ -335,6 +438,9 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
 
     [GeneratedRegex(@"v?\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?")]
     private static partial Regex VersionRegex();
+
+    [GeneratedRegex("^[A-Za-z][A-Za-z0-9_+-]*$")]
+    private static partial Regex GateCommandRegex();
 
     [GeneratedRegex(@"\s+")]
     private static partial Regex WhitespaceRegex();

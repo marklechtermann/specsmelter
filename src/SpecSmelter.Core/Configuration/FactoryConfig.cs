@@ -76,6 +76,18 @@ public sealed class FactoryOptions
     /// <summary>Review and fix rounds before the run goes to needs-human.</summary>
     public int ReviewRounds { get; set; } = 3;
 
+    /// <summary>
+    /// Follow-up rounds after the pull request is published: red CI, change requests and conflicts go
+    /// back to the agent, at most this often. 0 leaves a published pull request to people.
+    /// </summary>
+    public int PullRequestRounds { get; set; } = 3;
+
+    /// <summary>How long a run waits when the agent's usage limit is reached, before it tries again.</summary>
+    public int UsageLimitWaitMinutes { get; set; } = 30;
+
+    /// <summary>How often a run waits for a usage limit in a row before a person is asked.</summary>
+    public int UsageLimitRetries { get; set; } = 20;
+
     /// <summary>Consecutive failed runs of a project before its lane pauses (circuit breaker).</summary>
     public int FailuresBeforePause { get; set; } = 3;
 
@@ -115,6 +127,16 @@ public sealed class SignalOptions
     public string NeedsInfo { get; set; } = "needs-info";
 
     public string NeedsHuman { get; set; } = "needs-human";
+
+    /// <summary>Set by people on a spec or a ticket: SpecSmelter may merge the pull request when every rule passes.</summary>
+    public string AutoMerge { get; set; } = "auto-merge";
+
+    /// <summary>Set by people on a spec, a ticket or a pull request: never merge this automatically.</summary>
+    public string Hold { get; set; } = "do-not-merge";
+
+    /// <summary>The signals people set. SpecSmelter reads them and never writes them.</summary>
+    [YamlIgnore]
+    public IReadOnlyList<string> PeopleOwned => [Ready, SpecApproved, AutoMerge, Hold];
 
     [YamlIgnore]
     public IReadOnlyList<string> FactoryOwned => [Claimed, Running, Review, Published, NeedsInfo, NeedsHuman];
@@ -188,7 +210,7 @@ public sealed class HarnessDefinition
         {
             T3Provider = "claudeAgent",
             Command = "claude",
-            Args = ["-p", "--dangerously-skip-permissions", "--output-format", "text"],
+            Args = ["-p", "--dangerously-skip-permissions", "--output-format", "json"],
             ModelArgs = ["--model", "{model}"],
         },
         "opencode" => new HarnessDefinition
@@ -223,6 +245,17 @@ public sealed class CredentialOptions
     public GitHubCredentialOptions GitHub { get; set; } = new();
 
     public AzureDevOpsCredentialOptions AzureDevOps { get; set; } = new();
+
+    /// <summary>
+    /// Variables that may hold SpecSmelter's own tokens. Agents and gates run code that nobody has
+    /// reviewed yet, so their processes never get them.
+    /// </summary>
+    [YamlIgnore]
+    public IReadOnlyList<string> SecretVariables =>
+        new[] { GitHub.TokenEnv, "GH_TOKEN", "GITHUB_TOKEN", AzureDevOps.PatEnv, "AZURE_DEVOPS_EXT_PAT" }
+            .Where(name => !string.IsNullOrWhiteSpace(name))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
 }
 
 public sealed class GitHubCredentialOptions
@@ -279,11 +312,98 @@ public sealed class ProjectOptions
         ".claude/",
         ".agents/",
         ".opencode/",
-        "factory.yaml",
+        ProjectFile.FileName,
     ];
+
+    /// <summary>When SpecSmelter may merge a pull request without a person. Off by default.</summary>
+    public AutoMergeOptions AutoMerge { get; set; } = new();
 
     /// <summary>Per-project agent override.</summary>
     public AgentOptions? Agents { get; set; }
+
+    /// <summary>Where the settings came from, for people: the file in the repository or only the machine config.</summary>
+    [YamlIgnore]
+    public string? SettingsSource { get; set; }
+
+    /// <summary>Something about the settings that a person should fix, for example an uncommitted file.</summary>
+    [YamlIgnore]
+    public string? SettingsWarning { get; set; }
+
+    /// <summary>
+    /// Why the settings in the repository cannot be used. The project waits until they are repaired,
+    /// because without them neither the gates nor the people are known.
+    /// </summary>
+    [YamlIgnore]
+    public string? SettingsError { get; set; }
+
+    /// <summary>The place of the project in the machine config.</summary>
+    [YamlIgnore]
+    public int Position { get; set; }
+}
+
+/// <summary>
+/// The rules for merging without a person. Some rules always apply and have no switch: a person
+/// released the change with the <c>auto-merge</c> signal, gates, review and CI are green for exactly
+/// the commit that is merged, the change was tested together with the current base branch, and
+/// nobody asked for changes. The branch rules of the host always apply on top.
+/// </summary>
+public sealed class AutoMergeOptions
+{
+    /// <summary><c>off</c>, <c>shadow</c> (report what would happen, merge nothing) or <c>on</c>.</summary>
+    public string Mode { get; set; } = AutoMergeModes.Off;
+
+    /// <summary><c>squash</c>, <c>merge</c> or <c>rebase</c>.</summary>
+    public string Method { get; set; } = "squash";
+
+    /// <summary>Added plus deleted lines.</summary>
+    public int MaxChangedLines { get; set; } = 300;
+
+    /// <summary>Rounds in which the agent had to correct its work.</summary>
+    public int MaxFixRounds { get; set; } = 1;
+
+    /// <summary>Paths that always need a person, in addition to <c>protectedPaths</c>. Prefixes or globs.</summary>
+    public List<string> SensitivePaths { get; set; } =
+    [
+        "**/*migration*/**",
+        "**/*auth*/**",
+        "**/*auth*",
+        "**/*security*/**",
+        "**/*.csproj",
+        "**/*.props",
+        "**/package.json",
+        "**/package-lock.json",
+        "**/pnpm-lock.yaml",
+        "**/yarn.lock",
+        "**/packages.lock.json",
+        "**/requirements*.txt",
+        "**/pyproject.toml",
+        "**/Cargo.toml",
+        "**/Cargo.lock",
+        "**/go.mod",
+        "**/go.sum",
+        "**/pom.xml",
+        "**/*.gradle*",
+        "**/Dockerfile*",
+    ];
+
+    /// <summary>Which files are tests. A deleted one needs a person.</summary>
+    public List<string> TestPaths { get; set; } =
+        ["test/", "tests/", "**/test/**", "**/tests/**", "**/__tests__/**", "**/*Tests/**", "**/*.Tests/**", "**/*Test.*", "**/*Tests.*", "**/*.test.*", "**/*.spec.*", "**/*_test.*", "**/test_*"];
+
+    public bool AllowDeletedTests { get; set; }
+
+    /// <summary>The review must have run on another model than the implementation.</summary>
+    public bool RequireDifferentReviewModel { get; set; } = true;
+
+    [YamlIgnore]
+    public bool Enabled => Mode is AutoMergeModes.Shadow or AutoMergeModes.On;
+}
+
+public static class AutoMergeModes
+{
+    public const string Off = "off";
+    public const string Shadow = "shadow";
+    public const string On = "on";
 }
 
 public sealed class TrackerOptions
@@ -387,7 +507,16 @@ public sealed class RepositoryOptions
     /// <summary>GitHub: <c>owner/repo</c>; Azure Repos: repository name. Defaults to the tracker's repository or the project name.</summary>
     public string? Name { get; set; }
 
-    /// <summary>Local clone that T3 Code (or the headless runner) works in. Worktrees are created from it.</summary>
+    /// <summary>
+    /// Where to clone from when <see cref="LocalPath"/> does not exist yet. With it the same config
+    /// file works on another machine. Machine config only.
+    /// </summary>
+    public string? Url { get; set; }
+
+    /// <summary>
+    /// Local clone that T3 Code (or the headless runner) works in. Worktrees are created from it.
+    /// Default with a <see cref="Url"/>: a folder in SpecSmelter's state directory. Machine config only.
+    /// </summary>
     public string LocalPath { get; set; } = "";
 
     public string BaseBranch { get; set; } = "main";

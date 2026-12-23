@@ -29,9 +29,14 @@ public sealed record ProjectDto(
     IReadOnlyList<string> Waiting,
     int ConsecutiveFailures,
     bool LanePaused,
-    string? Board);
+    string? Board,
+    string AutoMerge,
+    string? AutoMergeOff,
+    string? SettingsSource,
+    string? SettingsWarning,
+    string? SettingsProblem);
 
-public sealed record SignalsDto(string Ready, string SpecApproved, string Claimed, string Running, string Review, string Published, string NeedsInfo, string NeedsHuman);
+public sealed record SignalsDto(string Ready, string SpecApproved, string Claimed, string Running, string Review, string Published, string NeedsInfo, string NeedsHuman, string AutoMerge, string Hold);
 
 public sealed record StatusDto(
     string Version,
@@ -47,6 +52,7 @@ public sealed record StatusDto(
     int PollIntervalSeconds,
     int RepairRounds,
     int ReviewRounds,
+    int PullRequestRounds,
     DateTimeOffset? LastTickAt,
     DateTimeOffset? LastPollAt,
     DateTimeOffset NextPollAt,
@@ -85,10 +91,11 @@ public static class DtoMapper
             config.Factory.ShadowMode,
             engine.RunnerKind,
             config.Factory.MaxParallelRuns,
-            open.Count(r => r.State.UsesSlot()),
+            engine.BusySlots,
             config.Factory.PollIntervalSeconds,
             config.Factory.RepairRounds,
             config.Factory.ReviewRounds,
+            config.Factory.PullRequestRounds,
             engine.LastTickAt,
             engine.LastPollAt,
             engine.NextPollAt,
@@ -98,7 +105,7 @@ public static class DtoMapper
             counts,
             engine.Projects.OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Select(Project).ToList(),
             new SignalsDto(config.Signals.Ready, config.Signals.SpecApproved, config.Signals.Claimed, config.Signals.Running,
-                config.Signals.Review, config.Signals.Published, config.Signals.NeedsInfo, config.Signals.NeedsHuman));
+                config.Signals.Review, config.Signals.Published, config.Signals.NeedsInfo, config.Signals.NeedsHuman, config.Signals.AutoMerge, config.Signals.Hold));
     }
 
     private static ProjectDto Project(ProjectContext context)
@@ -126,6 +133,11 @@ public static class DtoMapper
             context.Health.Waiting.ToList(),
             context.Health.ConsecutiveFailures,
             context.Health.LanePaused,
-            context.Board?.Name);
+            context.Board?.Name,
+            o.AutoMerge.Mode,
+            context.Health.AutoMergeOff,
+            o.SettingsSource,
+            o.SettingsWarning,
+            context.Health.SettingsProblem);
     }
 }

@@ -31,7 +31,7 @@ public sealed class UpCommand : AsyncCommand<UpCommand.Settings>
             AnsiConsole.MarkupLine($"{Cli.Ok} Created a default config: [link]{Markup.Escape(paths.ConfigFile)}[/]");
         }
 
-        var config = Cli.LoadConfig(paths);
+        var config = await Cli.LoadWithClonesAsync(paths, cancellationToken);
         if (config is null)
         {
             return 1;
@@ -101,7 +101,7 @@ public sealed class UpCommand : AsyncCommand<UpCommand.Settings>
             grid.AddRow("[grey]Dashboard[/]", $"[bold link]{client.Info.BrowserUrl}[/]");
             grid.AddRow("[grey]Process[/]", $"pid {client.Info.Pid}, version {Markup.Escape(client.Info.Version)}");
             grid.AddRow("[grey]Runner[/]", config.Runner.Kind == RunnerKinds.T3 ? "T3 Code threads" : "headless agent CLI");
-            grid.AddRow("[grey]Projects[/]", config.Projects.Count == 0 ? "[yellow]none yet: add one to the config[/]" : string.Join(", ", config.Projects.Select(p => Markup.Escape(p.Name))));
+            grid.AddRow("[grey]Projects[/]", config.Projects.Count == 0 ? "[yellow]none yet: run[/] [bold]specsmelter init[/] [yellow]in your repository[/]" : string.Join(", ", config.Projects.Select(p => Markup.Escape(p.Name))));
             grid.AddRow("[grey]Config[/]", Markup.Escape(paths.ConfigFile));
             grid.AddRow("[grey]Logs[/]", Markup.Escape(paths.LogFile));
             AnsiConsole.Write(new Panel(grid)
@@ -227,7 +227,7 @@ public sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
     public override async Task<int> ExecuteAsync(CommandContext context, Settings settings, CancellationToken cancellationToken)
     {
         var paths = settings.Paths();
-        var config = Cli.LoadConfig(paths, quiet: settings.Detached);
+        var config = await Cli.LoadWithClonesAsync(paths, cancellationToken, quiet: settings.Detached);
         if (config is null)
         {
             if (settings.Detached)

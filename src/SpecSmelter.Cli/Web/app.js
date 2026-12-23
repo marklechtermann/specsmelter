@@ -27,10 +27,12 @@ const PHASE_LABEL = {
   reviewing: "Independent review",
   fixing: "Fixing review findings",
   publishing: "Publishing the pull request",
-  waitingformerge: "Waiting for a person to merge",
+  waitingformerge: "Waiting for the merge",
+  waitingforlimit: "Waiting for the agent's usage limit",
+  followingup: "Working on CI, feedback or a conflict",
 };
 
-const BUSY_PHASES = new Set(["intake", "preparing", "implementing", "gating", "repairing", "openingpullrequest", "reviewing", "fixing", "publishing"]);
+const BUSY_PHASES = new Set(["intake", "preparing", "implementing", "gating", "repairing", "openingpullrequest", "reviewing", "fixing", "publishing", "followingup"]);
 const OPEN_STATES = new Set(["ready", "claimed", "running", "review", "published", "needsinfo", "needshuman"]);
 
 const state = { token: null, status: null, openRuns: [], history: [], drawerRun: null, drawerFile: null, online: false };
@@ -47,7 +49,7 @@ function el(tag, attrs, ...children) {
     else if (key.startsWith("--")) node.style.setProperty(key, value);
     else node.setAttribute(key, value === true ? "" : String(value));
   }
-  for (const child of children.flat()) {
+  for (const child of children.flat(Infinity)) {
     if (child === null || child === undefined || child === false) continue;
     node.append(child instanceof Node ? child : document.createTextNode(String(child)));
   }
@@ -108,6 +110,31 @@ function rounds(used, max, label) {
   return el("span", { class: "rounds", title: `${label} ${used} of ${max}` }, el("span", { text: label + " " }), boxes);
 }
 
+function percent(value) {
+  return value === null || value === undefined ? "–" : Math.round(value * 100) + " %";
+}
+
+function money(usd) {
+  return usd === null || usd === undefined ? null : "$" + Number(usd).toFixed(2);
+}
+
+function usageText(u) {
+  if (!u) return null;
+  const tokens = `${(u.inputTokens + u.cachedInputTokens).toLocaleString("en-US")} tokens in, ${u.outputTokens.toLocaleString("en-US")} out`;
+  return [tokens, money(u.costUsd)].filter(Boolean).join(", ");
+}
+
+/** What a published pull request waits for, in one line. */
+function mergeNote(r) {
+  if (r.pullRequestNote) return r.pullRequestNote;
+  const a = r.autoMerge;
+  if (!a) return null;
+  if (a.merged) return "Merged by SpecSmelter.";
+  const verdict = norm(a.verdict);
+  if (verdict === "passed") return "Every rule for automatic merging passed.";
+  return (verdict === "waiting" ? "Automatic merge waits: " : "A person merges: ") + a.reasons.join(" ");
+}
+
 function toast(message, isError) {
   const node = $("toast");
   node.textContent = message;
@@ -157,6 +184,7 @@ function renderHeader(s) {
   $("btn-pause").title = s.paused ? "Take new tickets again" : "Stop taking new tickets";
   $("sig-approved").textContent = s.signals.specApproved;
   $("sig-ready").textContent = s.signals.ready;
+  $("sig-merge").textContent = s.signals.autoMerge;
   $("footer-version").textContent = `SpecSmelter ${s.version}`;
   $("footer-config").textContent = s.configFile;
   document.title = (s.activeRuns > 0 ? `(${s.activeRuns}) ` : "") + "SpecSmelter";
@@ -230,7 +258,7 @@ function renderActive(runs, s) {
   $("active-hint").textContent = active.length ? `${active.length} run(s) in flight` : "";
   if (active.length === 0) {
     const reason = s.paused ? "The factory is paused. Resume it to take new tickets."
-      : s.projects.length === 0 ? "No projects configured yet. Add one to the config file."
+      : s.projects.length === 0 ? "No projects yet. Run 'specsmelter init' in your repository."
       : `Nothing in flight. Label a ticket "${s.signals.ready}" and it shows up here after the next poll.`;
     $("active").replaceChildren(el("div", { class: "empty", text: reason }));
     return;
@@ -249,8 +277,11 @@ function renderActive(runs, s) {
       el("div", { class: "run-meta" },
         rounds(r.repairRound, s.repairRounds, "repair"),
         rounds(r.reviewRound, s.reviewRounds, "review"),
+        r.publishedAt && s.pullRequestRounds ? rounds(r.pullRequestRound, s.pullRequestRounds, "follow-up") : null,
         el("span", { text: [r.harness, r.model].filter(Boolean).join(" ") || "" }),
         el("span", { text: "started " + ago(r.startedAt || r.createdAt) })),
+      phase === "waitingforlimit" && r.retryAt ? el("div", { class: "run-note", text: "Next try " + ago(r.retryAt) }) : null,
+      st === "published" && mergeNote(r) ? el("div", { class: "run-note", text: mergeNote(r) }) : null,
       el("div", { class: "run-links" },
         r.threadLink ? link(r.threadLink, "agent thread") : null,
         r.reviewThreadLink ? link(r.reviewThreadLink, "review thread") : null,
@@ -261,7 +292,7 @@ function renderActive(runs, s) {
 
 function renderProjects(s) {
   if (s.projects.length === 0) {
-    $("projects").replaceChildren(el("div", { class: "empty" }, "No projects yet. Run ", el("code", { text: "specsmelter config edit" }), " and add one."));
+    $("projects").replaceChildren(el("div", { class: "empty" }, "No projects yet. Run ", el("code", { text: "specsmelter init" }), " in your repository."));
     return;
   }
 
@@ -271,21 +302,46 @@ function renderProjects(s) {
     else if (p.lanePaused) health = el("span", {}, el("span", { class: "warn", text: "lane paused " }),
       el("button", { class: "btn btn-small", onclick: (e) => action(`/api/lanes/${encodeURIComponent(p.name)}/resume`, e.currentTarget), text: "Resume" }));
     else if (p.lastError) health = el("span", { class: "err", title: p.lastError, text: p.lastError.length > 70 ? p.lastError.slice(0, 69) + "…" : p.lastError });
+    else if (p.settingsProblem) health = el("span", { class: "warn", title: p.settingsProblem, text: "old settings in use: " + p.settingsProblem });
     else health = el("span", { class: "ok", text: p.lastPollAt ? "polled " + ago(p.lastPollAt) : "waiting for first poll" });
 
+    const merge = p.autoMergeOff
+      ? el("span", {}, el("span", { class: "warn", title: p.autoMergeOff, text: "switched off " }),
+        el("button", { class: "btn btn-small", onclick: (e) => action(`/api/lanes/${encodeURIComponent(p.name)}/resume`, e.currentTarget), text: "Resume" }),
+        el("div", { class: "sub", text: p.autoMergeOff }))
+      : el("span", { text: { on: "automatic", shadow: "people (shadow mode)" }[p.autoMerge] || "people" });
+
     return el("tr", {},
-      el("td", {}, el("strong", { text: p.name }), el("div", { class: "sub", text: p.localPath })),
+      el("td", {}, el("strong", { text: p.name }), el("div", { class: "sub", text: p.localPath }),
+        el("div", { class: "sub", title: p.settingsWarning, text: "settings: " + (p.settingsSource || "machine config") + (p.settingsWarning ? " (!)" : "") })),
       el("td", {}, link(p.trackerUrl, p.trackerTarget), el("div", { class: "sub", text: (p.tracker === "azure-devops" ? "Azure Boards" : "GitHub Issues") + (p.board ? ` + board (${p.board})` : "") })),
       el("td", {}, el("span", { text: p.repository }), el("div", { class: "sub", text: `${p.repositoryKind} · ${p.baseBranch}` })),
       el("td", {}, el("span", { text: p.implement.harness }), el("span", { class: "sub", text: " → " + p.review.harness }),
         el("div", { class: "sub", text: p.gates.length ? p.gates.join(", ") : "no gates" })),
-      el("td", {}, el("strong", { text: p.readyCount }), p.waiting.length ? el("div", { class: "sub", text: `${p.waiting.length} waiting on predecessors` }) : null),
+      el("td", {}, merge),
+      el("td", {}, el("strong", { text: p.readyCount }), p.waiting.map((w) => el("div", { class: "sub", text: w }))),
       el("td", {}, health));
   });
 
   $("projects").replaceChildren(el("table", {},
-    el("thead", {}, el("tr", {}, ["Project", "Tracker", "Repository", "Agents / gates", "Ready", "Health"].map((h) => el("th", { text: h })))),
+    el("thead", {}, el("tr", {}, ["Project", "Tracker", "Repository", "Agents / gates", "Merge", "Ready", "Health"].map((h) => el("th", { text: h })))),
     el("tbody", {}, rows)));
+}
+
+function renderMetrics(metrics) {
+  $("metrics-card").hidden = metrics.length === 0;
+  const hours = (h) => (h === null || h === undefined ? "–" : span(h * 3600));
+  $("metrics").replaceChildren(el("table", {},
+    el("thead", {}, el("tr", {}, ["Project", "Runs", "Merged", "Merge rate", "Reviews until published", "Time to PR / merge", "Usage", "Automatic merge rules"].map((h) => el("th", { text: h })))),
+    el("tbody", {}, metrics.map((m) => el("tr", {},
+      el("td", {}, el("strong", { text: m.project })),
+      el("td", {}, m.runs, el("div", { class: "sub", text: `${m.open} open` })),
+      el("td", {}, m.merged, el("div", { class: "sub", text: `${m.mergedAutomatically} automatically` })),
+      el("td", {}, percent(m.mergeRate), el("div", { class: "sub", text: `${m.notMerged} not merged` })),
+      el("td", {}, m.reviewsToPublish ? m.reviewsToPublish.toFixed(1) : "–", el("div", { class: "sub", text: `${percent(m.firstReviewRate)} with the first one` })),
+      el("td", {}, `${hours(m.hoursToPublish)} / ${hours(m.hoursToMerge)}`, el("div", { class: "sub", text: "median" })),
+      el("td", {}, usageText(m.usage) || "not reported", m.costPerMerge ? el("div", { class: "sub", text: `${money(m.costPerMerge)} per merge` }) : null),
+      el("td", {}, m.autoMergePassed ? `passed for ${m.autoMergePassed}` : "–", m.autoMergePassed ? el("div", { class: "sub", text: `wrong for ${m.autoMergeWrong}` }) : null))))));
 }
 
 function renderHistory(runs) {
@@ -372,11 +428,13 @@ async function renderDrawer() {
   add("Worktree", r.worktreePath ? el("code", { text: r.worktreePath }) : null);
   add("Implementer", [r.harness, r.model].filter(Boolean).join(" ") + (r.runner ? ` via ${r.runner}` : ""));
   add("Reviewer", [r.reviewHarness, r.reviewModel].filter(Boolean).join(" "));
-  add("Rounds", `repair ${r.repairRound}, review ${r.reviewRound}`);
+  add("Rounds", `repair ${r.repairRound}, review ${r.reviewRound}, follow-up ${r.pullRequestRound}`);
   add("Script gate", r.gateSummary);
   add("Agent thread", r.threadLink ? link(r.threadLink, r.threadId || r.threadLink) : r.threadId);
   add("Review thread", r.reviewThreadLink ? link(r.reviewThreadLink, r.reviewThreadId || r.reviewThreadLink) : r.reviewThreadId);
   add("Pull request", r.pullRequestUrl ? link(r.pullRequestUrl, `#${r.pullRequestNumber ?? ""} ${r.pullRequestUrl}`) : null);
+  add("Merge", mergeNote(r));
+  add("Usage", usageText(r.usage));
   add("Created", stamp(r.createdAt));
   add("Finished", r.finishedAt ? stamp(r.finishedAt) : null);
 
@@ -384,6 +442,16 @@ async function renderDrawer() {
   if (r.question) parts.push(el("div", { class: "callout callout-warn", text: r.question }));
   if (r.lastError) parts.push(el("div", { class: "callout callout-error", text: r.lastError }));
   if (r.summary) parts.push(el("div", {}, el("div", { class: "section-title", text: "Agent summary" }), el("div", { class: "callout", text: r.summary })));
+
+  const list = (title, items) => {
+    if (items && items.length) parts.push(el("div", {}, el("div", { class: "section-title", text: title }), el("ul", { class: "plain" }, items.map((i) => el("li", {}, i)))));
+  };
+  list("Acceptance criteria", (r.proofs || []).map((p) => [el("span", { text: p.criterion }), el("div", { class: "sub", text: p.proof || "no proof given" })]));
+  list("Reviews", (r.reviews || []).map((v) => [
+    el("strong", { text: `${v.number}. ${v.verdict} ` }), v.summary,
+    v.findings.map((f) => el("div", { class: "sub", text: f })),
+    v.needsPerson ? el("div", { class: "warn", text: "Asks for a person: " + v.needsPerson }) : null]));
+  list("Noticed outside the ticket", r.discoveries);
 
   if (OPEN_STATES.has(norm(r.state))) {
     parts.push(el("div", {}, el("button", {
@@ -477,10 +545,11 @@ function scheduleRefresh() {
 
 async function refresh() {
   try {
-    const [status, open, history] = await Promise.all([
+    const [status, open, history, metrics] = await Promise.all([
       getJson("/api/status"),
       getJson("/api/runs?scope=open"),
       getJson("/api/runs?limit=25"),
+      getJson("/api/metrics?days=30"),
     ]);
     state.online = true;
     state.status = status;
@@ -493,6 +562,7 @@ async function refresh() {
     renderAttention(open);
     renderActive(open, status);
     renderProjects(status);
+    renderMetrics(metrics);
     renderHistory(history);
   } catch {
     state.online = false;

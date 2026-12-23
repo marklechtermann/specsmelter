@@ -114,6 +114,9 @@ public static class Api
             return Results.Text(text, "text/plain; charset=utf-8");
         });
 
+        api.MapGet("/metrics", (RunStore store, TimeProvider time, int? days) =>
+            FactoryMetrics.Compute(store.Since(time.GetUtcNow().AddDays(-Math.Clamp(days ?? 30, 1, 3650)))));
+
         api.MapGet("/checks", async (ChecksCache cache, bool? refresh, CancellationToken ct) =>
             Results.Json(await cache.GetAsync(refresh == true, ct), DaemonInfo.Json));
 
@@ -206,7 +209,7 @@ public static class Api
 
         actions.MapPost("/lanes/{project}/resume", (string project, FactoryEngine engine) =>
             engine.ResumeLane(project)
-                ? Results.Json(new ActionDto(true, $"Lane {project} resumed."))
+                ? Results.Json(new ActionDto(true, $"Project {project} resumed."))
                 : Results.Json(new ActionDto(false, $"Unknown project {project}."), statusCode: 404));
 
         actions.MapPost("/runs/{id}/cancel", async (string id, string? reason, FactoryEngine engine, CancellationToken ct) =>

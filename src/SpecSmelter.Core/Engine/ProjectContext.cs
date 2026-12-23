@@ -5,7 +5,7 @@ using SpecSmelter.Core.Trackers;
 namespace SpecSmelter.Core.Engine;
 
 /// <summary>One configured project with its tracker and git host adapters and its live health.</summary>
-public sealed class ProjectContext(ProjectOptions options, ITracker tracker, IGitHost gitHost, AgentOptions agents, IBoardMirror? board = null)
+public sealed class ProjectContext(ProjectOptions options, ITracker tracker, IGitHost gitHost, AgentOptions agents, IBoardMirror? board = null, ProjectHealth? health = null)
 {
     public ProjectOptions Options { get; } = options;
 
@@ -20,11 +20,18 @@ public sealed class ProjectContext(ProjectOptions options, ITracker tracker, IGi
 
     public string Name => Options.Name;
 
-    public ProjectHealth Health { get; } = new();
+    public ProjectHealth Health { get; } = health ?? new();
 
     public string BaseRef => $"{Options.Repository.Remote}/{Options.Repository.BaseBranch}";
 
-    public static ProjectContext Create(ProjectOptions project, FactoryConfig config, HttpClient http, ICredentialProvider credentials)
+    /// <summary>
+    /// People whose words reach an agent: those in <c>authorizedUsers</c>. With an empty list it is
+    /// everybody who has rights on the repository, never a passer-by on a public one.
+    /// </summary>
+    public bool Trusts(string author, bool hasAccess) =>
+        Options.AuthorizedUsers.Count == 0 ? hasAccess : Options.AuthorizedUsers.Contains(author, StringComparer.OrdinalIgnoreCase);
+
+    public static ProjectContext Create(ProjectOptions project, FactoryConfig config, HttpClient http, ICredentialProvider credentials, ProjectHealth? health = null)
     {
         ITracker tracker = project.Tracker.Kind switch
         {
@@ -48,7 +55,7 @@ public sealed class ProjectContext(ProjectOptions options, ITracker tracker, IGi
             ? new GitHubBoardMirror(project.Tracker.GitHub, http, credentials)
             : null;
 
-        return new ProjectContext(project, tracker, host, agents, board);
+        return new ProjectContext(project, tracker, host, agents, board, health);
     }
 }
 
@@ -66,4 +73,12 @@ public sealed class ProjectHealth
     public int ConsecutiveFailures { get; set; }
 
     public bool LanePaused { get; set; }
+
+    /// <summary>Why automatic merging switched itself off, until a person resumes the project.</summary>
+    public string? AutoMergeOff { get; set; }
+
+    /// <summary>The settings in the repository changed but cannot be used; the old ones still apply.</summary>
+    public string? SettingsProblem { get; set; }
+
+    public DateTimeOffset? SettingsReadAt { get; set; }
 }

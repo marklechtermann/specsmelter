@@ -22,11 +22,26 @@ public sealed class AgentResult
 
     public List<string> TestsAdded { get; set; } = [];
 
+    /// <summary>One entry per acceptance criterion: which test or command proves it.</summary>
+    public List<CriterionProof> Criteria { get; set; } = [];
+
+    /// <summary>Problems outside the ticket that the agent noticed and left alone.</summary>
+    public List<string> Discoveries { get; set; } = [];
+
     [JsonIgnore]
     public bool IsDone => string.Equals(Status, "done", StringComparison.OrdinalIgnoreCase);
 
     [JsonIgnore]
     public bool IsBlocked => string.Equals(Status, "blocked", StringComparison.OrdinalIgnoreCase);
+}
+
+/// <summary>The agent's claim how an acceptance criterion is proven. The reviewer checks it.</summary>
+public sealed class CriterionProof
+{
+    public string Criterion { get; set; } = "";
+
+    /// <summary>The test, or the command and what it shows.</summary>
+    public string Proof { get; set; } = "";
 }
 
 /// <summary>The review run's verdict: <c>.specsmelter/review.json</c> in the review worktree.</summary>
@@ -41,20 +56,39 @@ public sealed class ReviewResult
 
     public List<ReviewFinding> Findings { get; set; } = [];
 
-    /// <summary>Findings that block publishing: severity blocker or major.</summary>
+    /// <summary>Why a person should look at the change before it is merged. It can only stop an automatic merge, never allow one.</summary>
+    public string? NeedsPerson { get; set; }
+
+    /// <summary>Problems outside the ticket that the reviewer noticed.</summary>
+    public List<string> Discoveries { get; set; } = [];
+
+    /// <summary>Findings that block publishing. Everything that is not clearly a small remark blocks.</summary>
     [JsonIgnore]
     public IReadOnlyList<ReviewFinding> BlockingFindings =>
-        Findings.Where(f => f.Severity is "blocker" or "major").ToList();
+        Findings.Where(f => f.Blocks).ToList();
 
+    /// <summary>
+    /// The findings decide, not the word: "changes" with nothing but small remarks publishes, because
+    /// another round would cost more than it brings. "changes" without any finding still blocks.
+    /// </summary>
     [JsonIgnore]
     public bool Approves =>
-        string.Equals(Verdict, "approve", StringComparison.OrdinalIgnoreCase) && BlockingFindings.Count == 0;
+        BlockingFindings.Count == 0
+        && (Is("approve") || (Is("changes") && Findings.Count > 0));
+
+    private bool Is(string verdict) => string.Equals(Verdict?.Trim(), verdict, StringComparison.OrdinalIgnoreCase);
 }
 
 public sealed class ReviewFinding
 {
+    private static readonly string[] SmallSeverities = ["minor", "nit", "low", "info", "note", "suggestion", "trivial"];
+
     /// <summary><c>blocker</c>, <c>major</c> or <c>minor</c>.</summary>
     public string Severity { get; set; } = "minor";
+
+    /// <summary>An unknown severity such as "critical" blocks, so a reviewer's own word never lets a problem through.</summary>
+    [JsonIgnore]
+    public bool Blocks => !SmallSeverities.Contains(Severity, StringComparer.OrdinalIgnoreCase);
 
     public string? File { get; set; }
 
@@ -82,13 +116,26 @@ public static class ResultFiles
         AllowTrailingCommas = true,
     };
 
-    public static AgentResult? ReadAgentResult(string worktree) => Read<AgentResult>(Path.Combine(worktree, AgentResult.RelativePath));
+    public static AgentResult? ReadAgentResult(string worktree)
+    {
+        var result = Read<AgentResult>(Path.Combine(worktree, AgentResult.RelativePath));
+        if (result is not null)
+        {
+            result.Questions ??= [];
+            result.Criteria ??= [];
+            result.Discoveries ??= [];
+        }
+
+        return result;
+    }
 
     public static ReviewResult? ReadReviewResult(string worktree)
     {
         var result = Read<ReviewResult>(Path.Combine(worktree, ReviewResult.RelativePath));
         if (result is not null)
         {
+            result.Findings ??= [];
+            result.Discoveries ??= [];
             foreach (var finding in result.Findings)
             {
                 finding.Severity = (finding.Severity ?? "minor").Trim().ToLowerInvariant();
