@@ -47,9 +47,26 @@ public sealed partial class FactoryEngineTests
         using var f = AutoMerging();
         await f.PublishAsync();
         var item = f.Tracker.Items["12"];
-        f.Tracker.Items["12"] = item with { Parent = item.Parent! with { Tags = ["spec-approved", "auto-merge"] } };
+        f.Tracker.Items["12"] = item with { Parent = item.Parent! with { Tags = ["auto-merge"] } };
         await f.TickWithPollAsync();
 
+        Assert.Single(f.Host.Merges);
+    }
+
+    [Fact]
+    public async Task The_spec_does_not_release_a_ticket_that_only_names_it()
+    {
+        using var f = AutoMerging();
+        await f.PublishAsync();
+        var item = f.Tracker.Items["12"];
+        f.Tracker.Items["12"] = item with { Parent = item.Parent! with { Tags = ["auto-merge"], IsLinked = false } };
+        await f.TickWithPollAsync();
+
+        Assert.Empty(f.Host.Merges);
+        Assert.Contains(f.Host.PullRequestComments, c => c.Contains("only names the spec in its text", StringComparison.Ordinal));
+
+        f.Tracker.Items["12"] = f.Tracker.Items["12"] with { Tags = [.. f.Tracker.Items["12"].Tags, "auto-merge"] };
+        await f.TickWithPollAsync();
         Assert.Single(f.Host.Merges);
     }
 
@@ -214,7 +231,7 @@ public sealed partial class FactoryEngineTests
     [Fact]
     public async Task One_merge_at_a_time()
     {
-        using var f = AutoMerging(project: p => p.RequireSpecApproval = false);
+        using var f = AutoMerging();
         await f.PublishAsync();
         Release(f);
         f.Host.BaseChecks["b1"] = [Check("main-ci", CheckState.Passed)];
@@ -256,7 +273,7 @@ public sealed partial class FactoryEngineTests
     {
         using var f = AutoMerging();
         await f.PublishAsync();
-        f.Tracker.Items["12"] = f.Tracker.Items["12"] with { Parent = new WorkItemParent("30", "Other", "https://example.test/30", "", ["spec-approved", "auto-merge"]) };
+        f.Tracker.Items["12"] = f.Tracker.Items["12"] with { Parent = new WorkItemParent("30", "Other", "https://example.test/30", "", ["auto-merge"]) };
         await f.TickWithPollAsync();
         Assert.Empty(f.Host.Merges);
 
@@ -272,11 +289,11 @@ public sealed partial class FactoryEngineTests
     {
         using var f = new Factory(
             configure: c => c.Factory.MaxParallelRuns = 1,
-            project: p => { p.AutoMerge.Mode = "on"; p.RequireSpecApproval = false; },
+            project: p => p.AutoMerge.Mode = "on",
             agents: new AgentOptions { Implement = new AgentRef { Harness = "claude", Model = "claude-opus-5-6" }, Review = new AgentRef { Harness = "codex", Model = "gpt-5.5" } });
         f.Host.Details = f.Host.Details with { Checks = [Check("ci", CheckState.Passed)] };
         await f.PublishAsync();
-        f.AddTicket("40", parentTag: null);
+        f.AddTicket("40", inSpec: false);
         await f.TickWithPollAsync();
         Assert.Equal(FactoryState.Running, f.Store.OpenRunFor("demo", "40")!.State);
 

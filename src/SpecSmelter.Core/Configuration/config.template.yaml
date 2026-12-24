@@ -39,8 +39,8 @@ factory:
 # Tag (Azure Boards) or label (GitHub) names. People set the first four;
 # everything else belongs to SpecSmelter.
 signals:
-  ready: ready-for-agent
-  specApproved: spec-approved
+  ready: ready-for-agent      # on a spec: work through its tickets; on a ticket: only this one
+  specApproved: spec-approved # on a spec, if the project sets requireSpecApproval
   autoMerge: auto-merge       # may be merged automatically, if the project allows it
   hold: do-not-merge          # never merge this automatically
   claimed: agent-claimed

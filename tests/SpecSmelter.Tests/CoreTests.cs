@@ -271,7 +271,7 @@ public sealed class IntakeCheckTests
         Url = "u",
         Description = description,
         Tags = ["ready-for-agent"],
-        Parent = new WorkItemParent("10", "Spec", "u", "spec", ["spec-approved"]),
+        Parent = new WorkItemParent("10", "Spec", "u", "spec", []),
         ReadySetBy = "Alice",
     };
 
@@ -293,20 +293,72 @@ public sealed class IntakeCheckTests
     }
 
     [Fact]
-    public void Spec_approval_can_be_switched_off()
+    public void The_ready_signal_alone_is_enough_by_default()
     {
-        var project = Project();
-        project.RequireSpecApproval = false;
-        Assert.True(IntakeCheck.Evaluate(Ticket() with { Parent = null }, project, Signals).Ok);
+        Assert.False(new ProjectOptions().RequireSpecApproval);
+        Assert.True(IntakeCheck.Evaluate(Ticket() with { Parent = null }, Project(), Signals).Ok);
+    }
+
+    [Fact]
+    public void The_release_of_the_spec_counts_for_its_tickets()
+    {
+        var ticket = Ticket() with { Tags = [], ReadySetBy = null };
+        SpecRelease Release(string by) => new() { Project = "demo", SpecId = "10", ReleasedBy = by, ReleasedAt = DateTimeOffset.UnixEpoch };
+
+        Assert.False(IntakeCheck.Evaluate(ticket, Project(), Signals).Ok);
+        Assert.True(IntakeCheck.Evaluate(ticket, Project(), Signals, Release("alice")).Ok);
+        Assert.Contains("mallory", Assert.Single(IntakeCheck.Evaluate(ticket, Project(), Signals, Release("mallory")).Problems), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Only_changes_by_others_after_the_release_have_to_be_read_again()
+    {
+        var release = new DateTimeOffset(2026, 12, 14, 9, 0, 0, TimeSpan.Zero);
+        TextChange[] changes =
+        [
+            new("mallory", release.AddMinutes(-1), AuthorHasAccess: false),
+            new("alice", release.AddMinutes(1)),
+            new("mallory", release, AuthorHasAccess: false),
+            new("mallory", release.AddMinutes(2), AuthorHasAccess: false),
+        ];
+        bool Trusts(string by, bool hasAccess) => by == "alice";
+
+        var problem = Assert.Single(IntakeCheck.UnreadChanges("The ticket", changes, release, Signals.Ready, Trusts));
+        Assert.Contains("changed by mallory on 2026-12-14 09:02 UTC", problem, StringComparison.Ordinal);
+        Assert.Empty(IntakeCheck.UnreadChanges("The ticket", changes[..2], release, Signals.Ready, Trusts));
+        Assert.Contains("Cannot tell when", Assert.Single(IntakeCheck.UnreadChanges("The ticket", [], null, Signals.Ready, Trusts)), StringComparison.Ordinal);
     }
 
     [Fact]
     public void Only_open_predecessors_means_waiting()
     {
         var result = IntakeCheck.Evaluate(Ticket() with { Predecessors = [new PredecessorInfo("3", "Before", false), new PredecessorInfo("4", "Done", true)] }, Project(), Signals);
-        Assert.True(IntakeCheck.OnlyWaitingForPredecessors(result));
-        Assert.Contains("3 (Before)", result.Problems[0], StringComparison.Ordinal);
-        Assert.DoesNotContain("4 (Done)", result.Problems[0], StringComparison.Ordinal);
+        Assert.True(result.OnlyWaiting);
+        Assert.Contains("3 (Before)", result.WaitingFor, StringComparison.Ordinal);
+        Assert.DoesNotContain("4 (Done)", result.WaitingFor, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("mallory", "was set by mallory")]
+    [InlineData(null, "Cannot tell who set")]
+    public void Only_the_approval_of_an_authorised_person_counts(string? approver, string reason)
+    {
+        var setter = approver is null ? null : new SignalSetter(approver, DateTimeOffset.UnixEpoch);
+        Assert.Contains(reason, IntakeCheck.ApprovalProblem("10", true, setter, Project(), Signals), StringComparison.Ordinal);
+        Assert.Contains("does not carry", IntakeCheck.ApprovalProblem("10", false, null, Project(), Signals), StringComparison.Ordinal);
+        Assert.Null(IntakeCheck.ApprovalProblem("10", true, new SignalSetter("Alice", DateTimeOffset.UnixEpoch), Project(), Signals));
+
+        var open = Project();
+        open.AuthorizedUsers = [];
+        Assert.Equal(approver is null, IntakeCheck.ApprovalProblem("10", true, setter, open, Signals) is not null);
+    }
+
+    [Fact]
+    public void A_problem_of_the_ticket_wins_over_waiting()
+    {
+        var result = IntakeCheck.Evaluate(Ticket("Do it.") with { Predecessors = [new PredecessorInfo("3", "Before", false)] }, Project(), Signals);
+        Assert.False(result.OnlyWaiting);
+        Assert.Contains("Acceptance criteria", Assert.Single(result.Problems), StringComparison.Ordinal);
     }
 }
 
@@ -406,6 +458,7 @@ public sealed class TrackerTextTests
         var query = AzureBoardsTracker.BuildReadyQuery(
             new AzureBoardsOptions { TaskType = "Task", AreaPath = @"Toolkit\O'Brien" },
             new SignalOptions());
+        Assert.Contains("([System.WorkItemType] = 'Task' OR [System.WorkItemType] IN GROUP 'Microsoft.RequirementCategory')", query, StringComparison.Ordinal);
         Assert.Contains("[System.Tags] CONTAINS 'ready-for-agent'", query, StringComparison.Ordinal);
         Assert.Contains(@"UNDER 'Toolkit\O''Brien'", query, StringComparison.Ordinal);
         Assert.Contains("NOT IN ('Done', 'Closed', 'Resolved', 'Removed')", query, StringComparison.Ordinal);

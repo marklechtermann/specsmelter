@@ -67,6 +67,12 @@ public sealed class RunStore
                 to_state TEXT NULL
             );
             CREATE INDEX IF NOT EXISTS ix_events_run ON run_events(run_id, id);
+            CREATE TABLE IF NOT EXISTS spec_releases (
+                project TEXT NOT NULL,
+                spec_id TEXT NOT NULL,
+                data TEXT NOT NULL,
+                PRIMARY KEY (project, spec_id)
+            );
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -125,6 +131,43 @@ public sealed class RunStore
             "SELECT data FROM runs WHERE project = $project AND work_item_id = $item AND state NOT IN ('Done', 'Cancelled') ORDER BY created_at DESC LIMIT 1",
             ("$project", project),
             ("$item", workItemId)).FirstOrDefault();
+
+    /// <summary>The newest run of a ticket, also an ended one.</summary>
+    public RunRecord? LastRunFor(string project, string workItemId) =>
+        Query(
+            "SELECT data FROM runs WHERE project = $project AND work_item_id = $item ORDER BY created_at DESC LIMIT 1",
+            ("$project", project),
+            ("$item", workItemId)).FirstOrDefault();
+
+    /// <summary>Saves the release of a spec. A spec has one; a newer release replaces the older one.</summary>
+    public void Save(SpecRelease release)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            INSERT INTO spec_releases (project, spec_id, data) VALUES ($project, $spec, $data)
+            ON CONFLICT(project, spec_id) DO UPDATE SET data = excluded.data;
+            """;
+        command.Parameters.AddWithValue("$project", release.Project);
+        command.Parameters.AddWithValue("$spec", release.SpecId);
+        command.Parameters.AddWithValue("$data", JsonSerializer.Serialize(release, Json));
+        command.ExecuteNonQuery();
+    }
+
+    public SpecRelease? ReleaseOf(string project, string specId) =>
+        Read<SpecRelease>("SELECT data FROM spec_releases WHERE project = $project AND spec_id = $spec", ("$project", project), ("$spec", specId)).FirstOrDefault();
+
+    /// <summary>Releases that still have work to do, or whose spec still misses a signal or a comment.</summary>
+    public IReadOnlyList<SpecRelease> OpenReleases(string project) =>
+        Read<SpecRelease>(
+            """
+            SELECT data FROM spec_releases WHERE project = $project
+              AND (json_extract(data, '$.finishedAt') IS NULL
+                OR json_extract(data, '$.writtenState') IS NOT json_extract(data, '$.state')
+                OR json_array_length(data, '$.unsentComments') > 0)
+            ORDER BY json_extract(data, '$.releasedAt'), spec_id
+            """,
+            ("$project", project));
 
     public IReadOnlyDictionary<FactoryState, int> CountByState()
     {
@@ -208,7 +251,10 @@ public sealed class RunStore
         command.ExecuteNonQuery();
     }
 
-    private List<RunRecord> Query(string sql, params (string Name, object Value)[] parameters)
+    private List<RunRecord> Query(string sql, params (string Name, object Value)[] parameters) => Read<RunRecord>(sql, parameters);
+
+    private List<T> Read<T>(string sql, params (string Name, object Value)[] parameters)
+        where T : class
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
@@ -219,17 +265,16 @@ public sealed class RunStore
         }
 
         using var reader = command.ExecuteReader();
-        var runs = new List<RunRecord>();
+        var records = new List<T>();
         while (reader.Read())
         {
-            var run = Deserialize(reader.GetString(0));
-            if (run is not null)
+            if (JsonSerializer.Deserialize<T>(reader.GetString(0), Json) is { } record)
             {
-                runs.Add(run);
+                records.Add(record);
             }
         }
 
-        return runs;
+        return records;
     }
 
     private static RunRecord? Deserialize(string data) => JsonSerializer.Deserialize<RunRecord>(data, Json);

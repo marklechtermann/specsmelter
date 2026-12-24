@@ -4,7 +4,7 @@ SpecSmelter is the control unit of an agentic software factory. People write spe
 
 It runs as a small background service, on your own machine or on a server, with the same setup. It works with **GitHub** and **Azure DevOps**, and uses **T3 Code** to run the agents (**Claude Code**, **OpenCode**, **GitHub Copilot CLI**, **Codex**). A dashboard in the browser shows what the factory is doing.
 
-SpecSmelter supports [Matt Pocock's skills](https://github.com/mattpocock/skills) for the human side: write the spec and cut it into tickets with `to-spec` and `to-tickets`, and the factory's agents follow the `implement` skill. See [Specs with Matt Pocock's skills](#specs-with-matt-pococks-skills).
+How you write the specs is up to you: with a skill of your own, with [Matt Pocock's skills](https://github.com/mattpocock/skills) or with [OpenSpec](https://openspec.dev). SpecSmelter only reads the result in the tracker. See [Specs and tickets](#specs-and-tickets).
 
 ![SpecSmelter dashboard](docs/dashboard.png)
 
@@ -15,6 +15,7 @@ SpecSmelter supports [Matt Pocock's skills](https://github.com/mattpocock/skills
 - [Quick start](#quick-start)
 - [From your machine to a server](#from-your-machine-to-a-server)
 - [The idea](#the-idea)
+- [Specs and tickets](#specs-and-tickets): your own skill, Matt Pocock's skills or OpenSpec
 - [How the factory works](#how-the-factory-works)
 - [After the pull request is published](#after-the-pull-request-is-published)
 - [Automatic merging](#automatic-merging)
@@ -23,7 +24,6 @@ SpecSmelter supports [Matt Pocock's skills](https://github.com/mattpocock/skills
 - [Configuration](#configuration)
 - [GitHub setup](#github-setup)
 - [A token for one repository](#a-token-for-one-repository)
-- [Specs with Matt Pocock's skills](#specs-with-matt-pococks-skills)
 - [Azure DevOps setup](#azure-devops-setup)
 - [T3 Code and the agents](#t3-code-and-the-agents)
 - [The agent contract](#the-agent-contract)
@@ -57,9 +57,12 @@ specsmelter up
 
 `specsmelter up` prints the address of the dashboard. Now give the factory its first ticket:
 
-1. Create an issue for the spec: what should be built and why. Label it `spec-approved`.
-2. Create a sub-issue with one small task and a section "Acceptance criteria". Label it `ready-for-agent`.
-3. Watch it in the dashboard. After a few minutes there is a reviewed pull request, or a question on the ticket.
+1. Create an issue for the spec: what should be built and why.
+2. Create a sub-issue with one small task and a section "Acceptance criteria".
+3. Label the spec `ready-for-agent`. The sub-issue needs no label.
+4. Watch it in the dashboard. After a few minutes there is a reviewed pull request, or a question on the ticket.
+
+Later, let an agent write specs and tickets with you: see [Specs and tickets](#specs-and-tickets).
 
 ### What `init` does
 
@@ -152,15 +155,301 @@ SpecSmelter sits between the two. It is deliberately boring:
 
 - **Deterministic.** No language model decides anything in SpecSmelter. It is a state machine with fixed rules. Agents only work inside the runs it starts.
 - **The tracker is the interface.** People talk to the factory through labels (GitHub) or tags (Azure Boards) and comments. There is no extra tool to learn.
-- **Two signals in, two signals out.** People set `spec-approved` on the spec and `ready-for-agent` on a ticket. The factory answers with `needs-info` (the ticket is not ready) or `needs-human` (an agent is stuck or a limit was hit). Everything in between belongs to the factory.
+- **One signal in, two signals out.** `ready-for-agent` on the spec starts the work, and the factory goes through its tickets. A person sets it, or the [skill](#specs-and-tickets) they write specs with. A project can ask for a second switch, [`spec-approved`](#how-often-a-person-looks), that only a person sets. The factory answers with `needs-info` (the ticket is not ready) or `needs-human` (an agent is stuck or a limit was hit). Everything in between belongs to the factory.
 - **People decide what is merged.** By default a person merges every pull request. A project can allow [automatic merging](#automatic-merging): then SpecSmelter merges changes that a person released with `auto-merge` and that pass every rule. It never approves a pull request and never bypasses a branch rule.
 - **Agents never get tracker credentials.** Only SpecSmelter reads and writes tickets, pushes branches and opens pull requests.
+
+## Specs and tickets
+
+SpecSmelter does not write specs and does not care how you write them. It reads the tracker. So you can use any skill, or none, as long as the result looks like this:
+
+| SpecSmelter needs | On GitHub | On Azure Boards |
+|---|---|---|
+| a **spec** (recommended; agents and reviewers read it) | an issue | a Product Backlog Item (Scrum) or User Story (Agile) |
+| **tickets** that belong to it | sub-issues in the same repository | work items of `taskType` (default `Task`) with a **parent link** to the spec |
+| **acceptance criteria** on every ticket | a section with that title in the body | a section with that title in the description, or the Acceptance Criteria field |
+| the **order**, if there is one | issue dependencies, or a line `Blocked by: #13, #14` | **predecessor links**; text in the description does not count |
+| **no hidden content** | no HTML comments, no invisible characters | the same |
+| the **start signal** on the spec | label `ready-for-agent` | tag `ready-for-agent` |
+
+There are three ways to get there:
+
+| | Choose it if | The spec lives in | Tracker |
+|---|---|---|---|
+| [1. Your own skill](#1-your-own-skill) | you want to decide how a spec looks, or already have a skill | the tracker | GitHub, Azure Boards |
+| [2. Matt Pocock's skills](#2-matt-pococks-skills) | you want a ready-made set, from the first idea to the implementation | the tracker | GitHub; Azure Boards with the file from step 0 |
+| [3. OpenSpec](#3-openspec) | you want specs as files in the repository that grow with the code | the repository, with a copy in the tracker | GitHub, Azure Boards |
+
+All three share one step, and with all three you choose [how often a person looks](#how-often-a-person-looks).
+
+### 0. Describe your tracker once
+
+Put the rules for your tracker into one file, `docs/agents/issue-tracker.md`, and commit it. Every skill reads the same file, so you can change the skill later without touching the rules.
+
+**Azure Boards.** Replace the type, the area path and the names with yours:
+
+````markdown
+# Issue tracker: Azure Boards
+
+Organization https://dev.azure.com/contoso, project Toolkit, area path `Toolkit\Factory`.
+Specs are Product Backlog Items. Tickets are Tasks below the spec.
+
+Write each text as HTML into a temporary file outside the repository, then:
+
+```bash
+# a spec; prints its id
+az boards work-item create --type "Product Backlog Item" --title "Greeting" \
+  --area "Toolkit\Factory" --description @spec.html --query id -o tsv
+
+# a ticket; prints its id
+az boards work-item create --type Task --title "Add GET /hello" \
+  --area "Toolkit\Factory" --description @ticket.html --query id -o tsv
+
+# ticket 4712 belongs to spec 4711
+az boards work-item relation add --id 4712 --relation-type parent --target-id 4711
+
+# ticket 4713 waits for ticket 4712
+az boards work-item relation add --id 4713 --relation-type predecessor --target-id 4712
+
+# read an item with its links
+az boards work-item show --id 4712
+
+# start the work on spec 4711; this replaces all its tags, so repeat the ones it has: "a; b; ready-for-agent"
+az boards work-item update --id 4711 --fields "System.Tags=ready-for-agent"
+```
+
+- Every ticket has a heading `<h2>Acceptance criteria</h2>`, followed by a list.
+- Parent and order are links. Writing them into the text is not enough.
+- No HTML comments.
+- Read every new item back. If the file name was wrong, `az` stores the text `@ticket.html`.
+- Never set the tags `spec-approved` and `auto-merge`. A person sets them on the board.
+- Set `ready-for-agent` once, on the spec, as the very last step: when all its tickets exist and
+  their text, parent and order are in place. Never set it on a spec without tickets, and not on
+  the tickets, even if a skill tells you to.
+````
+
+Each person needs the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) with `az extension add --name azure-devops` and `az login`. In a clone from Azure Repos, `az` finds organization and project by itself; elsewhere set them with `az devops configure --defaults organization=https://dev.azure.com/contoso project=Toolkit`.
+
+**GitHub.** The same file, shorter:
+
+````markdown
+# Issue tracker: GitHub
+
+Specs are issues. Tickets are sub-issues of the spec. Write each text into a temporary file
+outside the repository, then:
+
+```bash
+gh issue create --title "Greeting" --body-file spec.md
+gh issue create --title "Add GET /hello" --body-file ticket.md --parent 12 --blocked-by 13,14
+gh issue edit 12 --add-label ready-for-agent     # start the work on spec 12
+```
+
+- `--parent` and `--blocked-by` need `gh` 2.94 or newer. Tickets have to be sub-issues; naming
+  the spec in the text is not enough.
+- Every ticket has a section `## Acceptance criteria` with a list.
+- No HTML comments.
+- Never set the labels `spec-approved` and `auto-merge`. A person sets them on the issue.
+- Set `ready-for-agent` once, on the spec, as the very last step: when all its tickets exist and
+  their text, parent and order are in place. Never set it on a spec without tickets, and not on
+  the tickets, even if a skill tells you to.
+````
+
+`ready-for-agent` on the spec starts the factory, and covers the tickets the spec has at that moment. That is why it comes last. [Releasing a spec](#releasing-a-spec) has the details. A skill works with your login, so for SpecSmelter a signal from the skill is a signal from you; your login has to be in `authorizedUsers`. For the same reason SpecSmelter cannot stop a skill that sets `spec-approved` or `auto-merge`. The rule in this file does that, and these two only mean something if a person sets them.
+
+### How often a person looks
+
+`ready-for-agent` alone starts the work. If you want a person to approve the spec first, switch that on in `factory.yaml`:
+
+```yaml
+# factory.yaml
+requireSpecApproval: true      # default: false
+```
+
+Then the work waits until a person sets `spec-approved` on the spec; if there is a list of `authorizedUsers`, it has to be one of them. The order does not matter: the skill can create the spec and all tickets in one go and set `ready-for-agent`, and nothing starts yet. SpecSmelter asks for the approval in one comment on the spec. The person can read spec and tickets together, and the work starts by itself once the signal is there. Take the signal away, and no further ticket starts.
+
+With this switch and [automatic merging](#automatic-merging) you choose how many times a person has to look:
+
+| A person reads | `requireSpecApproval` | `autoMerge.mode` | What the person does |
+|---|---|---|---|
+| **only the pull request** (default) | `false` | `off` | merges |
+| **spec and pull request** | `true` | `off` | sets `spec-approved`, merges |
+| **only the spec** | `true` | `on` | sets `spec-approved` and `auto-merge` on the spec |
+
+- **Only the pull request** is the simple start. If the spec was wrong, you notice it late, after the agents have done the work.
+- **Only the spec** puts the one review where a mistake is cheapest. Large changes, changes to sensitive files and everything a reviewing agent is unsure about still go to a person. Start with `autoMerge.mode: shadow` to see how often that happens. If your branch rules ask for an approval by a person, every pull request waits for one.
+
+The script gate and the independent review by a second agent always run.
+
+### 1. Your own skill
+
+**You already have a skill that writes specs?** Keep it. Add this to it, and it works with SpecSmelter:
+
+```markdown
+Read `docs/agents/issue-tracker.md`. Publish the spec and its tickets as described there.
+Give every ticket acceptance criteria. Set only the signals that the file allows.
+```
+
+**You start from zero?** Copy this one to `.agents/skills/factory-spec/SKILL.md` and change it until it fits your team:
+
+```markdown
+---
+name: factory-spec
+description: Write a spec together with the user, cut it into tickets and put both into the issue tracker. Use it when the user wants to plan a feature, write a spec, or cut a spec into tickets.
+---
+
+# Spec and tickets for the factory
+
+Read `docs/agents/issue-tracker.md` first. It says where specs and tickets go. If it is missing,
+stop and tell the user. Do not write product code while you use this skill.
+
+## 1. Clarify
+
+Read the code and the docs that the idea touches. If there is already a plan, for example a folder
+below `openspec/changes/`, read it and ask only about gaps. Otherwise ask one question at a time,
+each with the answer you recommend, until these are clear: the problem, the behaviour people will
+see, the limits, and how to test it. Do not ask what the code can answer.
+
+## 2. Write the spec
+
+Use these sections: Problem, Solution, Rules (numbered, each one testable), Decisions, How to test,
+Out of scope. Show it to the user and change it until they agree. Then create the spec in the
+tracker and give the user the link.
+
+## 3. Cut the tickets
+
+Read the spec from the tracker, if it is not from this conversation. Cut it so that every ticket
+
+- is one small pull request that leaves build and tests green,
+- delivers something that can be tested on its own, not one layer of the code,
+- can be understood without this conversation,
+- names the rules of the spec it covers,
+- has two to seven acceptance criteria that a test can prove.
+
+Show the list with the order: which ticket has to wait for which. Change it until the user agrees.
+Then create the tickets, the ones that others wait for first, with their parent and their order.
+
+## 4. Check
+
+Read every ticket back from the tracker: text, acceptance criteria, parent, order. Only then set
+the signals that the tracker file allows. If `factory.yaml` has `requireSpecApproval: true`, tell
+the user that the work waits until they set `spec-approved` on the spec. Give the user the links.
+```
+
+Agents look for skills in different folders. Most read `.agents/skills/`; Claude Code reads `.claude/skills/`, so link it there:
+
+```bash
+mkdir -p .claude/skills
+ln -s ../../.agents/skills/factory-spec .claude/skills/factory-spec     # on Windows, copy the folder
+git add .agents .claude docs/agents && git commit -m "Add the spec skill"
+```
+
+Then the work looks like this:
+
+1. In your agent, inside the repository: `/factory-spec Customers want to be greeted by name`. The agent asks, writes the spec, shows the list of tickets and creates them, all with your consent.
+2. It sets `ready-for-agent` on the spec, and the factory starts. With `requireSpecApproval: true` it waits until you have read the spec and its tickets on the board and set `spec-approved`. If you change the spec at that point, let the skill adapt the tickets first.
+3. Read the pull requests and merge them.
+
+### 2. Matt Pocock's skills
+
+[Matt Pocock's skills](https://github.com/mattpocock/skills) cover the whole way:
+
+| Step | Who | Skill | Result |
+|---|---|---|---|
+| Talk the idea through | person + agent | `grill-with-docs` | glossary and decisions in the repository |
+| Write the spec | person + agent | `to-spec` | the spec, with problem, user stories, decisions, out of scope |
+| Cut it into tickets | person + agent | `to-tickets` | tickets with acceptance criteria and their order; then `ready-for-agent` on the spec |
+| Approve the spec, if the project [asks for it](#how-often-a-person-looks) | person | | `spec-approved` on the spec |
+| Implement | factory agent | `implement` (with `tdd`, `code-review`) | commits on a branch, then a pull request from SpecSmelter |
+
+**Install them into the repository** (needs Node.js for `npx`):
+
+```bash
+cd ~/git/greeter
+npx skills@latest add mattpocock/skills -a claude-code -a opencode \
+  --skill setup-matt-pocock-skills \
+  --skill grill-with-docs --skill grilling --skill domain-modeling \
+  --skill to-spec --skill to-tickets \
+  --skill implement --skill tdd --skill codebase-design --skill code-review
+```
+
+- `-a opencode` (and `-a github-copilot`) install to `.agents/skills/`, `-a claude-code` to `.claude/skills/`. Pick the agents you use.
+- The list includes the skills that others call (`implement` uses `tdd` and `code-review`, `grill-with-docs` uses `grilling` and `domain-modeling`). Installing only the main skills leaves half a workflow.
+
+**Connect them to your tracker.** Run `setup-matt-pocock-skills` once in your agent:
+
+- *GitHub:* choose GitHub. It writes its own `docs/agents/issue-tracker.md`. Add the last two rules from [step 0](#0-describe-your-tracker-once) to that file.
+- *Azure Boards:* the skills have no template for it. Write the file from step 0 first, then choose *Other* and answer: "Azure Boards. Keep `docs/agents/issue-tracker.md` as it is."
+
+> **Why the last rule matters here.** Left alone, `to-spec` sets `ready-for-agent` on the spec before there are any tickets. SpecSmelter takes a spec without tickets for a small ticket: if it has acceptance criteria, one agent gets all of it, otherwise it goes to `needs-info`. Check on your first spec that the agent follows the rule. If you want to be safe, switch on `requireSpecApproval` as well: then nothing starts before you approve.
+
+Commit `docs/agents/`, `.agents/skills/`, `.claude/skills/`, `skills-lock.json` and the change in `AGENTS.md` or `CLAUDE.md`. Update the skills with `npx skills update`.
+
+### 3. OpenSpec
+
+[OpenSpec](https://openspec.dev) keeps specs as files. `openspec/specs/` says what the system does today; every planned change gets a folder in `openspec/changes/` with a proposal, the changed requirements and a task list. OpenSpec does not know trackers, so the skill from [way 1](#1-your-own-skill) carries the change over:
+
+```mermaid
+flowchart LR
+    propose["/openspec-propose<br/>writes the change folder"] --> main[Change folder on<br/>the base branch]
+    main --> publish["/factory-spec<br/>creates spec and tickets"]
+    publish --> factory[SpecSmelter<br/>implements and reviews]
+    factory --> archive["/openspec-archive-change<br/>updates openspec/specs"]
+```
+
+**Set it up once** (needs Node.js 22.20 or newer), together with step 0 and the skill from way 1:
+
+```bash
+npm install -g @fission-ai/openspec@latest
+cd ~/git/greeter
+openspec init --scope project --tools claude,opencode     # the skills go into the repository
+```
+
+Then tell the factory about it in `factory.yaml`. A list replaces the built-in one, so the usual paths are repeated:
+
+```yaml
+# factory.yaml
+protectedPaths:          # agents implement the spec, they do not change it
+  - openspec/
+  - .github/
+  - azure-pipelines.yml
+  - .azure-pipelines/
+  - AGENTS.md
+  - CLAUDE.md
+  - .claude/
+  - .agents/
+  - .opencode/
+  - factory.yaml
+
+gates:                   # in addition to your build and tests
+  - name: openspec
+    run: openspec validate --all --strict --no-interactive
+```
+
+The gate needs `openspec` on the machine of the factory too. Leave it out if you do not want that.
+
+**For every change:**
+
+1. **Plan.** `/openspec-explore` to think, `/openspec-propose` to write the change folder.
+2. **Merge the plan.** Bring the folder to the base branch, best with a pull request that people review. The factory's agents start from the base branch; without this step they do not see it.
+3. **Create spec and tickets.** `/factory-spec Put the OpenSpec change add-greeting into the tracker`. The proposal and the requirements become the spec, the scenarios (*WHEN ... THEN ...*) become acceptance criteria. Not every line of `tasks.md` is a ticket: several lines that only make sense together are one.
+4. **Start.** The skill sets `ready-for-agent` on the spec. People already approved the plan in step 2, so the second switch, `requireSpecApproval`, is usually not needed. SpecSmelter gives agents and reviewers the text in the tracker. If you change the plan later, change both.
+5. **Archive.** When the last ticket is merged, run `/openspec-archive-change` in your clone and commit the result. The boxes in `tasks.md` are still empty, because the board shows the progress; confirm that when you are asked.
+
+Do not use `/openspec-apply-change` for work that the factory does. It implements the change in your own session.
+
+### Skills for the factory's agents
+
+The skills above help people. The agents of the factory can follow skills too, whichever way you chose:
+
+- The brief tells the implementing agent to follow `.agents/skills/implement/SKILL.md` if it exists. Put your own skill there, or name another path with `factory.implementSkill` in the machine config. Without one, the rules of the brief are enough.
+- `factory.reviewSkill` does the same for the reviewer. It is empty by default.
+- `.agents/`, `.claude/` and `AGENTS.md` are protected paths: agents in the factory do not change the skills or the rules they work under. People update and commit them.
 
 ## How the factory works
 
 ```mermaid
 flowchart LR
-    spec[Spec<br/>spec-approved] --> ticket[Ticket<br/>ready-for-agent]
+    spec[Spec<br/>ready-for-agent] --> ticket[Its tickets,<br/>one after the other]
     ticket --> intake{Intake check}
     intake -- not ready --> ni[needs-info]
     intake -- ok --> claim[Claim]
@@ -179,10 +468,11 @@ flowchart LR
 
 One poll cycle (every 60 seconds by default):
 
-1. **Poll.** SpecSmelter asks each tracker for open tickets with `ready-for-agent`. Polling is the source of truth; nothing depends on webhooks.
+1. **Poll.** SpecSmelter asks each tracker for open specs and tickets with `ready-for-agent`; see [Releasing a spec](#releasing-a-spec). Polling is the source of truth; nothing depends on webhooks.
 2. **Intake check.** The definition of ready, checked by code:
-   - the ready signal was set by a person listed in `authorizedUsers`,
-   - the ticket has a parent spec, and the spec carries `spec-approved`,
+   - the ready signal, on the spec or on the ticket, was set by a person listed in `authorizedUsers`,
+   - if the project sets `requireSpecApproval`: one of them also set `spec-approved` on the spec; until then the work waits,
+   - nobody outside that list changed the title or text of the ticket or its spec after that,
    - the ticket has an "Acceptance criteria" section,
    - all predecessors ("Blocked by #3", or predecessor links in Azure Boards) are done; otherwise the ticket simply waits,
    - the target repository is configured,
@@ -202,11 +492,25 @@ Agents often notice things outside their ticket. They leave them alone and name 
 
 Guard rails: a run that exceeds `runTimeoutMinutes` is stopped and goes to `needs-human`. When an agent reaches its usage limit, the run waits and tries again every `usageLimitWaitMinutes`; that is not counted as a failure. When SpecSmelter or the machine restarts during a run, the agent continues in the same worktree. After `failuresBeforePause` failed runs in a row, the project's lane pauses until you resume it (circuit breaker). Setting `ready-for-agent` again on a ticket in `needs-human` or `needs-info` starts a fresh run.
 
+### Releasing a spec
+
+`ready-for-agent` on the parent issue, or on the backlog item in Azure Boards, releases the whole spec. The sub-issues or tasks need no signal of their own.
+
+- **What it covers.** The open tickets that are linked below the spec when SpecSmelter sees the signal. SpecSmelter lists them in a comment on the spec and replaces the signal with `agent-running`.
+- **Tickets added later do not start.** Nobody has released them. Set `ready-for-agent` on the spec again to take them in. That also starts tickets again that are in `needs-info`; runs that are under way or wait in `needs-human` stay as they are.
+- **A single ticket.** `ready-for-agent` on one ticket starts only that ticket. Use it to release part of a spec, or to start a stuck ticket afresh.
+- **Only links count.** A sub-issue or child link needs rights on the repository. A text like `Part of #12` does not release anything, because anybody can write that into a new issue on a public repository.
+- **The text you saw.** When somebody outside `authorizedUsers` changes a ticket after the release, it goes to `needs-info` instead of starting. When they change the spec, no further ticket of it starts. Read the text again, then set the signal again. With `requireSpecApproval`, the time of `spec-approved` counts for the spec. With an empty list, this applies to people without rights on the repository.
+- **A spec without tickets is a ticket itself.** It needs acceptance criteria. This is meant for small work. If you forget to cut a large spec into tickets, one agent gets all of it.
+- **Stop.** Close the spec, and no further ticket starts. Running ones go on; cancel them in the dashboard. Closing or unlinking a single ticket leaves out that one.
+
+The spec shows `needs-human` when none of its tickets can go on without a person. When all are through, SpecSmelter removes the signal and lists the results. It does not close the spec.
+
 ### States and signals
 
 | State | Signal on the ticket | Meaning |
 |---|---|---|
-| Ready | `ready-for-agent` | Set by a person: start this ticket. |
+| Ready | `ready-for-agent` | Set by a person, or by the skill they work with: start this ticket, or all tickets of this spec. |
 | Claimed | `agent-claimed` | Intake passed; workspace being prepared. |
 | Running | `agent-running` | Agent implements, repairs or fixes; gates run. |
 | Review | `agent-review` | Draft pull request open; independent review running. |
@@ -253,7 +557,7 @@ autoMerge:
 
 These rules always apply:
 
-1. A person from `authorizedUsers` released the change: they set `auto-merge` on the ticket or on its spec. SpecSmelter reads from the history who set it. Nobody set `do-not-merge`, and the ticket still belongs to the same spec.
+1. A person from `authorizedUsers` released the change: they set `auto-merge` on the ticket or on its spec. The spec speaks only for tickets that are linked below it; a ticket that just names the spec in its text (`Part of #12`) needs the signal itself. SpecSmelter reads from the history who set it. Nobody set `do-not-merge`, and the ticket still belongs to the same spec.
 2. The script gate and the independent review are green for exactly the commit that is merged.
 3. CI is green on that commit, at least one check really ran, and every check that ran on an earlier commit ran again. A repository without CI gets no automatic merges. If your workflows skip draft pull requests, let them also run on `ready_for_review`.
 4. The change was tested together with the current base branch, and the base branch is not red. If the base branch moved on, SpecSmelter merges it into the branch and tests again first.
@@ -463,10 +767,7 @@ harnesses:
 
 ## GitHub setup
 
-- **Spec:** a parent issue labelled `spec-approved`.
-- **Tickets:** sub-issues of the spec (GitHub's sub-issue feature), or issues whose body names the parent, for example `## Parent` followed by `#12`, `Parent: #12` or `Part of #12`.
-- **Order:** GitHub issue dependencies ("blocked by"), or `Blocked by #3, #4` in the body.
-- **Acceptance criteria:** a section with that title in the issue body.
+- **Spec and tickets:** an issue with sub-issues in the same repository; [Specs and tickets](#specs-and-tickets) describes what they need. An issue that only names its parent in the body, for example `Parent: #12` or `Part of #12`, needs `ready-for-agent` itself; the agent still gets the parent as its spec.
 - **Token:** a fine-grained token on the target repositories with *Issues: read and write*, *Pull requests: read and write*, *Contents: read and write*, *Actions: read* and *Commit statuses: read*, or the login of `gh`. `specsmelter init` creates the labels. The optional board mirror needs board access on top; see [below](#optional-a-github-projects-board).
 
 The pull request body says `Closes #<ticket>`, so the merge closes the ticket.
@@ -478,10 +779,10 @@ The factory works with issues and labels. A GitHub Projects board is optional, a
 **Let GitHub collect the issues (no SpecSmelter setting).** The board adds issues by itself:
 
 1. Open the board, then *⋯ → Workflows → Auto-add to project*.
-2. Choose the repository and a filter, for example `is:issue is:open`, or `is:issue label:ready-for-agent` for approved tickets only.
+2. Choose the repository and a filter, for example `is:issue is:open`, or `is:issue label:ready-for-agent` for released work only.
 3. *Enable* the workflow.
 
-From then on, every new or updated issue that matches the filter lands on the board, including the spec from `to-spec` and the tickets from `to-tickets`. Issues that existed before are not added; add them once by hand (*Add item*, type `#`, pick the repository). The number of auto-add workflows per board depends on your GitHub plan; on the free plan expect one.
+From then on, every new or updated issue that matches the filter lands on the board, including specs and tickets that a skill created. Issues that existed before are not added; add them once by hand (*Add item*, type `#`, pick the repository). The number of auto-add workflows per board depends on your GitHub plan; on the free plan expect one.
 
 **Let SpecSmelter move the cards (board mirror).** With `tracker.gitHub.board` set, SpecSmelter puts each ticket on the board when it claims it and moves the card when the factory state changes:
 
@@ -579,46 +880,9 @@ With several repositories, create one token per repository, or one token with ex
 
 The optional board mirror needs access to the board as well, which a token for one repository does not have. See [Optional: a GitHub Projects board](#optional-a-github-projects-board), step 4.
 
-## Specs with Matt Pocock's skills
-
-SpecSmelter is built to work with [Matt Pocock's skills](https://github.com/mattpocock/skills). People use them to think the work through and to write it down in the tracker; the factory's agents use them to implement:
-
-| Step | Who | Skill | Result in GitHub |
-|---|---|---|---|
-| Talk the idea through | person + agent | `grill-with-docs` | glossary and decisions in the repository |
-| Write the spec | person + agent | `to-spec` | a parent issue with problem, user stories, decisions, out of scope |
-| Cut it into tickets | person + agent | `to-tickets` | sub-issues with acceptance criteria and "Blocked by" references |
-| Approve | person | | label `spec-approved` on the spec, `ready-for-agent` on the tickets |
-| Implement | factory agent | `implement` (with `tdd`, `code-review`) | commits on a branch, then a pull request from SpecSmelter |
-
-**Install the skills into the repository** (needs Node.js for `npx`, and `gh` with the token from above):
-
-```bash
-cd ~/git/greeter
-npx skills@latest add mattpocock/skills -a claude-code -a opencode \
-  --skill setup-matt-pocock-skills \
-  --skill grill-with-docs --skill grilling --skill domain-modeling \
-  --skill to-spec --skill to-tickets \
-  --skill implement --skill tdd --skill codebase-design --skill code-review
-```
-
-- `-a opencode` (and `-a github-copilot`) install to `.agents/skills/`, `-a claude-code` to `.claude/skills/`. Pick the agents you use.
-- The list includes the skills that others call (`implement` uses `tdd` and `code-review`, `grill-with-docs` uses `grilling` and `domain-modeling`). Installing only the main skills leaves half a workflow.
-- Run `setup-matt-pocock-skills` once in your agent and choose GitHub Issues as the tracker.
-- Commit `.agents/skills/`, `.claude/skills/` and `skills-lock.json`.
-
-**How SpecSmelter uses them:**
-
-- The brief tells the implementing agent to follow `.agents/skills/implement/SKILL.md` if it exists (`factory.implementSkill`). Set `factory.reviewSkill` to a review skill if you want the reviewer to follow one too.
-- The intake check reads what `to-tickets` writes: the parent spec, the "Acceptance criteria" section and "Blocked by" references.
-- `.agents/`, `.claude/` and `AGENTS.md` are protected paths: agents in the factory do not change the skills or the rules they work under. You update them yourself (`npx skills update`) and commit.
-
 ## Azure DevOps setup
 
-- **Spec:** a Product Backlog Item (or User Story) tagged `spec-approved`.
-- **Tickets:** work items of `taskType` (default `Task`) with the spec as parent.
-- **Order:** predecessor links. A ticket whose predecessors are not done waits.
-- **Acceptance criteria:** the Acceptance Criteria field of the work item or a section in the description.
+- **Spec and tickets:** an item of the requirement category (Product Backlog Item, User Story, Issue or Requirement, depending on the process) with work items of `taskType` below it; [Specs and tickets](#specs-and-tickets) describes what they need and how a skill creates them.
 - **Token:** a PAT with *Work Items: read and write*, *Code: read and write* and *Build: read*, or `az login` (SpecSmelter asks `az` for an Entra token).
 - **Repository:** Azure Repos in the same project (`repository.kind: azure-repos`), or a GitHub repository.
 
@@ -696,7 +960,7 @@ An agent that writes code and runs it is powerful. SpecSmelter limits what can g
 - **Agents get no tracker or push credentials.** SpecSmelter pushes with its own token. Git gets it for one command through the environment, so it is neither in a config file nor in the process list, and git hooks are off for that command. The variables that hold SpecSmelter's tokens are removed from the environment of agents and gates.
 - **This is no wall between accounts.** Agents and gates run under the same account as SpecSmelter. A program that looks for them can read the files of that account, such as `~/.config/specsmelter/env` or the login of `gh`. So run the factory under an account of its own, without your personal logins, and give its token rights on the target repositories only.
 - **Ticket text is untrusted.** Hidden content blocks intake; the text is cleaned and fenced in the brief.
-- **Only listed people can start the factory, answer agents and release merges** (`authorizedUsers`). `autoMerge.mode: on` does not start without this list. Leave it empty only on repositories where everyone with label rights is trusted; `check` warns.
+- **Spec and tickets:** an item of the requirement category (Product Backlog Item, User Story, Issue or Requirement, depending on the process) with work items of `taskType` below it; [Specs and tickets](#specs-and-tickets) describes what they need and how a skill creates them.
 - **Who can merge to the base branch controls the gates.** `factory.yaml` names commands that run on the factory's machine. Protect the base branch, and let the factory work only on repositories whose maintainers you trust with that machine.
 - **Agents do not change their own gates.** Changes to protected paths stop the run before anything is pushed.
 - **Two keys before a person looks:** the script gate and an independent review.

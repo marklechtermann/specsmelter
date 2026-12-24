@@ -10,11 +10,20 @@ public interface ITracker
 {
     string Kind { get; }
 
-    /// <summary>Open tickets that carry the ready signal. Light records: id, title, url, tags.</summary>
+    /// <summary>Open specs and tickets that carry the ready signal. Light records: id, title, url, tags.</summary>
     Task<IReadOnlyList<WorkItem>> FindReadyAsync(CancellationToken cancellationToken);
 
     /// <summary>One ticket with everything the intake check needs: description, parent spec, predecessors, who set the ready signal.</summary>
     Task<WorkItem> GetAsync(string id, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// The items linked below this one, in the order of the tracker. Only links count, because setting
+    /// one needs rights on the project; anybody may write "Part of #12" into a new issue.
+    /// </summary>
+    Task<IReadOnlyList<ChildItem>> GetChildrenAsync(string id, CancellationToken cancellationToken);
+
+    /// <summary>Who wrote the title and the text of an item, and when.</summary>
+    Task<IReadOnlyList<TextChange>> GetTextChangesAsync(string id, CancellationToken cancellationToken);
 
     /// <summary>Replaces the factory signals on the ticket with the one for <paramref name="state"/> (read, merge, write).</summary>
     Task SetStateAsync(string id, FactoryState state, CancellationToken cancellationToken);
@@ -24,8 +33,8 @@ public interface ITracker
     /// <summary>Comments created after <paramref name="since"/>, oldest first.</summary>
     Task<IReadOnlyList<TrackerComment>> GetCommentsAsync(string id, DateTimeOffset since, CancellationToken cancellationToken);
 
-    /// <summary>Who put a signal on the item most recently, or null when the history does not tell.</summary>
-    Task<string?> FindSignalSetterAsync(string id, string signal, CancellationToken cancellationToken);
+    /// <summary>Who put a signal on the item most recently, and when, or null when the history does not tell.</summary>
+    Task<SignalSetter?> FindSignalSetterAsync(string id, string signal, CancellationToken cancellationToken);
 
     /// <summary>
     /// The signals that do not exist in the tracker yet. With <paramref name="create"/> they are

@@ -7,8 +7,9 @@ using SpecSmelter.Core.Infrastructure;
 namespace SpecSmelter.Core.Trackers;
 
 /// <summary>
-/// GitHub Issues as the tracker. Signals are labels; the spec is the parent issue (sub-issues, or a
-/// "Parent: #12" reference in the body); predecessors come from issue dependencies or "Blocked by #3".
+/// GitHub Issues as the tracker. Signals are labels; the spec is the parent issue, its tickets are the
+/// sub-issues. A ticket that a person releases by itself may also name its spec in the body ("Parent: #12").
+/// Predecessors come from issue dependencies or "Blocked by #3".
 /// </summary>
 public sealed class GitHubTracker : ITracker
 {
@@ -52,15 +53,65 @@ public sealed class GitHubTracker : ITracker
 
         var parent = await GetParentAsync(id, body, cancellationToken);
         var predecessors = await GetPredecessorsAsync(id, body, cancellationToken);
-        var readySetBy = await FindSignalSetterAsync(id, _signals.Ready, cancellationToken);
+        var ready = await FindSignalSetterAsync(id, _signals.Ready, cancellationToken);
 
         return ToLightItem(issue) with
         {
             Description = body,
             Parent = parent,
             Predecessors = predecessors,
-            ReadySetBy = readySetBy,
+            ReadySetBy = ready?.By,
+            ReadySetAt = ready?.At,
         };
+    }
+
+    public async Task<IReadOnlyList<ChildItem>> GetChildrenAsync(string id, CancellationToken cancellationToken)
+    {
+        // GitHub allows 100 sub-issues per issue. They may belong to other repositories.
+        var children = await _rest.SendAsync(HttpMethod.Get, $"{_repoApi}/issues/{id}/sub_issues?per_page=100", null, cancellationToken, allowNotFound: true);
+        return children.Items()
+            .Select(c => new ChildItem(
+                c.Int("number").ToString(CultureInfo.InvariantCulture),
+                c.Str("title"),
+                c.Str("state") == "closed",
+                IsTicket: string.Equals(c.Str("repository_url"), _repoApi, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+    }
+
+    private const string TextChangesQuery = """
+        query($owner: String!, $name: String!, $number: Int!) {
+          repository(owner: $owner, name: $name) {
+            issue(number: $number) {
+              createdAt authorAssociation
+              author { __typename login }
+              userContentEdits(first: 100) { nodes { editedAt editor { __typename login } } }
+              timelineItems(last: 100, itemTypes: [RENAMED_TITLE_EVENT]) { nodes { ... on RenamedTitleEvent { createdAt actor { __typename login } } } }
+            }
+          }
+        }
+        """;
+
+    public async Task<IReadOnlyList<TextChange>> GetTextChangesAsync(string id, CancellationToken cancellationToken)
+    {
+        var variables = new JsonObject { ["owner"] = _options.Owner, ["name"] = _options.Repo, ["number"] = int.Parse(id, CultureInfo.InvariantCulture) };
+        var result = await _rest.GraphQlAsync(GitHubBoardMirror.GraphQlUrl(_options.ApiUrl), TextChangesQuery, variables, $"Reading the edits of issue #{id}", cancellationToken);
+        var issue = result?["data"]?["repository"]?["issue"] ?? throw new TrackerException($"Issue #{id} not found.");
+
+        // The author may always edit the issue. Everybody else needs rights on the repository for it.
+        var author = Login(issue["author"]);
+        var authorHasAccess = HasAccess(issue.Str("authorAssociation"));
+        return
+        [
+            Change(author, issue.Time("createdAt")),
+            .. (issue["userContentEdits"]?["nodes"]).Items().Select(e => Change(Login(e["editor"]), e.Time("editedAt"))),
+            .. (issue["timelineItems"]?["nodes"]).Items().Select(e => Change(Login(e["actor"]), e.Time("createdAt"))),
+        ];
+
+        TextChange Change(string by, DateTimeOffset at) =>
+            new(by, at, by.Length > 0 && (by != author || authorHasAccess));
+
+        // The REST API, and so authorizedUsers, writes the name of an app with this suffix.
+        static string Login(JsonNode? actor) => actor.Str("login") + (actor.Str("__typename") == "Bot" ? "[bot]" : "");
     }
 
     public async Task SetStateAsync(string id, FactoryState state, CancellationToken cancellationToken)
@@ -110,6 +161,7 @@ public sealed class GitHubTracker : ITracker
             Url = issue.Str("html_url"),
             Tags = Labels(issue),
             State = issue.Str("state"),
+            IsDone = issue.Str("state") == "closed",
             CommitReference = $"#{number}",
         };
     }
@@ -121,7 +173,8 @@ public sealed class GitHubTracker : ITracker
     {
         // Sub-issues API first, then a reference in the body.
         var parent = await _rest.SendAsync(HttpMethod.Get, $"{_repoApi}/issues/{id}/parent", null, cancellationToken, allowNotFound: true);
-        if (parent is null || parent.Int("number") == 0)
+        var isLinked = parent is not null && parent.Int("number") != 0;
+        if (parent is null || !isLinked)
         {
             var reference = TrackerText.FindParentReference(body);
             if (reference is null)
@@ -141,7 +194,10 @@ public sealed class GitHubTracker : ITracker
             parent.Str("title"),
             parent.Str("html_url"),
             parent.Str("body"),
-            Labels(parent));
+            Labels(parent))
+        {
+            IsLinked = isLinked,
+        };
     }
 
     private async Task<IReadOnlyList<PredecessorInfo>> GetPredecessorsAsync(string id, string body, CancellationToken cancellationToken)
@@ -204,8 +260,8 @@ public sealed class GitHubTracker : ITracker
 
     private (string Name, string Color, string Description)[] SignalLabels() =>
     [
-        (_signals.SpecApproved, "0e8a16", "Person: this spec is approved"),
-        (_signals.Ready, "0e8a16", "Person: the factory may start this ticket"),
+        (_signals.Ready, "0e8a16", "Person: the factory may start this spec with its sub-issues, or this ticket"),
+        (_signals.SpecApproved, "0e8a16", "Person: this spec is approved, if the project asks for it"),
         (_signals.AutoMerge, "0e8a16", "Person: may be merged automatically when every rule passes"),
         (_signals.Hold, "b60205", "Person: never merge this automatically"),
         (_signals.Claimed, "c5def5", "SpecSmelter: preparing the run"),
@@ -219,9 +275,9 @@ public sealed class GitHubTracker : ITracker
     /// <summary>People who belong to the repository or its organization, as opposed to passers-by.</summary>
     internal static bool HasAccess(string association) => association is "OWNER" or "MEMBER" or "COLLABORATOR";
 
-    public async Task<string?> FindSignalSetterAsync(string id, string signal, CancellationToken cancellationToken)
+    public async Task<SignalSetter?> FindSignalSetterAsync(string id, string signal, CancellationToken cancellationToken)
     {
-        string? setter = null;
+        SignalSetter? setter = null;
         for (var page = 1; page <= 10; page++)
         {
             var events = await _rest.SendAsync(HttpMethod.Get, $"{_repoApi}/issues/{id}/events?per_page=100&page={page}", null, cancellationToken, allowNotFound: true);
@@ -230,7 +286,7 @@ public sealed class GitHubTracker : ITracker
             {
                 if (e.Str("event") == "labeled" && string.Equals(e["label"].Str("name"), signal, StringComparison.OrdinalIgnoreCase))
                 {
-                    setter = e["actor"].Str("login");
+                    setter = new SignalSetter(e["actor"].Str("login"), e.Time("created_at"));
                 }
             }
 
@@ -536,13 +592,8 @@ public sealed class GitHubHost : IGitHost
             : $"{_ownerRepo} reachable, push allowed";
     }
 
-    private async Task<JsonNode?> GraphQlAsync(string query, JsonObject variables, string what, CancellationToken cancellationToken)
-    {
-        var result = await _rest.SendAsync(HttpMethod.Post, _graphQlUrl, new JsonObject { ["query"] = query, ["variables"] = variables }, cancellationToken);
-        return result?["errors"] is JsonArray { Count: > 0 } errors
-            ? throw new TrackerException($"{what} failed: {errors.ToJsonString()}")
-            : result;
-    }
+    private Task<JsonNode?> GraphQlAsync(string query, JsonObject variables, string what, CancellationToken cancellationToken) =>
+        _rest.GraphQlAsync(_graphQlUrl, query, variables, what, cancellationToken);
 
     private const string PullRequestQuery = """
         query($owner: String!, $name: String!, $number: Int!) {

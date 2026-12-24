@@ -259,7 +259,7 @@ function renderActive(runs, s) {
   if (active.length === 0) {
     const reason = s.paused ? "The factory is paused. Resume it to take new tickets."
       : s.projects.length === 0 ? "No projects yet. Run 'specsmelter init' in your repository."
-      : `Nothing in flight. Label a ticket "${s.signals.ready}" and it shows up here after the next poll.`;
+      : `Nothing in flight. Label a spec or a ticket "${s.signals.ready}" and it shows up here after the next poll.`;
     $("active").replaceChildren(el("div", { class: "empty", text: reason }));
     return;
   }
