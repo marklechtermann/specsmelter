@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace SpecSmelter.Core.Domain;
 
 /// <summary>A ticket as SpecSmelter sees it, read from GitHub Issues or Azure Boards.</summary>
@@ -15,12 +17,20 @@ public sealed record WorkItem
 
     public string State { get; init; } = "";
 
+    /// <summary>The work item type in Azure Boards; empty for GitHub.</summary>
+    public string Type { get; init; } = "";
+
+    /// <summary>Closed in the tracker.</summary>
+    public bool IsDone { get; init; }
+
     public WorkItemParent? Parent { get; init; }
 
     public IReadOnlyList<PredecessorInfo> Predecessors { get; init; } = [];
 
     /// <summary>Who set the ready signal most recently, if the tracker history tells.</summary>
     public string? ReadySetBy { get; init; }
+
+    public DateTimeOffset? ReadySetAt { get; init; }
 
     /// <summary>How the ticket is referenced in commits, for example <c>#12</c> or <c>AB#4711</c>.</summary>
     public string CommitReference { get; init; } = "";
@@ -30,10 +40,77 @@ public sealed record WorkItem
 
 public sealed record WorkItemParent(string Id, string Title, string Url, string Description, IReadOnlyList<string> Tags)
 {
+    /// <summary>False when the ticket only names the spec in its text, which anybody can write.</summary>
+    public bool IsLinked { get; init; } = true;
+
     public bool HasTag(string tag) => Tags.Any(t => string.Equals(t, tag, StringComparison.OrdinalIgnoreCase));
 }
 
 public sealed record PredecessorInfo(string Id, string Title, bool IsDone);
+
+/// <summary>An item linked below a spec: a sub-issue, or a child work item. A reference in a text does not count.</summary>
+/// <param name="IsTicket">False when the factory cannot work on it: it is in another repository or has another type.</param>
+public sealed record ChildItem(string Id, string Title, bool IsDone, bool IsTicket = true);
+
+public sealed record SignalSetter(string By, DateTimeOffset At);
+
+/// <summary>Somebody wrote the title or the text of an item. Creating the item counts too.</summary>
+/// <param name="AuthorHasAccess">False when the host says that the author has no rights on the repository.</param>
+public sealed record TextChange(string By, DateTimeOffset At, bool AuthorHasAccess = true);
+
+/// <summary>
+/// A person set the ready signal on a spec: the factory works through the tickets the spec had at
+/// that time. Setting the signal again replaces the record and takes in what is new.
+/// </summary>
+public sealed class SpecRelease
+{
+    public required string Project { get; init; }
+
+    public required string SpecId { get; init; }
+
+    public string Title { get; init; } = "";
+
+    public string? ReleasedBy { get; init; }
+
+    public DateTimeOffset? ReleasedAt { get; init; }
+
+    public List<SpecTicket> Tickets { get; init; } = [];
+
+    /// <summary>The state of the spec as a whole: running, needs-human, done or cancelled.</summary>
+    public FactoryState State { get; set; } = FactoryState.Ready;
+
+    /// <summary>The state the tracker shows. It differs from <see cref="State"/> until the signal is written.</summary>
+    public FactoryState? WrittenState { get; set; }
+
+    /// <summary>No ticket that is left can start before a person helps with another one.</summary>
+    public bool Blocked { get; set; }
+
+    /// <summary>A person closed the spec before all its tickets had started.</summary>
+    public bool SpecClosed { get; set; }
+
+    public List<string> UnsentComments { get; init; } = [];
+
+    public DateTimeOffset? FinishedAt { get; set; }
+
+    [JsonIgnore]
+    public bool IsOpen => FinishedAt is null;
+}
+
+public sealed class SpecTicket
+{
+    public required string Id { get; init; }
+
+    public string Title { get; init; } = "";
+
+    /// <summary>A run took the ticket. From then on the run record tells how it goes.</summary>
+    public bool Started { get; set; }
+
+    /// <summary>Why the ticket never starts, for example because it was closed.</summary>
+    public string? Skipped { get; set; }
+
+    [JsonIgnore]
+    public bool IsPending => !Started && Skipped is null;
+}
 
 /// <param name="AuthorHasAccess">False when the host says that the author has no rights on the repository.</param>
 public sealed record TrackerComment(string Id, string Author, string Text, DateTimeOffset CreatedAt, bool IsFromFactory, bool AuthorHasAccess = true);

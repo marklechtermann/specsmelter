@@ -85,11 +85,30 @@ internal sealed class FakeTracker : ITracker
     public Task<IReadOnlyList<TrackerComment>> GetCommentsAsync(string id, DateTimeOffset since, CancellationToken cancellationToken) =>
         Task.FromResult<IReadOnlyList<TrackerComment>>(HumanComments.Where(c => c.CreatedAt > since).ToList());
 
+    /// <summary>Items that are linked below others, by the id of the spec.</summary>
+    public Dictionary<string, List<ChildItem>> Children { get; } = [];
+
+    public Task<IReadOnlyList<ChildItem>> GetChildrenAsync(string id, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<ChildItem>>(Children.TryGetValue(id, out var children)
+            ? children.Select(c => c with { IsDone = c.IsDone || (Items.TryGetValue(c.Id, out var item) && item.IsDone) }).ToList()
+            : []);
+
+    public List<(string Id, TextChange Change)> Changes { get; } = [];
+
+    public Task<IReadOnlyList<TextChange>> GetTextChangesAsync(string id, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<TextChange>>(Changes.Where(c => c.Id == id).Select(c => c.Change).ToList());
+
     /// <summary>Who set a signal, by "id:signal". Alice, if nothing else is said.</summary>
     public Dictionary<string, string?> Setters { get; } = [];
 
-    public Task<string?> FindSignalSetterAsync(string id, string signal, CancellationToken cancellationToken) =>
-        Task.FromResult(Setters.TryGetValue($"{id}:{signal}", out var setter) ? setter : "alice");
+    /// <summary>When a signal was set, by "id:signal".</summary>
+    public Dictionary<string, DateTimeOffset> SetAt { get; } = [];
+
+    public Task<SignalSetter?> FindSignalSetterAsync(string id, string signal, CancellationToken cancellationToken)
+    {
+        var by = Setters.TryGetValue($"{id}:{signal}", out var setter) ? setter : "alice";
+        return Task.FromResult(by is null ? null : new SignalSetter(by, SetAt.TryGetValue($"{id}:{signal}", out var at) ? at : DateTimeOffset.UnixEpoch));
+    }
 
     public Task<IReadOnlyList<string>> MissingSignalsAsync(bool create, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<string>>([]);
 
@@ -101,8 +120,8 @@ internal sealed class FakeTracker : ITracker
         }
     }
 
-    public void SetReady(string id) =>
-        Items[id] = Items[id] with { Tags = [.. Items[id].Tags.Where(t => !Signals.All.Contains(t)), Signals.Ready] };
+    public void SetReady(string id, DateTimeOffset? at = null, string by = "alice") =>
+        Items[id] = Items[id] with { Tags = [.. Items[id].Tags.Where(t => !Signals.All.Contains(t)), Signals.Ready], ReadySetBy = by, ReadySetAt = at ?? Items[id].ReadySetAt };
 
     public IReadOnlyList<string> TagsOf(string id) => Items[id].Tags;
 }
@@ -513,7 +532,7 @@ internal sealed class Factory : IDisposable
 
     public static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    public WorkItem AddTicket(string id, string title = "Add a greeting endpoint", string? readySetBy = "alice", bool acceptanceCriteria = true, string? parentTag = "spec-approved", string description = "")
+    public WorkItem AddTicket(string id, string title = "Add a greeting endpoint", string? readySetBy = "alice", bool acceptanceCriteria = true, bool inSpec = true, string description = "")
     {
         var item = new WorkItem
         {
@@ -523,12 +542,27 @@ internal sealed class Factory : IDisposable
             Description = (description.Length > 0 ? description : "Return a friendly greeting from GET /hello.") +
                           (acceptanceCriteria ? "\n\n## Acceptance criteria\n\n- GET /hello returns 200 with \"hello\"" : ""),
             Tags = [Config.Signals.Ready],
-            Parent = parentTag is null ? null : new WorkItemParent("10", "Greeting spec", "https://example.test/o/r/issues/10", "The spec.", [parentTag]),
+            Parent = inSpec ? new WorkItemParent("10", "Greeting spec", "https://example.test/o/r/issues/10", "The spec.", []) : null,
             ReadySetBy = readySetBy,
+            ReadySetAt = Time.Now,
             CommitReference = "#" + id,
         };
         Tracker.Items[id] = item;
         return item;
+    }
+
+    /// <summary>The spec 10 with linked tickets. Only the spec carries the ready signal.</summary>
+    public void AddSpec(params string[] tickets)
+    {
+        foreach (var id in tickets)
+        {
+            AddTicket(id, $"Step {id}");
+            Tracker.Items[id] = Tracker.Items[id] with { Tags = ["bug"], ReadySetBy = null, ReadySetAt = null };
+        }
+
+        Tracker.Items["10"] = new WorkItem { Id = "10", Title = "Greeting spec", Url = "https://example.test/o/r/issues/10", Description = "The spec.", CommitReference = "#10" };
+        Tracker.Children["10"] = [.. tickets.Select(id => new ChildItem(id, $"Step {id}", IsDone: false))];
+        Tracker.SetReady("10", Time.Now);
     }
 
     public Task TickAsync() => Engine.TickAsync(Ct);

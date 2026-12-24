@@ -296,6 +296,7 @@ public sealed class InitCommand : AsyncCommand<InitCommand.Settings>
 
         AnsiConsole.MarkupLine($"  {step++}. [bold]specsmelter check[/] looks at tools, logins and access.");
         AnsiConsole.MarkupLine($"  {step++}. {(needsRestart ? "[bold]specsmelter down[/] and [bold]specsmelter up[/] restart the factory with the new project." : "[bold]specsmelter up[/] starts the factory and its dashboard.")}");
-        AnsiConsole.MarkupLine($"  {step}. Set [bold]{Markup.Escape(config.Signals.SpecApproved)}[/] on a spec and [bold]{Markup.Escape(config.Signals.Ready)}[/] on one of its tickets. The ticket needs a section \"Acceptance criteria\".");
+        var approval = project.RequireSpecApproval ? $", and a person sets [bold]{Markup.Escape(config.Signals.SpecApproved)}[/] on it" : "";
+        AnsiConsole.MarkupLine($"  {step}. Set [bold]{Markup.Escape(config.Signals.Ready)}[/] on a spec{approval}. The factory works through its {(project.Tracker.Kind == TrackerKinds.AzureDevOps ? "child tasks" : "sub-issues")}; each needs a section \"Acceptance criteria\".");
     }
 }

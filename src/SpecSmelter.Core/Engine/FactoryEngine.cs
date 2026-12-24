@@ -276,112 +276,187 @@ public sealed partial class FactoryEngine
                 continue;
             }
 
-            IReadOnlyList<WorkItem> ready;
-            try
-            {
-                ready = await context.Tracker.FindReadyAsync(cancellationToken);
-                context.Health.LastPollAt = _time.GetUtcNow();
-                context.Health.LastError = null;
-                context.Health.ReadyCount = ready.Count;
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-            {
-                context.Health.LastError = ex.Message;
-                _bus.Publish("poll", $"{context.Name}: polling failed: {ex.Message}", level: "error");
-                continue;
-            }
-
-            if (paused || context.Health.LanePaused)
-            {
-                if (ready.Count > 0)
-                {
-                    context.Health.Waiting.Add(paused ? "factory paused" : "lane paused by the circuit breaker");
-                }
-
-                continue;
-            }
-
-            if (LimitedUntil(context) is { } until)
-            {
-                if (ready.Count > 0)
-                {
-                    context.Health.Waiting.Add($"usage limit of {context.Agents.Implement.Harness} reached, next try at {until.ToLocalTime():HH:mm}");
-                }
-
-                continue;
-            }
-
-            foreach (var light in ready)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var existing = _store.OpenRunFor(context.Name, light.Id);
-                if (existing is not null)
-                {
-                    if (!existing.State.WaitsForHuman())
-                    {
-                        continue;
-                    }
-
-                    // A person set the ready signal again: the old run ends, a fresh one starts.
-                    await StopAgentsAsync(existing, cancellationToken);
-                    await MoveAsync(existing, context, FactoryState.Cancelled, RunPhase.Finished,
-                        "Superseded: the ready signal was set again.", writeTracker: false, cancellationToken: cancellationToken);
-                }
-
-                if (FreeSlots() <= 0)
-                {
-                    context.Health.Waiting.Add($"{light.Id}: waiting for a free run slot");
-                    continue;
-                }
-
-                await TryDispatchAsync(context, light, cancellationToken);
-            }
+            await PollProjectAsync(context, paused, cancellationToken);
+            await UpdateSpecsAsync(context, cancellationToken);
         }
     }
 
-    private async Task TryDispatchAsync(ProjectContext context, WorkItem light, CancellationToken cancellationToken)
+    private async Task PollProjectAsync(ProjectContext context, bool paused, CancellationToken cancellationToken)
     {
-        WorkItem item;
+        IReadOnlyList<WorkItem> ready;
         try
         {
-            item = await context.Tracker.GetAsync(light.Id, cancellationToken);
+            ready = await context.Tracker.FindReadyAsync(cancellationToken);
+            context.Health.LastPollAt = _time.GetUtcNow();
+            context.Health.LastError = null;
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            context.Health.Waiting.Add($"{light.Id}: cannot read the ticket: {ex.Message}");
+            context.Health.LastError = ex.Message;
+            _bus.Publish("poll", $"{context.Name}: polling failed: {ex.Message}", level: "error");
             return;
         }
 
-        // Tickets of the same spec build on each other: the next one starts from the base branch, so it
-        // waits until the one before is merged. A run that gave up does not block the others.
-        var sibling = item.Parent is null ? null : _store.OpenRuns().FirstOrDefault(r =>
-            r.Project == context.Name && r.ParentId == item.Parent.Id && r.WorkItemId != item.Id
+        var fromSpecs = _store.OpenReleases(context.Name).Where(r => r.IsOpen).Sum(r => r.Tickets.Count(t => t.IsPending));
+        context.Health.ReadyCount = ready.Count + fromSpecs;
+        if (paused || context.Health.LanePaused)
+        {
+            if (context.Health.ReadyCount > 0)
+            {
+                context.Health.Waiting.Add(paused ? "factory paused" : "lane paused by the circuit breaker");
+            }
+
+            return;
+        }
+
+        if (LimitedUntil(context) is { } until)
+        {
+            if (context.Health.ReadyCount > 0)
+            {
+                context.Health.Waiting.Add($"usage limit of {context.Agents.Implement.Harness} reached, next try at {until.ToLocalTime():HH:mm}");
+            }
+
+            return;
+        }
+
+        foreach (var light in ready)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var existing = _store.OpenRunFor(context.Name, light.Id);
+            if (existing is not null)
+            {
+                if (!existing.State.WaitsForHuman())
+                {
+                    continue;
+                }
+
+                // A person set the ready signal again: the old run ends, a fresh one starts.
+                await StopAgentsAsync(existing, cancellationToken);
+                await MoveAsync(existing, context, FactoryState.Cancelled, RunPhase.Finished,
+                    "Superseded: the ready signal was set again.", writeTracker: false, cancellationToken: cancellationToken);
+            }
+
+            IReadOnlyList<ChildItem> children;
+            try
+            {
+                children = await context.Tracker.GetChildrenAsync(light.Id, cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                context.Health.Waiting.Add($"{light.Id}: cannot read the ticket: {ex.Message}");
+                continue;
+            }
+
+            if (children.Count > 0)
+            {
+                await ReleaseSpecAsync(context, light, children, cancellationToken);
+            }
+            else if (FreeSlots() <= 0)
+            {
+                context.Health.Waiting.Add($"{light.Id}: waiting for a free run slot");
+            }
+            else
+            {
+                await TryDispatchAsync(context, light.Id, null, cancellationToken);
+            }
+        }
+
+        await DispatchFromSpecsAsync(context, cancellationToken);
+    }
+
+    private enum DispatchResult
+    {
+        /// <summary>The ticket could not be read, or shadow mode is on.</summary>
+        NotNow,
+        WaitsForOthers,
+        Rejected,
+        Claimed,
+    }
+
+    /// <summary>
+    /// Tickets of the same spec build on each other: the next one starts from the base branch, so it
+    /// waits until the one before is merged. A run that gave up does not block the others.
+    /// </summary>
+    private RunRecord? SiblingInTheWay(ProjectContext context, string? specId, string? workItemId) =>
+        specId is null ? null : _store.OpenRuns().FirstOrDefault(r =>
+            r.Project == context.Name && r.ParentId == specId && r.WorkItemId != workItemId
             && (r.State.IsActive() || r.State == FactoryState.Published || r is { State: FactoryState.NeedsHuman, Phase: RunPhase.AwaitingAnswer }));
-        if (sibling is not null)
+
+    /// <param name="release">The release of its spec that covers the ticket, or null when the ticket itself carries the ready signal.</param>
+    private async Task<DispatchResult> TryDispatchAsync(ProjectContext context, string id, SpecRelease? release, CancellationToken cancellationToken)
+    {
+        WorkItem item;
+        Approval approval;
+        var problems = new List<string>();
+        try
         {
-            context.Health.Waiting.Add($"{item.Id}: waits until ticket {sibling.WorkItemId} of the same spec {item.Parent!.Id} is merged");
-            return;
+            // First the text, then its history: an edit in between is noticed.
+            item = await context.Tracker.GetAsync(id, cancellationToken);
+            if (SiblingInTheWay(context, item.Parent?.Id, item.Id) is { } sibling)
+            {
+                context.Health.Waiting.Add($"{item.Id}: waits until ticket {sibling.WorkItemId} of the same spec {item.Parent!.Id} is merged");
+                return DispatchResult.WaitsForOthers;
+            }
+
+            if (release is not null && (await context.Tracker.GetChildrenAsync(id, cancellationToken)).Count > 0)
+            {
+                problems.Add($"The ticket has sub-items itself. Set `{_config.Signals.Ready}` on it to release them.");
+            }
+
+            // A ticket without a spec is its own spec.
+            approval = await ReadApprovalAsync(context, item.Parent?.Id ?? item.Id, item.Parent?.Tags ?? item.Tags, cancellationToken);
+            var released = new Release(_config.Signals.Ready, release is null ? item.ReadySetAt : release.ReleasedAt);
+            problems.AddRange(await UnreadChangesAsync(context, "The ticket", id, item.Parent is null ? approval.Release ?? released : released, cancellationToken));
+            if (item.Parent is { } parent && released.At is not null)
+            {
+                problems.AddRange(await UnreadChangesAsync(context, $"The spec {parent.Id}", parent.Id, approval.Release ?? released, cancellationToken));
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            context.Health.Waiting.Add($"{id}: cannot read the ticket: {ex.Message}");
+            return DispatchResult.NotNow;
         }
 
-        var intake = IntakeCheck.Evaluate(item, context.Options, _config.Signals);
-        if (IntakeCheck.OnlyWaitingForPredecessors(intake))
+        var intake = IntakeCheck.Evaluate(item, context.Options, _config.Signals, release);
+        intake = intake with { Problems = [.. intake.Problems, .. problems], Approval = approval.Problem };
+        if (await WaitsAsync(context, item.Parent?.Id ?? item.Id, item.Id, intake, cancellationToken))
         {
-            context.Health.Waiting.Add($"{item.Id}: {intake.Problems[0]}");
-            return;
+            return DispatchResult.WaitsForOthers;
         }
 
         if (_config.Factory.ShadowMode)
         {
-            if (_shadowSeen.Add($"{context.Name}:{item.Id}"))
-            {
-                var verdict = intake.Ok ? "would claim it" : "would set needs-info: " + string.Join(" ", intake.Problems);
-                _bus.Publish("shadow", $"{context.Name} {item.Id} \"{item.Title}\": {verdict}");
-            }
-
-            context.Health.Waiting.Add($"{item.Id}: shadow mode");
-            return;
+            ReportShadow(context, item, intake.Ok ? "would claim it" : "would set needs-info: " + string.Join(" ", intake.Problems));
+            return DispatchResult.NotNow;
         }
 
+        if (!intake.Ok)
+        {
+            await RejectAsync(context, item, "The ticket is not ready for the factory yet:", intake, cancellationToken);
+            return DispatchResult.Rejected;
+        }
+
+        var run = NewRun(context, item);
+        await MoveAsync(run, context, FactoryState.Claimed, RunPhase.Preparing, $"Claimed by run {run.RunId}.",
+            comment: $"Claimed by run `{run.RunId}`{(release is null ? "" : $", released with the spec {release.SpecId}")}. SpecSmelter now prepares the workspace and starts the agent.",
+            cancellationToken: cancellationToken);
+        await StartImplementationAsync(run, context, item, cancellationToken);
+        return DispatchResult.Claimed;
+    }
+
+    private void ReportShadow(ProjectContext context, WorkItem item, string verdict)
+    {
+        if (_shadowSeen.Add($"{context.Name}:{item.Id}"))
+        {
+            _bus.Publish("shadow", $"{context.Name} {item.Id} \"{item.Title}\": {verdict}");
+        }
+
+        context.Health.Waiting.Add($"{item.Id}: shadow mode");
+    }
+
+    private RunRecord NewRun(ProjectContext context, WorkItem item)
+    {
         var run = new RunRecord
         {
             RunId = NewRunId(),
@@ -396,23 +471,16 @@ public sealed partial class FactoryEngine
             CreatedAt = _time.GetUtcNow(),
         };
         _store.Save(run);
-        _store.AddEvent(run.RunId, "intake", $"Found ready ticket {item.Id}: {item.Title}");
+        _store.AddEvent(run.RunId, "intake", $"Found {item.Id}: {item.Title}");
         _bus.Publish("intake", $"{context.Name} {item.Id} \"{item.Title}\" is ready.", run.RunId);
-
-        if (!intake.Ok)
-        {
-            await MoveAsync(run, context, FactoryState.NeedsInfo, RunPhase.Finished, "Intake check failed: " + string.Join(" ", intake.Problems),
-                comment: NeedsText("The ticket is not ready for the factory yet:", intake.Problems, context) +
-                         $"\n\nFix it and set `{_config.Signals.Ready}` again.",
-                cancellationToken: cancellationToken);
-            return;
-        }
-
-        await MoveAsync(run, context, FactoryState.Claimed, RunPhase.Preparing, $"Claimed by run {run.RunId}.",
-            comment: $"Claimed by run `{run.RunId}`. SpecSmelter now prepares the workspace and starts the agent.",
-            cancellationToken: cancellationToken);
-        await StartImplementationAsync(run, context, item, cancellationToken);
+        return run;
     }
+
+    /// <summary>Hands a ticket or a spec back to people. The run record keeps the reason and shows it on the dashboard.</summary>
+    private Task RejectAsync(ProjectContext context, WorkItem item, string headline, IntakeResult intake, CancellationToken cancellationToken) =>
+        MoveAsync(NewRun(context, item), context, FactoryState.NeedsInfo, RunPhase.Finished, "Intake check failed: " + string.Join(" ", intake.Problems),
+            comment: NeedsText(headline, intake.Problems, context) + $"\n\nFix it and set `{_config.Signals.Ready}` again.",
+            cancellationToken: cancellationToken);
 
     // ------------------------------------------------------------------ advancing runs
 
@@ -535,7 +603,8 @@ public sealed partial class FactoryEngine
     {
         try
         {
-            item ??= await context.Tracker.GetAsync(run.WorkItemId, cancellationToken);
+            // The agent gets the text that passed the intake check, not a later edit.
+            item ??= run.Ticket ?? await context.Tracker.GetAsync(run.WorkItemId, cancellationToken);
             var repo = context.Options.Repository;
             await FetchAsync(context, cancellationToken);
             await _git.EnsureLocalExcludeAsync(repo.LocalPath, ".specsmelter/", cancellationToken);
@@ -1431,6 +1500,8 @@ public sealed partial class FactoryEngine
     private static string? Shorten(string? text) => text is null ? null : text.Length <= 600 ? text : text[..600] + " ...";
 
     private static string LaneKey(string project) => $"lane-paused:{project}";
+
+    private static string ApprovalAskedKey(string project, string specId) => $"approval-asked:{project}:{specId}";
 
     private static string FailureKey(string project) => $"failures:{project}";
 

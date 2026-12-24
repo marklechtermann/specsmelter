@@ -112,8 +112,10 @@ public sealed class FactoryOptions
 /// <summary>Tag (Azure Boards) or label (GitHub) names of the factory signals.</summary>
 public sealed class SignalOptions
 {
+    /// <summary>Set by people on a spec, for all its tickets, or on a single ticket: the factory may start.</summary>
     public string Ready { get; set; } = "ready-for-agent";
 
+    /// <summary>Set by a person on a spec, if the project asks for it (<c>requireSpecApproval</c>).</summary>
     public string SpecApproved { get; set; } = "spec-approved";
 
     public string Claimed { get; set; } = "agent-claimed";
@@ -286,8 +288,11 @@ public sealed class ProjectOptions
 
     public RepositoryOptions Repository { get; set; } = new();
 
-    /// <summary>The parent spec item must carry the spec-approved signal.</summary>
-    public bool RequireSpecApproval { get; set; } = true;
+    /// <summary>
+    /// A second switch besides the ready signal: a person must also set spec-approved on the spec.
+    /// Work that is ready waits for it. Off by default, so the ready signal alone starts the work.
+    /// </summary>
+    public bool RequireSpecApproval { get; set; }
 
     /// <summary>The ticket description must contain an "Acceptance criteria" section.</summary>
     public bool RequireAcceptanceCriteria { get; set; } = true;

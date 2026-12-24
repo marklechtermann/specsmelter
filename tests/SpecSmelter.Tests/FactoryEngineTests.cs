@@ -85,18 +85,6 @@ public sealed partial class FactoryEngineTests
     }
 
     [Fact]
-    public async Task Spec_without_approval_stops_the_ticket()
-    {
-        using var f = new Factory();
-        f.AddTicket("6", parentTag: "draft");
-
-        await f.TickAsync();
-
-        Assert.Equal(FactoryState.NeedsInfo, f.SingleRun().State);
-        Assert.Contains("spec-approved", Assert.Single(f.Tracker.Comments).Text, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public async Task Ticket_with_open_predecessor_waits_without_a_run()
     {
         using var f = new Factory();
@@ -343,7 +331,6 @@ public sealed partial class FactoryEngineTests
 
         f.AddTicket("2", "Second", description: "Other work.");
         f.Tracker.Items["2"] = f.Tracker.Items["2"] with { Parent = null };
-        f.Project.RequireSpecApproval = false;
         await f.TickWithPollAsync();
         Assert.Single(f.Store.Recent());
         Assert.Contains("lane paused by the circuit breaker", f.Context.Health.Waiting);
@@ -364,7 +351,6 @@ public sealed partial class FactoryEngineTests
         f.Engine.Pause();
         f.AddTicket("2", "Second");
         f.Tracker.Items["2"] = f.Tracker.Items["2"] with { Parent = null };
-        f.Project.RequireSpecApproval = false;
         f.Runner.FinishImplementation();
         await f.TickWithPollAsync();
 

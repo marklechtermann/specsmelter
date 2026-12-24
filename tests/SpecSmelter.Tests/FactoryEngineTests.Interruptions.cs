@@ -114,8 +114,7 @@ public sealed partial class FactoryEngineTests
         f.AddTicket("12");
         await f.TickAsync();
         await f.Engine.CancelRunAsync(f.SingleRun().RunId, "changed my mind", Factory.Ct);
-        f.AddTicket("13", parentTag: null);
-        f.Project.RequireSpecApproval = false;
+        f.AddTicket("13", inSpec: false);
 
         await f.TickWithPollAsync();
         Assert.Equal(1, f.Engine.BusySlots);
@@ -142,8 +141,7 @@ public sealed partial class FactoryEngineTests
         Assert.Single(f.Tracker.Comments, c => c.Text.Contains("usage limit", StringComparison.Ordinal));
 
         // No other ticket of the project starts at the same limit.
-        f.AddTicket("13", parentTag: null);
-        f.Project.RequireSpecApproval = false;
+        f.AddTicket("13", inSpec: false);
         await f.TickWithPollAsync();
         Assert.Single(f.Store.OpenRuns());
 

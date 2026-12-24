@@ -32,12 +32,28 @@ public static class StateMachine
         [FactoryState.Cancelled] = [],
     };
 
+    /// <summary>A released spec only shows how its tickets are doing.</summary>
+    private static readonly Dictionary<FactoryState, FactoryState[]> AllowedForSpecs = new()
+    {
+        [FactoryState.Ready] = [FactoryState.Running],
+        [FactoryState.Running] = [FactoryState.NeedsHuman, FactoryState.Done, FactoryState.Cancelled],
+        [FactoryState.NeedsHuman] = [FactoryState.Running, FactoryState.Done, FactoryState.Cancelled],
+    };
+
     public static bool CanMove(FactoryState from, FactoryState to) =>
         Allowed.TryGetValue(from, out var targets) && Array.IndexOf(targets, to) >= 0;
 
     public static void EnsureCanMove(FactoryState from, FactoryState to)
     {
         if (!CanMove(from, to))
+        {
+            throw new IllegalTransitionException(from, to);
+        }
+    }
+
+    public static void EnsureSpecCanMove(FactoryState from, FactoryState to)
+    {
+        if (!AllowedForSpecs.TryGetValue(from, out var targets) || !targets.Contains(to))
         {
             throw new IllegalTransitionException(from, to);
         }

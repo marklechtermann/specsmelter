@@ -70,6 +70,15 @@ public sealed class RestClient(HttpClient http, Func<CancellationToken, Task<Acc
         return (response.StatusCode, parsed, response.Headers);
     }
 
+    /// <summary>Sends a GraphQL query. Errors in the answer are exceptions.</summary>
+    public async Task<JsonNode?> GraphQlAsync(string url, string query, JsonObject variables, string what, CancellationToken cancellationToken)
+    {
+        var result = await SendAsync(HttpMethod.Post, url, new JsonObject { ["query"] = query, ["variables"] = variables }, cancellationToken);
+        return result?["errors"] is JsonArray { Count: > 0 } errors
+            ? throw new TrackerException($"{what} failed: {errors.ToJsonString()}")
+            : result;
+    }
+
     /// <summary>Reads plain text, for example a build log. Returns null when the server does not give it.</summary>
     public async Task<string?> GetTextAsync(string url, CancellationToken cancellationToken)
     {

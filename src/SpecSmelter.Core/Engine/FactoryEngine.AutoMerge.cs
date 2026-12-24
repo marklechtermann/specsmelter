@@ -159,7 +159,7 @@ public sealed partial class FactoryEngine
             : $"The agent's worktree has files that are not committed ({string.Join(", ", files.Take(5))}), so the change cannot be tested again. If your gates write them, add them to `.gitignore`.";
     }
 
-    /// <summary>The spec releases all its tickets, a ticket only itself. Only the word of an authorised person counts.</summary>
+    /// <summary>The spec releases the tickets linked below it, a ticket only itself. Only the word of an authorised person counts.</summary>
     private async Task<(string? By, string? Problem)> FindReleaseAsync(ProjectContext context, WorkItem item, CancellationToken cancellationToken)
     {
         var signal = _config.Signals.AutoMerge;
@@ -169,21 +169,28 @@ public sealed partial class FactoryEngine
             places.Add(item.Id);
         }
 
+        string? problem = null;
         if (item.Parent?.HasTag(signal) == true)
         {
-            places.Add(item.Parent.Id);
+            if (item.Parent.IsLinked)
+            {
+                places.Add(item.Parent.Id);
+            }
+            else
+            {
+                problem = $"`{signal}` on the spec {item.Parent.Id} does not count for this ticket, because the ticket only names the spec in its text. Link it as a sub-issue, or set `{signal}` on the ticket.";
+            }
         }
 
-        string? problem = null;
         foreach (var id in places)
         {
             var setter = await context.Tracker.FindSignalSetterAsync(id, signal, cancellationToken);
-            if (setter is not null && context.Options.AuthorizedUsers.Contains(setter, StringComparer.OrdinalIgnoreCase))
+            if (setter is not null && context.Options.AuthorizedUsers.Contains(setter.By, StringComparer.OrdinalIgnoreCase))
             {
-                return (setter, null);
+                return (setter.By, null);
             }
 
-            problem = $"`{signal}` on {id} was set by {setter ?? "an unknown person"}, who is not in authorizedUsers.";
+            problem = $"`{signal}` on {id} was set by {setter?.By ?? "an unknown person"}, who is not in authorizedUsers.";
         }
 
         return (null, problem);

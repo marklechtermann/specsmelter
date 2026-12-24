@@ -21,6 +21,10 @@ public static partial class SetupFiles
         b.AppendLine("# People to mention when the factory needs a person.");
         b.AppendLine($"notify: [{(user is null ? "" : Quote(user))}]");
         b.AppendLine();
+        b.AppendLine("# What starts the work. false: ready-for-agent alone. true: a person must also set spec-approved");
+        b.AppendLine("# on the spec; the factory waits until that is done.");
+        b.AppendLine("requireSpecApproval: false");
+        b.AppendLine();
         b.AppendLine("# The script gate: these commands must succeed before a review starts. Each run works in");
         b.AppendLine("# a fresh worktree, so install packages first. Put your strictest checks here.");
         if (gates.Count == 0)

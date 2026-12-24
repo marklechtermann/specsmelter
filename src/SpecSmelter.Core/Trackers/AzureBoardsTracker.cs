@@ -16,6 +16,8 @@ public sealed class AzureBoardsTracker : ITracker
     private const string ApiVersion = "7.1";
     private const string CommentsApiVersion = "7.1-preview.4";
     private const string ParentLink = "System.LinkTypes.Hierarchy-Reverse";
+    private const string ChildLink = "System.LinkTypes.Hierarchy-Forward";
+    private static readonly string[] TextFields = ["System.Title", "System.Description", "Microsoft.VSTS.Common.AcceptanceCriteria"];
     private const string PredecessorLink = "System.LinkTypes.Dependency-Reverse";
 
     private readonly AzureBoardsOptions _options;
@@ -39,7 +41,7 @@ public sealed class AzureBoardsTracker : ITracker
         var doneStates = string.Join(", ", options.DoneStates.Select(Quote));
         var query =
             "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project" +
-            $" AND [System.WorkItemType] = {Quote(options.TaskType)}" +
+            $" AND ([System.WorkItemType] = {Quote(options.TaskType)} OR [System.WorkItemType] IN GROUP 'Microsoft.RequirementCategory')" +
             $" AND [System.Tags] CONTAINS {Quote(signals.Ready)}";
         if (doneStates.Length > 0)
         {
@@ -127,14 +129,38 @@ public sealed class AzureBoardsTracker : ITracker
             }
         }
 
+        var ready = await FindSignalSetterAsync(id, _signals.Ready, cancellationToken);
         return ToLightItem(item) with
         {
             Description = description,
             Parent = parent,
             Predecessors = predecessors,
-            ReadySetBy = await FindSignalSetterAsync(id, _signals.Ready, cancellationToken),
+            ReadySetBy = ready?.By,
+            ReadySetAt = ready?.At,
         };
     }
+
+    public async Task<IReadOnlyList<ChildItem>> GetChildrenAsync(string id, CancellationToken cancellationToken)
+    {
+        var item = await _rest.SendAsync(HttpMethod.Get, $"{_projectApi}/wit/workitems/{id}?$expand=relations&api-version={ApiVersion}", null, cancellationToken)
+            ?? throw new TrackerException($"Work item {id} not found.");
+        var ids = item["relations"].Items().Where(r => r.Str("rel") == ChildLink).Select(r => IdFromUrl(r.Str("url"))).Where(i => i > 0).ToList();
+        if (ids.Count == 0)
+        {
+            return [];
+        }
+
+        return (await GetBatchAsync(ids, ["System.Id", "System.Title", "System.State", "System.WorkItemType"], cancellationToken))
+            .Select(ToLightItem)
+            .Select(c => new ChildItem(c.Id, c.Title, c.IsDone, IsTicket: string.Equals(c.Type, _options.TaskType, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+    }
+
+    public async Task<IReadOnlyList<TextChange>> GetTextChangesAsync(string id, CancellationToken cancellationToken) =>
+        (await GetUpdatesAsync(id, cancellationToken))
+            .Where(u => TextFields.Any(f => u["fields"]?[f] is not null))
+            .Select(u => new TextChange(Author(u), ChangedAt(u)))
+            .ToList();
 
     public async Task SetStateAsync(string id, FactoryState state, CancellationToken cancellationToken)
     {
@@ -150,7 +176,9 @@ public sealed class AzureBoardsTracker : ITracker
         };
 
         // States only move through the configured process mapping; tags carry the factory signal.
+        // The configured state is one of the ticket type; a backlog item has others.
         if (state == FactoryState.Claimed && !string.IsNullOrWhiteSpace(_options.InProgressState)
+            && string.Equals(item["fields"].Str("System.WorkItemType"), _options.TaskType, StringComparison.OrdinalIgnoreCase)
             && !string.Equals(item["fields"].Str("System.State"), _options.InProgressState, StringComparison.OrdinalIgnoreCase))
         {
             patch.Add(new JsonObject { ["op"] = "add", ["path"] = "/fields/System.State", ["value"] = _options.InProgressState });
@@ -197,38 +225,52 @@ public sealed class AzureBoardsTracker : ITracker
     /// <summary>Azure Boards creates tags when they are used; nothing has to exist before.</summary>
     public Task<IReadOnlyList<string>> MissingSignalsAsync(bool create, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<string>>([]);
 
-    public async Task<string?> FindSignalSetterAsync(string id, string signal, CancellationToken cancellationToken)
+    public async Task<SignalSetter?> FindSignalSetterAsync(string id, string signal, CancellationToken cancellationToken)
     {
-        string? setter = null;
-        for (var page = 0; page < 10; page++)
+        SignalSetter? setter = null;
+        foreach (var update in await GetUpdatesAsync(id, cancellationToken))
         {
-            var result = await _rest.SendAsync(HttpMethod.Get, $"{_projectApi}/wit/workItems/{id}/updates?$top=200&$skip={page * 200}&api-version={ApiVersion}", null, cancellationToken, allowNotFound: true);
-            var updates = (result?["value"]).Items().ToList();
-            foreach (var update in updates)
+            if (update["fields"]?["System.Tags"] is not { } tags)
             {
-                var tags = update["fields"]?["System.Tags"];
-                if (tags is null)
-                {
-                    continue;
-                }
-
-                var before = TrackerText.SplitAzureTags(tags.Str("oldValue"));
-                var after = TrackerText.SplitAzureTags(tags.Str("newValue"));
-                if (after.Contains(signal, StringComparer.OrdinalIgnoreCase) && !before.Contains(signal, StringComparer.OrdinalIgnoreCase))
-                {
-                    var by = update["revisedBy"];
-                    setter = by.Str("uniqueName") is { Length: > 0 } unique ? unique : by.Str("displayName");
-                }
+                continue;
             }
 
-            if (updates.Count < 200)
+            var before = TrackerText.SplitAzureTags(tags.Str("oldValue"));
+            var after = TrackerText.SplitAzureTags(tags.Str("newValue"));
+            if (after.Contains(signal, StringComparer.OrdinalIgnoreCase) && !before.Contains(signal, StringComparer.OrdinalIgnoreCase))
             {
-                break;
+                setter = new SignalSetter(Author(update), ChangedAt(update));
             }
         }
 
         return setter;
     }
+
+    /// <summary>The history of a work item, oldest first. Azure Boards keeps at most 10,000 updates.</summary>
+    private async Task<List<JsonNode>> GetUpdatesAsync(string id, CancellationToken cancellationToken)
+    {
+        const int PageSize = 200;
+        var all = new List<JsonNode>();
+        for (var page = 0; page < 50; page++)
+        {
+            var result = await _rest.SendAsync(HttpMethod.Get, $"{_projectApi}/wit/workItems/{id}/updates?$top={PageSize}&$skip={page * PageSize}&api-version={ApiVersion}", null, cancellationToken, allowNotFound: true);
+            var updates = (result?["value"]).Items().ToList();
+            all.AddRange(updates);
+            if (updates.Count < PageSize)
+            {
+                break;
+            }
+        }
+
+        return all;
+    }
+
+    private static string Author(JsonNode update) =>
+        update["revisedBy"].Str("uniqueName") is { Length: > 0 } unique ? unique : update["revisedBy"].Str("displayName");
+
+    /// <summary>The newest update has the year 9999 as its <c>revisedDate</c>, so the changed date comes first.</summary>
+    private static DateTimeOffset ChangedAt(JsonNode update) =>
+        (update["fields"]?["System.ChangedDate"]).Time("newValue") is var at && at > DateTimeOffset.MinValue ? at : update.Time("revisedDate");
 
     private WorkItem ToLightItem(JsonNode item)
     {
@@ -241,6 +283,8 @@ public sealed class AzureBoardsTracker : ITracker
             Url = HtmlUrl(item, id),
             Tags = TrackerText.SplitAzureTags(fields.Str("System.Tags")),
             State = fields.Str("System.State"),
+            Type = fields.Str("System.WorkItemType"),
+            IsDone = _options.DoneStates.Contains(fields.Str("System.State"), StringComparer.OrdinalIgnoreCase),
             CommitReference = $"AB#{id}",
         };
     }

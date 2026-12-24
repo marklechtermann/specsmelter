@@ -165,14 +165,104 @@ public sealed class GitHubHostTests
         var http = new StubHttp()
             .On("GET", "/labels?", """[{"name":"Ready-For-Agent"},{"name":"bug"}]""")
             .On("POST", "/labels", "{}", HttpStatusCode.Created)
-            .On("GET", "/issues/12/events", """[{"event":"labeled","label":{"name":"auto-merge"},"actor":{"login":"mallory"}},{"event":"unlabeled","label":{"name":"auto-merge"},"actor":{"login":"alice"}},{"event":"labeled","label":{"name":"auto-merge"},"actor":{"login":"alice"}}]""");
+            .On("GET", "/issues/12/events", """[{"event":"labeled","label":{"name":"auto-merge"},"actor":{"login":"mallory"}},{"event":"unlabeled","label":{"name":"auto-merge"},"actor":{"login":"alice"}},{"event":"labeled","label":{"name":"auto-merge"},"actor":{"login":"alice"},"created_at":"2026-12-14T09:00:00Z"}]""");
         var tracker = new GitHubTracker(Options, new SignalOptions(), new HttpClient(http), new FakeCredentials());
 
         var missing = await tracker.MissingSignalsAsync(create: true, Factory.Ct);
         Assert.Equal(9, missing.Count);
         Assert.DoesNotContain("ready-for-agent", missing);
         Assert.Equal(9, http.Requests.Count(r => r.Method == "POST"));
-        Assert.Equal("alice", await tracker.FindSignalSetterAsync("12", "auto-merge", Factory.Ct));
+        Assert.Equal(new SignalSetter("alice", new DateTimeOffset(2026, 12, 14, 9, 0, 0, TimeSpan.Zero)), await tracker.FindSignalSetterAsync("12", "auto-merge", Factory.Ct));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Tells_a_linked_spec_from_one_that_is_only_named(bool linked)
+    {
+        const string Spec = """{"number":10,"title":"Spec","state":"open","labels":[]}""";
+        var http = new StubHttp()
+            .On("GET", "/issues/12/parent", linked ? Spec : "{}")
+            .On("GET", "/issues/12/dependencies", "[]")
+            .On("GET", "/issues/12/events", "[]")
+            .On("GET", "/issues/12", """{"number":12,"title":"T","state":"open","labels":[],"body":"Part of #10"}""")
+            .On("GET", "/issues/10", Spec);
+        var item = await new GitHubTracker(Options, new SignalOptions(), new HttpClient(http), new FakeCredentials()).GetAsync("12", Factory.Ct);
+
+        Assert.Equal(("10", linked), (item.Parent!.Id, item.Parent.IsLinked));
+    }
+
+    [Fact]
+    public async Task Sub_issues_of_another_repository_are_no_tickets()
+    {
+        var http = new StubHttp().On("GET", "/issues/10/sub_issues", """
+            [{"number":12,"title":"One","state":"open","repository_url":"https://api.github.com/repos/O/r"},
+             {"number":13,"title":"Two","state":"closed","repository_url":"https://api.github.com/repos/o/r"},
+             {"number":12,"title":"Other","state":"open","repository_url":"https://api.github.com/repos/o/other"}]
+            """);
+        var tracker = new GitHubTracker(Options, new SignalOptions(), new HttpClient(http), new FakeCredentials());
+
+        Assert.Equal([new("12", "One", false), new("13", "Two", true), new ChildItem("12", "Other", false, IsTicket: false)], await tracker.GetChildrenAsync("10", Factory.Ct));
+        Assert.Empty(await tracker.GetChildrenAsync("11", Factory.Ct));
+    }
+
+    [Fact]
+    public async Task Reads_who_wrote_an_issue_and_who_changed_it()
+    {
+        var http = new StubHttp().On("POST", "/graphql", """
+            {"data":{"repository":{"issue":{
+              "createdAt":"2026-12-14T08:00:00Z","authorAssociation":"NONE","author":{"__typename":"User","login":"mallory"},
+              "userContentEdits":{"nodes":[{"editedAt":"2026-12-14T10:00:00Z","editor":{"__typename":"User","login":"mallory"}},{"editedAt":"2026-12-14T09:00:00Z","editor":null}]},
+              "timelineItems":{"nodes":[{"createdAt":"2026-12-14T11:00:00Z","actor":{"__typename":"Bot","login":"helper"}}]}}}}}
+            """);
+        var tracker = new GitHubTracker(Options, new SignalOptions(), new HttpClient(http), new FakeCredentials());
+
+        Assert.Equal(
+            [("mallory", 8, false), ("mallory", 10, false), ("", 9, false), ("helper[bot]", 11, true)],
+            (await tracker.GetTextChangesAsync("12", Factory.Ct)).Select(c => (c.By, c.At.Hour, c.AuthorHasAccess)));
+        await Assert.ThrowsAsync<TrackerException>(() => new GitHubTracker(Options, new SignalOptions(), new HttpClient(new StubHttp()), new FakeCredentials()).GetTextChangesAsync("12", Factory.Ct));
+    }
+}
+
+public sealed class AzureBoardsTrackerTests
+{
+    private static AzureBoardsTracker Tracker(StubHttp http) =>
+        new(new AzureBoardsOptions { OrganizationUrl = "https://dev.azure.com/contoso", Project = "Toolkit", InProgressState = "Active" }, new SignalOptions(), new HttpClient(http), new FakeCredentials());
+
+    [Fact]
+    public async Task Children_of_the_ticket_type_are_tickets()
+    {
+        var http = new StubHttp()
+            .On("GET", "/workitems/10?", """{"id":10,"relations":[{"rel":"System.LinkTypes.Hierarchy-Forward","url":"https://dev.azure.com/contoso/_apis/wit/workItems/12"},{"rel":"System.LinkTypes.Hierarchy-Forward","url":"https://dev.azure.com/contoso/_apis/wit/workItems/13"},{"rel":"System.LinkTypes.Hierarchy-Reverse","url":"https://dev.azure.com/contoso/_apis/wit/workItems/1"}]}""")
+            .On("GET", "/workitems?ids=12,13", """{"value":[{"id":12,"fields":{"System.Title":"One","System.State":"Closed","System.WorkItemType":"Task"}},{"id":13,"fields":{"System.Title":"Two","System.State":"New","System.WorkItemType":"Bug"}}]}""");
+
+        Assert.Equal([new("12", "One", true), new ChildItem("13", "Two", false, IsTicket: false)], await Tracker(http).GetChildrenAsync("10", Factory.Ct));
+    }
+
+    [Fact]
+    public async Task History_tells_who_set_the_signal_and_who_changed_the_text()
+    {
+        var http = new StubHttp().On("GET", "/workItems/12/updates", """
+            {"value":[
+              {"revisedBy":{"uniqueName":"bob@contoso.com"},"revisedDate":"2026-12-14T09:00:00Z","fields":{"System.Title":{"newValue":"One"},"System.ChangedDate":{"newValue":"2026-12-14T08:00:00Z"}}},
+              {"revisedBy":{"uniqueName":"alice@contoso.com"},"revisedDate":"2026-12-14T10:00:00Z","fields":{"System.Tags":{"newValue":"ready-for-agent"},"System.ChangedDate":{"oldValue":"2026-12-14T08:00:00Z","newValue":"2026-12-14T09:00:00Z"}}},
+              {"revisedBy":{"uniqueName":"bob@contoso.com"},"revisedDate":"9999-01-01T00:00:00Z","fields":{"System.Description":{"newValue":"More"},"System.ChangedDate":{"newValue":"2026-12-14T10:00:00Z"}}}]}
+            """);
+
+        Assert.Equal(("alice@contoso.com", 9), await Tracker(http).FindSignalSetterAsync("12", "ready-for-agent", Factory.Ct) is { } s ? (s.By, s.At.Hour) : default);
+        Assert.Equal([("bob@contoso.com", 8), ("bob@contoso.com", 10)], (await Tracker(http).GetTextChangesAsync("12", Factory.Ct)).Select(c => (c.By, c.At.Hour)));
+    }
+
+    [Theory]
+    [InlineData("Task", true)]
+    [InlineData("Product Backlog Item", false)]
+    public async Task Only_tickets_move_to_the_configured_state(string type, bool moves)
+    {
+        var http = new StubHttp()
+            .On("GET", "/workitems/10?", """{"id":10,"rev":3,"fields":{"System.State":"New","System.Tags":"ready-for-agent","System.WorkItemType":"TYPE"}}""".Replace("TYPE", type, StringComparison.Ordinal))
+            .On("PATCH", "/workitems/10?", "{}");
+        await Tracker(http).SetStateAsync("10", FactoryState.Claimed, Factory.Ct);
+        Assert.Equal(moves, http.Requests[^1].Body.Contains("System.State", StringComparison.Ordinal));
     }
 }
 
