@@ -114,7 +114,8 @@ public sealed class RunStore
     public IReadOnlyList<RunRecord> OpenRuns() => Query("SELECT data FROM runs WHERE state NOT IN ('Done', 'Cancelled') ORDER BY created_at");
 
     /// <summary>Ended runs whose agent could not be stopped and may still work.</summary>
-    public IReadOnlyList<RunRecord> LeftoverRuns() => Query("SELECT data FROM runs WHERE json_extract(data, '$.leftoverThreadId') IS NOT NULL ORDER BY created_at");
+    public IReadOnlyList<RunRecord> LeftoverRuns() =>
+        Query("SELECT data FROM runs WHERE json_array_length(data, '$.leftoverThreads') > 0 OR json_extract(data, '$.leftoverThreadId') IS NOT NULL ORDER BY created_at");
 
     /// <summary>Runs whose ticket still misses a signal or a comment, also ended ones.</summary>
     public IReadOnlyList<RunRecord> UnsentRuns() =>

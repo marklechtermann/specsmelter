@@ -26,6 +26,7 @@ factory:
   gateTimeoutMinutes: 20
   repairRounds: 2             # script gate repair rounds, then needs-human
   reviewRounds: 3             # review and fix rounds, then needs-human
+  maxParallelReviews: 5       # review agents at once for one run, if the project names several reviews
   pullRequestRounds: 3        # red CI, feedback or a conflict after publishing; 0 = off
   usageLimitWaitMinutes: 30   # an agent at its usage limit: wait, then try again
   usageLimitRetries: 20       # tries in a row before a person is asked

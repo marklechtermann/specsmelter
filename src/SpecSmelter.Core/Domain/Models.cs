@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace SpecSmelter.Core.Domain;
@@ -116,7 +117,7 @@ public sealed class SpecTicket
 public sealed record TrackerComment(string Id, string Author, string Text, DateTimeOffset CreatedAt, bool IsFromFactory, bool AuthorHasAccess = true);
 
 /// <summary>The durable record of one run: one ticket on its way through the state machine.</summary>
-public sealed class RunRecord
+public sealed class RunRecord : IJsonOnDeserialized
 {
     public required string RunId { get; init; }
 
@@ -148,11 +149,8 @@ public sealed class RunRecord
 
     public string? ThreadLink { get; set; }
 
-    public string? ReviewThreadId { get; set; }
-
-    public string? ReviewThreadLink { get; set; }
-
-    public string? ReviewWorktreePath { get; set; }
+    /// <summary>The reviews of the current round, or of the last one. Empty until the round selects them.</summary>
+    public List<ReviewRun> CurrentReviews { get; set; } = [];
 
     public string? Harness { get; set; }
 
@@ -202,13 +200,11 @@ public sealed class RunRecord
     /// <summary>The agent process of the headless runner, to find or stop it after a restart.</summary>
     public string? AgentProcess { get; set; }
 
-    public string? ReviewProcess { get; set; }
-
     /// <summary>How often an agent process was lost in a row (restart, crash) and started again.</summary>
     public int LostTurns { get; set; }
 
-    /// <summary>A thread that could not be stopped. It keeps its run slot until it ends.</summary>
-    public string? LeftoverThreadId { get; set; }
+    /// <summary>Threads that could not be stopped. The run keeps its slot until the last one ends.</summary>
+    public List<string> LeftoverThreads { get; set; } = [];
 
     public DateTimeOffset? LeftoverSince { get; set; }
 
@@ -223,7 +219,7 @@ public sealed class RunRecord
     /// <summary>Tokens and cost, as far as the agents report them.</summary>
     public AgentUsage? Usage { get; set; }
 
-    /// <summary>The agent turn whose usage was added last, so no turn counts twice.</summary>
+    /// <summary>The turn of the implementer whose usage was added last, so no turn counts twice.</summary>
     public string? LastCountedTurn { get; set; }
 
     /// <summary>The commit the script gate last passed on.</summary>
@@ -240,23 +236,23 @@ public sealed class RunRecord
     /// <summary>The ticket and its spec as the intake check saw them. The review judges the change against this text.</summary>
     public WorkItem? Ticket { get; set; }
 
-    /// <summary>All review runs of this run; <see cref="ReviewRound"/> starts again for each follow-up.</summary>
+    /// <summary>All review rounds of this run; <see cref="ReviewRound"/> starts again for each follow-up.</summary>
     public int ReviewsStarted { get; set; }
 
-    /// <summary>The commit the current review looks at.</summary>
+    /// <summary>The commit the current reviews look at.</summary>
     public string? ReviewCommit { get; set; }
 
-    /// <summary>The change the last review approved, by content (see <c>IGit.ChangeIdAsync</c>).</summary>
+    /// <summary>The change the last round of reviews approved, by content (see <c>IGit.ChangeIdAsync</c>).</summary>
     public string? ReviewedChangeId { get; set; }
 
     public List<ReviewNote> Reviews { get; set; } = [];
 
-    /// <summary>A verdict whose consequences (comment, publishing, fix round) are not all done yet.</summary>
+    /// <summary>The combined verdict of a round whose consequences (comment, publishing, fix round) are not all done yet.</summary>
     public ReviewResult? Verdict { get; set; }
 
     public bool VerdictPosted { get; set; }
 
-    /// <summary>How many reviews it took until the pull request was published.</summary>
+    /// <summary>How many rounds of reviews it took until the pull request was published.</summary>
     public int? ReviewsToPublish { get; set; }
 
     /// <summary>Rounds in which the implementer had to correct its work after a review, red CI or feedback from people.</summary>
@@ -285,10 +281,95 @@ public sealed class RunRecord
     public List<string> UnsentComments { get; set; } = [];
 
     public string Key => $"{Project}:{WorkItemId}";
+
+    /// <summary>Fields of older versions, which knew one review and one leftover thread. Only read, never written.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? OlderFields { get; set; }
+
+    void IJsonOnDeserialized.OnDeserialized()
+    {
+        if (Older("reviewThreadId") is { } thread && CurrentReviews.Count == 0)
+        {
+            var note = Reviews.LastOrDefault(r => r.Number == ReviewsStarted);
+            CurrentReviews.Add(new ReviewRun
+            {
+                Name = ReviewRun.General,
+                Number = ReviewsStarted,
+                ThreadId = thread,
+                ThreadLink = Older("reviewThreadLink"),
+                WorktreePath = Older("reviewWorktreePath"),
+                Process = Older("reviewProcess"),
+                AwaitingTurnSince = State == FactoryState.Review ? AwaitingTurnSince : null,
+                LimitRetries = State == FactoryState.Review ? LimitRetries : 0,
+                RetryAt = State == FactoryState.Review ? RetryAt : null,
+                LastCountedTurn = LastCountedTurn,
+                Result = Verdict ?? (note is null ? null : new ReviewResult { Verdict = note.Verdict, Summary = note.Summary, NeedsPerson = note.NeedsPerson }),
+            });
+        }
+
+        if (Older("leftoverThreadId") is { } leftover && LeftoverThreads.Count == 0)
+        {
+            LeftoverThreads.Add(leftover);
+        }
+
+        OlderFields = null;
+    }
+
+    private string? Older(string name) =>
+        OlderFields is not null && OlderFields.TryGetValue(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+}
+
+/// <summary>One review of a round: an agent with fresh context that looks at the change from one angle.</summary>
+public sealed class ReviewRun
+{
+    /// <summary>The review against the ticket and the spec. It runs in every round.</summary>
+    public const string General = "general";
+
+    public required string Name { get; init; }
+
+    /// <summary>The skill file the review follows. The general review has none here.</summary>
+    public string? Skill { get; init; }
+
+    /// <summary>The round, counted over the whole run.</summary>
+    public int Number { get; init; }
+
+    /// <summary>How often the agent was started. A lost or limited review starts afresh.</summary>
+    public int Attempts { get; set; }
+
+    /// <summary>Null until the review starts, and again when it has to start afresh.</summary>
+    public string? ThreadId { get; set; }
+
+    public string? ThreadLink { get; set; }
+
+    public string? WorktreePath { get; set; }
+
+    public string? Process { get; set; }
+
+    /// <summary>Set when the agent is started, until it is seen working.</summary>
+    public DateTimeOffset? AwaitingTurnSince { get; set; }
+
+    public int LostTurns { get; set; }
+
+    /// <summary>The provider refused work because of a usage limit; start again at this time.</summary>
+    public DateTimeOffset? RetryAt { get; set; }
+
+    public int LimitRetries { get; set; }
+
+    public string? LastCountedTurn { get; set; }
+
+    /// <summary>What the review said. Once it is there, the review is over and is not repeated in this round.</summary>
+    public ReviewResult? Result { get; set; }
+
+    [JsonIgnore]
+    public bool IsAtWork => ThreadId is not null && Result is null && RetryAt is null;
+
+    [JsonIgnore]
+    public bool IsGeneral => Name == General;
 }
 
 /// <summary>What one review said, kept so that the next review can check it.</summary>
-public sealed record ReviewNote(int Number, string? Commit, string Verdict, string Summary, IReadOnlyList<string> Findings, string? NeedsPerson = null);
+/// <param name="Number">The round. Reviews of the same round have the same number.</param>
+public sealed record ReviewNote(int Number, string? Commit, string Verdict, string Summary, IReadOnlyList<string> Findings, string? NeedsPerson = null, string Name = ReviewRun.General);
 
 /// <summary>Tokens and cost of the agent turns of a run.</summary>
 public sealed record AgentUsage(long InputTokens, long CachedInputTokens, long OutputTokens, decimal? CostUsd)

@@ -18,10 +18,10 @@ These are design decisions, not preferences. A change that breaks one of them ne
 4. **Polling is the source of truth.** Anything event-driven may only shorten the wait, never replace the poll.
 5. **Read, merge, write.** Factory signals replace only factory signals; labels and tags that belong to people are kept (`TrackerText.MergeSignals`, revision checks on Azure Boards).
 6. **Ticket text is untrusted input.** Sanitize it, fence it in briefs, block hidden content at intake. Never build shell commands or file paths from it.
-7. **Two keys before people review.** The script gate (the project's own commands) and a separate review run with fresh context. Agents do not change their own gates (`protectedPaths`).
+7. **Two keys before people review.** The script gate (the project's own commands) and a separate review run with fresh context, plus every review the project names in `reviews` that matches the change. All must approve; plain code selects them and combines the verdicts. Agents do not change their own gates or review skills (`protectedPaths`).
 8. **People decide what is merged.** SpecSmelter merges a pull request only when the project allows it (`autoMerge.mode: on`, off by default), a person from `authorizedUsers` released it, and every rule in `AutoMergeRules` passes for exactly the merged commit. The rules are plain code; a reviewing agent can only add a reason against a merge. SpecSmelter never approves a pull request and never bypasses branch policies.
 9. **Every run can be resumed.** All run state lives in the run store (`RunRecord`, and `SpecRelease` for a released spec), so `down` and `up`, or a crash, lose nothing. New state belongs in these records, not in memory.
-10. **Explicit budgets.** Parallel runs, run timeout, repair rounds, review rounds, follow-up rounds, waits for usage limits, branch updates before a merge, circuit breaker. New loops need a limit.
+10. **Explicit budgets.** Parallel runs, parallel reviews of a run, run timeout, repair rounds, review rounds, follow-up rounds, waits for usage limits, branch updates before a merge, circuit breaker. New loops need a limit.
 11. **The project's settings live in the project.** `factory.yaml` is read from the base branch on the remote, never from an agent's branch. Keys that say where files live or where a token is sent belong to the machine config only (`ProjectFile.MachineOnly`). Nothing in the setup may work only on a laptop or only on a server.
 
 ## Architecture
@@ -32,7 +32,7 @@ src/SpecSmelter.Core/
                    RemoteUrl, AppPaths (per-OS folders)
   Domain/          FactoryState, StateMachine (allowed transitions), RunRecord, pull request details, result files of agents
   Engine/          FactoryEngine (poll, intake, claim, run, gate, hand over, review, publish); its partial files:
-                   .Specs (releasing a spec, starting its tickets), .Approval (the second switch), .Agents (turns, stopping, usage limits), .PullRequests (follow-ups, merge by people),
+                   .Specs (releasing a spec, starting its tickets), .Approval (the second switch), .Agents (turns, stopping, usage limits), .Reviews (a round of reviews), .PullRequests (follow-ups, merge by people),
                    .AutoMerge, .Projects (changed settings). AutoMergeRules (the decision, pure), IntakeCheck,
                    DiffScope, Briefs (agent prompts), ScriptGate, FactoryMetrics, ProjectContext
   Setup/           what `specsmelter init` finds and writes: GateDetector, SetupFiles, MissingClones

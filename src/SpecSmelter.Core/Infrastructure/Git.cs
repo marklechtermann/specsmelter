@@ -12,6 +12,9 @@ public interface IGit
 
     Task<IReadOnlyList<string>> UncommittedFilesAsync(string worktree, CancellationToken cancellationToken);
 
+    /// <summary>Whether a revision has an ordinary file at exactly this path. A link does not count: its target could be changed unnoticed.</summary>
+    Task<bool> HasFileAsync(string repository, string revision, string path, CancellationToken cancellationToken);
+
     Task<int> CommitsAheadAsync(string worktree, string baseRef, CancellationToken cancellationToken);
 
     /// <summary>Fetches the remote. The token is only offered to the host of <paramref name="hostUrl"/>.</summary>
@@ -91,6 +94,12 @@ public sealed class Git(IProcessRunner processes) : IGit
             .Select(entry => entry[3..])
             .Where(path => !path.StartsWith(".specsmelter/", StringComparison.Ordinal))
             .ToList();
+    }
+
+    public async Task<bool> HasFileAsync(string repository, string revision, string path, CancellationToken cancellationToken)
+    {
+        var result = await RunChecked(repository, ["ls-tree", "--full-tree", "-z", revision, "--", path], cancellationToken);
+        return Entries(result.StdOut).Any(entry => entry.StartsWith("100", StringComparison.Ordinal) && entry.EndsWith("\t" + path, StringComparison.Ordinal));
     }
 
     public async Task<int> CommitsAheadAsync(string worktree, string baseRef, CancellationToken cancellationToken)

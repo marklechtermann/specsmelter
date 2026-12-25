@@ -60,34 +60,68 @@ public sealed partial class FactoryEngine
         return true;
     }
 
+    private static void CountUsage(RunRecord run, ReviewRun review, RunnerStatus status)
+    {
+        if (status.Usage is not null && status.Turn is not null && review.LastCountedTurn != status.Turn)
+        {
+            run.Usage = run.Usage?.Add(status.Usage) ?? status.Usage;
+            review.LastCountedTurn = status.Turn;
+        }
+    }
+
     // ------------------------------------------------------------------ stopping
 
+    private enum StopOutcome
+    {
+        WasNotAtWork,
+        Stopped,
+        StillRuns,
+    }
+
     /// <summary>
-    /// Stops the agent of a run that ends early. Returns a sentence for the ticket. An agent that
-    /// cannot be stopped keeps its slot, so the limit on parallel runs stays true.
+    /// Stops the agents of a run that ends early. Returns a sentence for the ticket. Agents that
+    /// cannot be stopped keep the slot of the run, so the limit on parallel runs stays true.
     /// </summary>
     private async Task<string> StopAgentsAsync(RunRecord run, CancellationToken cancellationToken)
     {
-        var handle = run.ReviewThreadId is not null && run.State == FactoryState.Review ? ReviewHandle(run)
-            : run.ThreadId is not null ? ImplementationHandle(run)
-            : null;
-        if (handle is null)
+        var handles = run.State == FactoryState.Review ? run.CurrentReviews.Where(r => r.IsAtWork).Select(r => ReviewHandle(run, r)).ToList() : [];
+        if (handles.Count == 0 && run.ThreadId is not null)
         {
-            return "No agent was at work.";
+            handles.Add(ImplementationHandle(run));
         }
 
+        var outcomes = new List<StopOutcome>();
+        foreach (var handle in handles)
+        {
+            outcomes.Add(await StopAgentAsync(run, handle, cancellationToken));
+        }
+
+        var stopped = outcomes.Count(o => o == StopOutcome.Stopped);
+        var left = outcomes.Count(o => o == StopOutcome.StillRuns);
+        return left > 0 ? CannotStop(left)
+            : stopped == 0 ? "No agent was at work."
+            : stopped == 1 ? "The agent was stopped."
+            : $"{stopped} agents were stopped.";
+    }
+
+    private static string CannotStop(int count) => count == 1
+        ? "SpecSmelter cannot stop the agent thread. Stop it in T3 Code; until it ends, it keeps its run slot."
+        : $"SpecSmelter cannot stop {count} agent threads. Stop them in T3 Code; until the last one ends, they keep the run slot.";
+
+    private async Task<StopOutcome> StopAgentAsync(RunRecord run, RunnerHandle handle, CancellationToken cancellationToken)
+    {
         try
         {
             var status = await _runner.GetStatusAsync(handle, cancellationToken);
             if (status.Activity is not (RunnerActivity.Running or RunnerActivity.Unknown))
             {
-                return "No agent was at work.";
+                return StopOutcome.WasNotAtWork;
             }
 
             if (await _runner.StopAsync(handle, cancellationToken))
             {
                 _store.AddEvent(run.RunId, "agent", "The agent was stopped.");
-                return "The agent was stopped.";
+                return StopOutcome.Stopped;
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
@@ -95,27 +129,37 @@ public sealed partial class FactoryEngine
             _store.AddEvent(run.RunId, "agent", "Stopping the agent failed: " + ex.Message);
         }
 
-        run.LeftoverThreadId = handle.Id;
+        if (!run.LeftoverThreads.Contains(handle.Id))
+        {
+            run.LeftoverThreads.Add(handle.Id);
+        }
+
         run.LeftoverSince = _time.GetUtcNow();
         _store.Save(run);
-        return "SpecSmelter cannot stop the agent thread. Stop it in T3 Code; until it ends, it keeps its run slot.";
+        return StopOutcome.StillRuns;
     }
 
     private async Task ReleaseLeftoversAsync(CancellationToken cancellationToken)
     {
         foreach (var run in _store.LeftoverRuns())
         {
-            var status = await _runner.GetStatusAsync(new RunnerHandle(run.Runner ?? _runner.Kind, run.LeftoverThreadId!, null, null), cancellationToken);
             var expired = _time.GetUtcNow() - run.LeftoverSince > LeftoverLimit;
-            if (!expired && status.Activity is RunnerActivity.Running or RunnerActivity.Unknown)
+            foreach (var thread in run.LeftoverThreads.ToList())
             {
-                continue;
+                var status = await _runner.GetStatusAsync(new RunnerHandle(run.Runner ?? _runner.Kind, thread, null, null), cancellationToken);
+                if (expired || status.Activity is not (RunnerActivity.Running or RunnerActivity.Unknown))
+                {
+                    run.LeftoverThreads.Remove(thread);
+                }
             }
 
-            run.LeftoverThreadId = null;
-            run.LeftoverSince = null;
+            if (run.LeftoverThreads.Count == 0)
+            {
+                run.LeftoverSince = null;
+                _store.AddEvent(run.RunId, "agent", expired ? "Gave up waiting for the old agent thread; its run slot is free." : "The old agent thread ended; its run slot is free.");
+            }
+
             _store.Save(run);
-            _store.AddEvent(run.RunId, "agent", expired ? "Gave up waiting for the old agent thread; its run slot is free." : "The old agent thread ended; its run slot is free.");
         }
     }
 
@@ -150,11 +194,10 @@ public sealed partial class FactoryEngine
             return false;
         }
 
-        var harness = run.State == FactoryState.Review ? run.ReviewHarness : run.Harness;
+        var harness = run.Harness;
         if (run.LimitRetries >= _config.Factory.UsageLimitRetries)
         {
-            var phase = run.State == FactoryState.Review ? RunPhase.Finished : RunPhase.AwaitingAnswer;
-            await ToNeedsHumanAsync(run, context, $"The usage limit of {harness} is still reached after {run.LimitRetries} tries.", phase, cancellationToken, countsAsFailure: false);
+            await ToNeedsHumanAsync(run, context, $"The usage limit of {harness} is still reached after {run.LimitRetries} tries.", RunPhase.AwaitingAnswer, cancellationToken, countsAsFailure: false);
             return true;
         }
 
@@ -167,11 +210,14 @@ public sealed partial class FactoryEngine
         _bus.Publish("limit", $"{run.RunId}: usage limit of {harness} reached, next try at {run.RetryAt:u}.", run.RunId, "warn");
         if (first)
         {
-            await SafeCommentAsync(run, context, $"The usage limit of {harness} is reached. The run waits and tries again every {_config.Factory.UsageLimitWaitMinutes} minutes. You do not need to do anything.", cancellationToken);
+            await SafeCommentAsync(run, context, LimitComment(harness), cancellationToken);
         }
 
         return true;
     }
+
+    private string LimitComment(string? harness) =>
+        $"The usage limit of {harness} is reached. The run waits and tries again every {_config.Factory.UsageLimitWaitMinutes} minutes. You do not need to do anything.";
 
     private async Task ResumeAfterLimitAsync(RunRecord run, ProjectContext context, CancellationToken cancellationToken)
     {
@@ -191,9 +237,7 @@ public sealed partial class FactoryEngine
     {
         if (run.State == FactoryState.Review)
         {
-            // A review has no state worth keeping; the next step starts a fresh one.
-            await CleanupReviewAsync(run, context, cancellationToken);
-            run.ReviewThreadId = null;
+            // The next step starts the reviews that wait.
             run.Phase = RunPhase.Reviewing;
             _store.Save(run);
             return;
@@ -231,6 +275,11 @@ public sealed partial class FactoryEngine
             if (run.AwaitingTurnSince is not null)
             {
                 run.AwaitingTurnSince = now;
+            }
+
+            foreach (var review in run.CurrentReviews.Where(r => r.AwaitingTurnSince is not null))
+            {
+                review.AwaitingTurnSince = now;
             }
 
             _store.Save(run);

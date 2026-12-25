@@ -206,7 +206,7 @@ public sealed partial class FactoryEngineTests
         Assert.Equal(FactoryState.Running, run.State);
         Assert.Equal(RunPhase.Fixing, run.Phase);
         Assert.Equal(1, run.ReviewRound);
-        Assert.Null(run.ReviewThreadId);
+        Assert.Empty(run.CurrentReviews);
         var sent = f.Runner.Sent[^1];
         Assert.Equal("thread-1", sent.ThreadId);
         Assert.Contains("Null input crashes the handler.", sent.Message, StringComparison.Ordinal);
@@ -218,7 +218,7 @@ public sealed partial class FactoryEngineTests
         run = f.SingleRun();
         Assert.Equal(FactoryState.Review, run.State);
         Assert.Equal(2, f.Host.Created.Count);
-        Assert.Equal("thread-3", run.ReviewThreadId);
+        Assert.Equal("thread-3", Assert.Single(run.CurrentReviews).ThreadId);
         Assert.EndsWith("-review-2", f.Runner.Starts[^1].Request.Branch, StringComparison.Ordinal);
     }
 

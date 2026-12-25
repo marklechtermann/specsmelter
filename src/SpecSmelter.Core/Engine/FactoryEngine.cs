@@ -582,11 +582,8 @@ public sealed partial class FactoryEngine
             case FactoryState.Review when run.Verdict is not null:
                 await ApplyVerdictAsync(run, context, run.Verdict, cancellationToken);
                 break;
-            case FactoryState.Review when run.ReviewThreadId is null:
-                await StartReviewAsync(run, context, cancellationToken);
-                break;
             case FactoryState.Review:
-                await WatchReviewAsync(run, context, cancellationToken);
+                await AdvanceReviewsAsync(run, context, cancellationToken);
                 break;
             case FactoryState.Published when pollDue:
                 await CheckPullRequestAsync(run, context, cancellationToken);
@@ -859,7 +856,7 @@ public sealed partial class FactoryEngine
         run.PullRequestUrl = pr.Url;
         run.FeedbackSince ??= _time.GetUtcNow();
         run.Phase = RunPhase.Reviewing;
-        run.ReviewThreadId = null;
+        run.CurrentReviews = [];
         _store.Save(run);
         if (isNew)
         {
@@ -868,118 +865,12 @@ public sealed partial class FactoryEngine
             await SafeCommentAsync(run, context, $"Draft pull request opened: {pr.Url}", cancellationToken);
         }
 
-        await StartReviewAsync(run, context, cancellationToken);
-    }
-
-    private async Task StartReviewAsync(RunRecord run, ProjectContext context, CancellationToken cancellationToken)
-    {
-        var item = await context.Tracker.GetAsync(run.WorkItemId, cancellationToken);
-        var harnessRef = context.Agents.Review;
-        var harness = _config.ResolveHarness(harnessRef.Harness);
-        var number = Math.Max(run.ReviewsStarted, run.ReviewRound) + 1;
-
-        // The review judges against the text that passed the intake check, not against a later edit.
-        var brief = Briefs.Review(run, run.Ticket ?? item, context.Options, _config.Factory, context.BaseRef);
-        var runDirectory = _paths.RunDirectory(run.RunId);
-        await File.WriteAllTextAsync(Path.Combine(runDirectory, $"review-brief-{number}.md"), brief, cancellationToken);
-
-        var handle = await _runner.StartAsync(
-            new RunnerStartRequest
-            {
-                RunId = run.RunId,
-                Role = AgentRole.Review,
-                Title = $"Review {context.Name} {item.CommitReference} round {number}",
-                Prompt = brief,
-                RepositoryPath = context.Options.Repository.LocalPath,
-                StartPoint = run.Branch!,
-                Branch = string.Create(CultureInfo.InvariantCulture, $"{run.Branch}-review-{number}"),
-                WorktreePath = Path.Combine(_paths.WorktreeDirectory, run.RunId, string.Create(CultureInfo.InvariantCulture, $"review-{number}")),
-                HarnessName = harnessRef.Harness,
-                Harness = harness,
-                Model = harnessRef.Model,
-                LogDirectory = runDirectory,
-            },
-            cancellationToken);
-
-        run.ReviewThreadId = handle.Id;
-        run.ReviewThreadLink = handle.Link;
-        run.ReviewWorktreePath = handle.WorktreePath;
-        run.ReviewProcess = handle.Process;
-        run.ReviewsStarted = number;
-        run.ReviewCommit = run.GatedCommit;
-        run.ReviewHarness = harnessRef.Harness;
-        run.ReviewModel = harnessRef.Model ?? harness.DefaultModel;
-        run.Phase = RunPhase.Reviewing;
-        run.AwaitingTurnSince = _time.GetUtcNow();
-        _store.Save(run);
-        _store.AddEvent(run.RunId, "review", $"Review {number} started with {run.ReviewHarness}{ModelSuffix(run.ReviewModel)}.");
-        _bus.Publish("review", $"{run.RunId}: review {number} started with {run.ReviewHarness}.", run.RunId);
-    }
-
-    private async Task WatchReviewAsync(RunRecord run, ProjectContext context, CancellationToken cancellationToken)
-    {
-        var handle = ReviewHandle(run);
-        var status = await _runner.GetStatusAsync(handle, cancellationToken);
-        if (status.WorktreePath is not null && run.ReviewWorktreePath != status.WorktreePath)
-        {
-            run.ReviewWorktreePath = status.WorktreePath;
-        }
-
-        if (status.Link is not null)
-        {
-            run.ReviewThreadLink = status.Link;
-        }
-
-        CountUsage(run, status);
-        switch (status.Activity)
-        {
-            case RunnerActivity.Running:
-                run.AwaitingTurnSince = null;
-                _store.Save(run);
-                return;
-            case RunnerActivity.Unknown:
-                return;
-            case RunnerActivity.WaitingForInput:
-                await ToNeedsHumanAsync(run, context, "The review agent asks: " + (status.LastMessage ?? "(see the thread)"), RunPhase.Finished, cancellationToken);
-                return;
-            case RunnerActivity.Lost:
-                await RestartLostTurnAsync(run, context, status, cancellationToken);
-                return;
-            case RunnerActivity.Failed:
-                if (!WithinTurnGrace(run) && !await WaitForLimitAsync(run, context, status, cancellationToken))
-                {
-                    await ToNeedsHumanAsync(run, context, "The review run failed: " + (status.Error ?? "unknown error"), RunPhase.Finished, cancellationToken);
-                }
-
-                return;
-            default:
-                break;
-        }
-
-        var review = run.ReviewWorktreePath is null ? null : ResultFiles.ReadReviewResult(run.ReviewWorktreePath);
-        if (review is null)
-        {
-            if (!WithinTurnGrace(run) && !await WaitForLimitAsync(run, context, status, cancellationToken))
-            {
-                await ToNeedsHumanAsync(run, context, $"The review run ended without `{ReviewResult.RelativePath}`.", RunPhase.Finished, cancellationToken);
-            }
-
-            return;
-        }
-
-        run.ReviewRound++;
-        NoteTurnEnded(run);
-        run.Reviews.Add(new ReviewNote(run.ReviewsStarted, run.ReviewCommit, review.Verdict, Shorten(review.Summary) ?? "", review.Findings.Select(f => f.ToString()).ToList(), review.NeedsPerson));
-        run.Verdict = review;
-        run.VerdictPosted = false;
-        _store.Save(run);
-        _store.AddEvent(run.RunId, "review", $"Review {run.ReviewsStarted}: {review.Verdict}, {review.Findings.Count} finding(s), {review.BlockingFindings.Count} blocking.");
-        await ApplyVerdictAsync(run, context, review, cancellationToken);
+        await AdvanceReviewsAsync(run, context, cancellationToken);
     }
 
     /// <summary>
-    /// Acts on a verdict that is already in the run record. When the host fails in between, the next
-    /// tick goes on here; the review itself is never paid for or counted twice.
+    /// Acts on the combined verdict of a round that is already in the run record. When the host fails in
+    /// between, the next tick goes on here; the reviews themselves are never paid for or counted twice.
     /// </summary>
     private async Task ApplyVerdictAsync(RunRecord run, ProjectContext context, ReviewResult review, CancellationToken cancellationToken)
     {
@@ -1003,18 +894,18 @@ public sealed partial class FactoryEngine
             await context.GitHost.PublishPullRequestAsync(pr, cancellationToken);
             var again = run.PublishedAt is not null;
             run.PublishedAt ??= _time.GetUtcNow();
-            run.ReviewsToPublish ??= run.Reviews.Count;
-            await CleanupReviewAsync(run, context, cancellationToken);
+            run.ReviewsToPublish ??= run.Reviews.Select(r => r.Number).Distinct().Count();
+            await CleanupReviewsAsync(run, context, cancellationToken);
             run.Verdict = null;
             await MoveAsync(run, context, FactoryState.Published, RunPhase.WaitingForMerge, $"Review approved in round {run.ReviewRound}; pull request {(again ? "updated" : "published")}.",
-                comment: $"Independent review approved. The pull request is {(again ? "updated and " : "")}ready for people: {run.PullRequestUrl}\n\n{WhoMerges(context)}",
+                comment: $"{(run.CurrentReviews.Count > 1 ? $"All independent reviews approved ({Names(run)})." : "Independent review approved.")} The pull request is {(again ? "updated and " : "")}ready for people: {run.PullRequestUrl}\n\n{WhoMerges(context)}",
                 cancellationToken: cancellationToken);
             return;
         }
 
         if (run.ReviewRound >= _config.Factory.ReviewRounds)
         {
-            await CleanupReviewAsync(run, context, cancellationToken);
+            await CleanupReviewsAsync(run, context, cancellationToken);
             run.Verdict = null;
             await ToNeedsHumanAsync(run, context,
                 moved
@@ -1041,9 +932,9 @@ public sealed partial class FactoryEngine
     /// <summary>Forgets a verdict that led back to the implementer. The next move saves the record.</summary>
     private async Task EndReviewAsync(RunRecord run, ProjectContext context, CancellationToken cancellationToken)
     {
-        await CleanupReviewAsync(run, context, cancellationToken);
+        await CleanupReviewsAsync(run, context, cancellationToken);
         run.Verdict = null;
-        run.ReviewThreadId = null;
+        run.CurrentReviews = [];
         run.RepairRound = 0;
     }
 
@@ -1104,33 +995,12 @@ public sealed partial class FactoryEngine
                 await _runner.CleanupAsync(ImplementationHandle(run), context.Options.Repository.LocalPath, cancellationToken);
             }
 
-            await CleanupReviewAsync(run, context, cancellationToken);
+            await CleanupReviewsAsync(run, context, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             _logger.LogWarning(ex, "Cleanup of run {RunId} failed", run.RunId);
         }
-    }
-
-    /// <summary>A review worktree is of no use after the verdict; the findings are in the run record.</summary>
-    private async Task CleanupReviewAsync(RunRecord run, ProjectContext context, CancellationToken cancellationToken)
-    {
-        if (!_config.Factory.CleanupWorktrees || run.ReviewThreadId is null || run.ReviewWorktreePath is null)
-        {
-            return;
-        }
-
-        try
-        {
-            await _runner.CleanupAsync(ReviewHandle(run), context.Options.Repository.LocalPath, cancellationToken);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            _logger.LogWarning(ex, "Removing the review worktree of run {RunId} failed", run.RunId);
-        }
-
-        run.ReviewWorktreePath = null;
-        _store.Save(run);
     }
 
     // ------------------------------------------------------------------ transitions
@@ -1346,14 +1216,13 @@ public sealed partial class FactoryEngine
     private RunnerHandle ImplementationHandle(RunRecord run) =>
         new(run.Runner ?? _runner.Kind, run.ThreadId!, run.WorktreePath, run.ThreadLink, run.AgentProcess);
 
-    private RunnerHandle ReviewHandle(RunRecord run) =>
-        new(run.Runner ?? _runner.Kind, run.ReviewThreadId!, run.ReviewWorktreePath, run.ReviewThreadLink, run.ReviewProcess);
-
     private static PullRequestInfo PullRequestOf(RunRecord run) =>
         new(run.PullRequestId ?? "", run.PullRequestNumber ?? 0, run.PullRequestUrl ?? "", run.Branch ?? "");
 
-    private bool WithinTurnGrace(RunRecord run) =>
-        run.AwaitingTurnSince is { } since && _time.GetUtcNow() - since < TurnGrace;
+    private bool WithinTurnGrace(RunRecord run) => WithinTurnGrace(run.AwaitingTurnSince);
+
+    private bool WithinTurnGrace(DateTimeOffset? awaitingSince) =>
+        awaitingSince is { } since && _time.GetUtcNow() - since < TurnGrace;
 
     private string NewRunId()
     {
@@ -1461,39 +1330,6 @@ public sealed partial class FactoryEngine
         : "A person merges it.";
 
     private static string OneLine(string? text) => TrackerText.Sanitize(text).ReplaceLineEndings(" ");
-
-    private static string ReviewComment(RunRecord run, ReviewResult review)
-    {
-        var b = new StringBuilder();
-        b.AppendLine($"{TrackerText.CommentPrefix} · independent review {run.ReviewsStarted} ({run.ReviewHarness}{ModelSuffix(run.ReviewModel)})");
-        b.AppendLine();
-        b.AppendLine($"**Verdict:** {review.Verdict}" + (run.ReviewCommit is null ? "" : $" for commit `{run.ReviewCommit}`"));
-        if (!string.IsNullOrWhiteSpace(review.Summary))
-        {
-            b.AppendLine();
-            b.AppendLine(TrackerText.Sanitize(review.Summary));
-        }
-
-        if (review.Findings.Count > 0)
-        {
-            b.AppendLine();
-            b.AppendLine("**Findings:**");
-            foreach (var finding in review.Findings)
-            {
-                b.AppendLine($"- {TrackerText.Sanitize(finding.ToString())}");
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(review.NeedsPerson))
-        {
-            b.AppendLine();
-            b.AppendLine($"**A person should look at this before the merge:** {OneLine(review.NeedsPerson)}");
-        }
-
-        b.AppendLine();
-        b.AppendLine("An AI review is decision support, not an approval.");
-        return b.ToString();
-    }
 
     private static string ModelSuffix(string? model) => string.IsNullOrWhiteSpace(model) ? "" : $" / {model}";
 

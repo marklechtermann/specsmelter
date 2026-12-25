@@ -102,7 +102,10 @@ public sealed class FactoryOptions
     /// <summary>Path to the implement skill (for example Matt Pocock's <c>implement</c>), referenced in the brief.</summary>
     public string? ImplementSkill { get; set; } = ".agents/skills/implement/SKILL.md";
 
-    /// <summary>Path to a review skill, referenced in the review brief.</summary>
+    /// <summary>How many review agents work at once for one run. The run needs one run slot, however many reviews it has.</summary>
+    public int MaxParallelReviews { get; set; } = 5;
+
+    /// <summary>Path to a review skill for the general review, referenced in its brief.</summary>
     public string? ReviewSkill { get; set; }
 
     /// <summary>Remove SpecSmelter-created worktrees when a run is done.</summary>
@@ -306,6 +309,9 @@ public sealed class ProjectOptions
     /// <summary>The script gate: deterministic commands run in the worktree before any review.</summary>
     public List<GateOptions> Gates { get; set; } = [];
 
+    /// <summary>Reviews besides the general one. All that match the change must approve it.</summary>
+    public List<ReviewOptions> Reviews { get; set; } = [];
+
     /// <summary>Paths agents must not change unless the ticket asks for it. Prefixes or globs.</summary>
     public List<string> ProtectedPaths { get; set; } =
     [
@@ -344,6 +350,19 @@ public sealed class ProjectOptions
     /// <summary>The place of the project in the machine config.</summary>
     [YamlIgnore]
     public int Position { get; set; }
+}
+
+/// <summary>A review with a special focus, run by an agent of its own.</summary>
+public sealed class ReviewOptions
+{
+    /// <summary>Lower-case letters, digits and '-'. Shown to people and part of branch and file names.</summary>
+    public string Name { get; set; } = "";
+
+    /// <summary>The skill file in the repository. Agents cannot change it.</summary>
+    public string Skill { get; set; } = "";
+
+    /// <summary>Prefixes, file names or globs, like protectedPaths. Empty: the review runs for every change.</summary>
+    public List<string> Paths { get; set; } = [];
 }
 
 /// <summary>

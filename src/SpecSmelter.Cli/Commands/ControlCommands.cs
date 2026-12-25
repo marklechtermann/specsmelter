@@ -201,6 +201,12 @@ public sealed class ShowCommand : AsyncCommand<ShowCommand.Settings>
             grid.AddRow("[grey]Thread[/]", $"[link]{Markup.Escape(run.ThreadLink)}[/]");
         }
 
+        foreach (var review in run.CurrentReviews)
+        {
+            var state = Markup.Escape(ReviewState(review));
+            grid.AddRow("[grey]Review[/]", $"{review.Number} {Markup.Escape(review.Name)}: {state}" + (review.ThreadLink is null ? "" : $" [link]{Markup.Escape(review.ThreadLink)}[/]"));
+        }
+
         if (run.PullRequestUrl is not null)
         {
             grid.AddRow("[grey]Pull request[/]", $"[link]{Markup.Escape(run.PullRequestUrl)}[/]");
@@ -255,6 +261,12 @@ public sealed class ShowCommand : AsyncCommand<ShowCommand.Settings>
 
         return 0;
     }
+
+    private static string ReviewState(ReviewRun review) =>
+        review.Result is { } result ? $"{result.Verdict}, {result.Findings.Count} finding(s)"
+        : review.RetryAt is not null ? "waits for the usage limit"
+        : review.IsAtWork ? "at work"
+        : "waits to start";
 }
 
 public sealed class OpenCommand : AsyncCommand<OpenCommand.Settings>

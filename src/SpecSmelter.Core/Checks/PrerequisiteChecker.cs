@@ -96,6 +96,11 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
             tasks.Add(ProjectAsync(project, config, cancellationToken));
             tasks.Add(AccessAsync(project, config, cancellationToken));
             tasks.Add(IdentityAsync(project, cancellationToken));
+            if (project.Reviews.Count > 0)
+            {
+                tasks.Add(ReviewSkillsAsync(project, cancellationToken));
+            }
+
             if (project.Tracker.Kind == TrackerKinds.GitHub && project.Tracker.GitHub.Board is { Project: > 0 })
             {
                 tasks.Add(BoardAsync(project, cancellationToken));
@@ -385,6 +390,40 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
         }
 
         return new CheckResult(category, name, CheckStatus.Ok, $"{project.Tracker.Kind} -> {project.Repository.Kind} {project.Repository.Name}, clone {path}");
+    }
+
+    /// <summary>A review without its skill stops every run it applies to, after the agent did the work. Public for tests.</summary>
+    public async Task<CheckResult> ReviewSkillsAsync(ProjectOptions project, CancellationToken cancellationToken)
+    {
+        var name = $"{project.Name}: reviews";
+        var path = project.Repository.LocalPath;
+        var baseRef = $"{project.Repository.Remote}/{project.Repository.BaseBranch}";
+        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+        {
+            return new CheckResult("Projects", name, CheckStatus.Skip, "not cloned yet");
+        }
+
+        var git = new Git(processes);
+        var missing = new List<string>();
+        try
+        {
+            foreach (var review in project.Reviews)
+            {
+                if (!await git.HasFileAsync(path, $"refs/remotes/{baseRef}", review.Skill, cancellationToken))
+                {
+                    missing.Add($"{review.Name} ({review.Skill})");
+                }
+            }
+        }
+        catch (GitException ex)
+        {
+            return new CheckResult("Projects", name, CheckStatus.Warn, $"cannot look for the skills on {baseRef}: {ex.Message}");
+        }
+
+        return missing.Count == 0
+            ? new CheckResult("Projects", name, CheckStatus.Ok, string.Join(", ", project.Reviews.Select(r => r.Name)))
+            : new CheckResult("Projects", name, CheckStatus.Fail, $"No skill file on {baseRef} for {string.Join(", ", missing)}. Every run that needs the review would stop.",
+                "Commit the skill to the base branch, or correct 'reviews'. A link does not count; name the real file.");
     }
 
     private static CheckResult CheckPort(FactoryConfig config, bool daemonRunning)

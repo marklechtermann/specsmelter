@@ -93,9 +93,11 @@ public static partial class Briefs
         return b.ToString();
     }
 
-    private static void AppendEarlierReviews(StringBuilder b, RunRecord run)
+    /// <summary>Only what the reviews of the same name said; the others look at something else.</summary>
+    private static void AppendEarlierReviews(StringBuilder b, RunRecord run, string name)
     {
-        if (run.Reviews.Count == 0)
+        var earlier = run.Reviews.Where(r => r.Name == name).ToList();
+        if (earlier.Count == 0)
         {
             return;
         }
@@ -103,13 +105,13 @@ public static partial class Briefs
         b.AppendLine("## Earlier reviews of this change");
         b.AppendLine();
         b.AppendLine("Check each earlier finding: is it fixed? Report it again if it is not. Code that an earlier review accepted gets a new finding only for a `blocker`.");
-        if (run.Reviews[^1].Commit is { } commit)
+        if (earlier[^1].Commit is { } commit)
         {
             b.AppendLine($"What changed since the last review: `git diff {commit}..HEAD`.");
         }
 
         b.AppendLine();
-        foreach (var review in run.Reviews)
+        foreach (var review in earlier)
         {
             b.AppendLine($"Review {review.Number} of commit {review.Commit ?? "(unknown)"}: {Clean(review.Verdict)}");
             foreach (var finding in review.Findings)

@@ -284,10 +284,20 @@ function renderActive(runs, s) {
       st === "published" && mergeNote(r) ? el("div", { class: "run-note", text: mergeNote(r) }) : null,
       el("div", { class: "run-links" },
         r.threadLink ? link(r.threadLink, "agent thread") : null,
-        r.reviewThreadLink ? link(r.reviewThreadLink, "review thread") : null,
+        ...(r.currentReviews || []).filter((v) => v.threadLink).map((v) => link(v.threadLink, reviewLabel(r, v) + " thread")),
         r.pullRequestUrl ? link(r.pullRequestUrl, `PR #${r.pullRequestNumber ?? ""}`) : null,
         r.workItemUrl ? link(r.workItemUrl, "ticket") : null));
   }));
+}
+
+function reviewLabel(r, v) {
+  return r.currentReviews.length > 1 ? v.name : "review";
+}
+
+function reviewState(v) {
+  if (v.result) return v.result.verdict;
+  if (v.retryAt) return "waits for the usage limit, next try " + ago(v.retryAt);
+  return v.threadId ? "at work" : "waits to start";
 }
 
 function renderProjects(s) {
@@ -431,7 +441,6 @@ async function renderDrawer() {
   add("Rounds", `repair ${r.repairRound}, review ${r.reviewRound}, follow-up ${r.pullRequestRound}`);
   add("Script gate", r.gateSummary);
   add("Agent thread", r.threadLink ? link(r.threadLink, r.threadId || r.threadLink) : r.threadId);
-  add("Review thread", r.reviewThreadLink ? link(r.reviewThreadLink, r.reviewThreadId || r.reviewThreadLink) : r.reviewThreadId);
   add("Pull request", r.pullRequestUrl ? link(r.pullRequestUrl, `#${r.pullRequestNumber ?? ""} ${r.pullRequestUrl}`) : null);
   add("Merge", mergeNote(r));
   add("Usage", usageText(r.usage));
@@ -447,8 +456,11 @@ async function renderDrawer() {
     if (items && items.length) parts.push(el("div", {}, el("div", { class: "section-title", text: title }), el("ul", { class: "plain" }, items.map((i) => el("li", {}, i)))));
   };
   list("Acceptance criteria", (r.proofs || []).map((p) => [el("span", { text: p.criterion }), el("div", { class: "sub", text: p.proof || "no proof given" })]));
+  list("Current round of reviews", (r.currentReviews || []).map((v) => [
+    el("strong", { text: v.name + " " }), reviewState(v),
+    v.threadLink ? el("span", {}, " ", link(v.threadLink, "thread")) : null]));
   list("Reviews", (r.reviews || []).map((v) => [
-    el("strong", { text: `${v.number}. ${v.verdict} ` }), v.summary,
+    el("strong", { text: `${v.number}. ${v.name}: ${v.verdict} ` }), v.summary,
     v.findings.map((f) => el("div", { class: "sub", text: f })),
     v.needsPerson ? el("div", { class: "warn", text: "Asks for a person: " + v.needsPerson }) : null]));
   list("Noticed outside the ticket", r.discoveries);

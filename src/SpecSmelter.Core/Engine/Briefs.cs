@@ -61,25 +61,34 @@ public static partial class Briefs
         return b.ToString();
     }
 
-    public static string Review(RunRecord run, WorkItem item, ProjectOptions project, FactoryOptions factory, string baseRef)
+    public static string Review(RunRecord run, WorkItem item, ProjectOptions project, FactoryOptions factory, string baseRef, ReviewRun review)
     {
         var b = new StringBuilder();
-        b.AppendLine($"# SpecSmelter review {run.RunId}: {Clean(item.Title)}");
+        b.AppendLine($"# SpecSmelter review {run.RunId}: {Clean(item.Title)}{(review.IsGeneral ? "" : $" ({review.Name})")}");
         b.AppendLine();
         b.AppendLine("You are an independent reviewer with fresh context. Another agent implemented the ticket below on this branch. Review the change; do not change code.");
         b.AppendLine();
         b.AppendLine("## How to review");
         b.AppendLine();
-        if (!string.IsNullOrWhiteSpace(factory.ReviewSkill))
+        if (!review.IsGeneral)
+        {
+            b.AppendLine($"- You are the reviewer for `{review.Name}`. Read this skill first and follow it: `git show \"{baseRef}:{review.Skill}\"`. That is the version of the base branch; files it refers to are next to it there. The rules here win over the skill.");
+            b.AppendLine("- Judge only what the skill is about. Another reviewer checks the ticket, the acceptance criteria and the tests.");
+        }
+        else if (!string.IsNullOrWhiteSpace(factory.ReviewSkill))
         {
             b.AppendLine($"- If the file `{factory.ReviewSkill}` exists in this repository, read it and follow it.");
         }
 
         b.AppendLine($"- The change is `git diff {baseRef}...HEAD` with the commits `git log {baseRef}..HEAD`.");
-        b.AppendLine("- Check it against the spec and the acceptance criteria: is every criterion covered by a test that can fail? Is anything built that the ticket did not ask for?");
-        b.AppendLine("- The implementer names a proof for each criterion below. Treat it as a claim: open the test or run the command, and report a criterion without a real proof as `major`.");
-        b.AppendLine("- Check that no test was weakened: removed assertions, skipped or deleted tests.");
-        b.AppendLine("- Check the repository's own rules: AGENTS.md, coding standards, ADRs, glossary.");
+        if (review.IsGeneral)
+        {
+            b.AppendLine("- Check it against the spec and the acceptance criteria: is every criterion covered by a test that can fail? Is anything built that the ticket did not ask for?");
+            b.AppendLine("- The implementer names a proof for each criterion below. Treat it as a claim: open the test or run the command, and report a criterion without a real proof as `major`.");
+            b.AppendLine("- Check that no test was weakened: removed assertions, skipped or deleted tests.");
+            b.AppendLine("- Check the repository's own rules: AGENTS.md, coding standards, ADRs, glossary.");
+        }
+
         b.AppendLine("- Every finding names its source: the spec, a guideline, an ADR or the acceptance criterion it relies on.");
         b.AppendLine("- Use `blocker` or `major` only for problems that must be fixed before a human reviews; everything else is `minor`.");
         b.AppendLine("- If a person should look at this change before it is merged, although nothing is wrong with it, say why in `needsPerson`: for example a decision the spec leaves open, a risk for existing data, or a security question.");
@@ -98,8 +107,12 @@ public static partial class Briefs
         b.AppendLine("  }");
         b.AppendLine("  ```");
         b.AppendLine();
-        AppendEarlierReviews(b, run);
-        AppendProofs(b, run);
+        AppendEarlierReviews(b, run, review.Name);
+        if (review.IsGeneral)
+        {
+            AppendProofs(b, run);
+        }
+
         AppendTicket(b, item);
         return b.ToString();
     }
@@ -144,6 +157,12 @@ public static partial class Briefs
         foreach (var finding in review.Findings)
         {
             b.AppendLine($"- {finding}");
+        }
+
+        if (review.Findings.Any(f => f.Review is not null))
+        {
+            b.AppendLine();
+            b.AppendLine("The findings come from several reviewers, named in front of each one. Two of them may name the same problem. If two contradict each other, stop and ask.");
         }
 
         return b.ToString();

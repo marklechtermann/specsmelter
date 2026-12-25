@@ -442,7 +442,7 @@ Do not use `/openspec-apply-change` for work that the factory does. It implement
 The skills above help people. The agents of the factory can follow skills too, whichever way you chose:
 
 - The brief tells the implementing agent to follow `.agents/skills/implement/SKILL.md` if it exists. Put your own skill there, or name another path with `factory.implementSkill` in the machine config. Without one, the rules of the brief are enough.
-- `factory.reviewSkill` does the same for the reviewer. It is empty by default.
+- `factory.reviewSkill` does the same for the general reviewer. It is empty by default. For reviews with a focus of their own, see [Several reviews](#several-reviews).
 - `.agents/`, `.claude/` and `AGENTS.md` are protected paths: agents in the factory do not change the skills or the rules they work under. People update and commit them.
 
 ## How the factory works
@@ -484,13 +484,39 @@ One poll cycle (every 60 seconds by default):
 5. **Questions.** If the agent asks something, or reports that it is blocked, the ticket gets `needs-human` with the question. Answer in the T3 Code thread or as a comment on the ticket; SpecSmelter forwards comments of the people in `authorizedUsers` to the agent. Waiting for an answer does not count against the run timeout.
 6. **Script gate.** When the agent is done, SpecSmelter checks the worktree itself: everything committed, at least one commit, no change to protected paths (CI config, agent config, the gates). Then it runs your gate commands (build, format, tests). Red gates go back to the agent with the log, up to `repairRounds` times.
 7. **Hand over.** SpecSmelter pushes the branch with its own token and opens a draft pull request linked to the ticket (`agent-review`).
-8. **Review.** A second agent with fresh context, ideally a different model family, reviews the diff against the spec and acceptance criteria and writes findings to the pull request. It also checks the proof that the implementer names for every acceptance criterion, and what earlier reviews said. Blocking findings go back to the implementer as a fix round, up to `reviewRounds` times. Small findings are only posted. An approval counts for exactly the reviewed commit.
+8. **Review.** A second agent with fresh context, ideally a different model family, reviews the diff against the spec and acceptance criteria and writes findings to the pull request. It also checks the proof that the implementer names for every acceptance criterion, and what earlier reviews said. Blocking findings go back to the implementer as a fix round, up to `reviewRounds` times. Small findings are only posted. An approval counts for exactly the reviewed commit. A project can add [more reviews](#several-reviews), which run at the same time; then all of them must approve.
 9. **Publish.** After an approving review, the pull request leaves draft (`pr-published`). SpecSmelter keeps an eye on it; see [below](#after-the-pull-request-is-published). Your branch policies and reviewers have the last word on the merge.
 10. **Done.** When the pull request is merged, the run ends and the factory labels are removed. The headless runner deletes its worktrees; T3 Code keeps its threads as the record of the run. A closed pull request goes to `needs-human`.
 
 Agents often notice things outside their ticket. They leave them alone and name them; SpecSmelter posts them as a comment on the ticket, and you decide whether they become a ticket.
 
 Guard rails: a run that exceeds `runTimeoutMinutes` is stopped and goes to `needs-human`. When an agent reaches its usage limit, the run waits and tries again every `usageLimitWaitMinutes`; that is not counted as a failure. When SpecSmelter or the machine restarts during a run, the agent continues in the same worktree. After `failuresBeforePause` failed runs in a row, the project's lane pauses until you resume it (circuit breaker). Setting `ready-for-agent` again on a ticket in `needs-human` or `needs-info` starts a fresh run.
+
+### Several reviews
+
+The general review checks a change against its ticket and spec. A project can add reviews with a focus of their own, for example for its web API or its frontend. Each needs a skill in the repository that says what to look at:
+
+```yaml
+# factory.yaml
+reviews:
+  - name: web-api
+    skill: .agents/skills/web-api-review/SKILL.md
+    paths: [src/Api/]
+  - name: frontend
+    skill: .agents/skills/frontend-review/SKILL.md
+    paths: [src/Web/, '**/*.css']
+  - name: security
+    skill: .agents/skills/security-review/SKILL.md   # no paths: for every change
+```
+
+- **SpecSmelter decides what runs, not an agent.** The general review always runs. A named review runs when the pull request changes, deletes or moves a file that matches its `paths` (prefixes, file names or globs, as in `protectedPaths`).
+- **Each review is an agent of its own**, with fresh context and its own worktree. They run at the same time, at most `factory.maxParallelReviews` for one run (default 5). The run still takes one place of `maxParallelRuns`, so up to `maxParallelRuns` × `maxParallelReviews` review agents can be at work on the machine.
+- **All must approve.** SpecSmelter waits for every review of the round and writes one comment with all verdicts. If one of them has blocking findings, all findings go back to the implementer together, as one of the `reviewRounds`.
+- **After a fix, all matching reviews run again**, also those that had approved: the fix may break what they accepted.
+- **Nothing is skipped silently.** A skill that is missing on the base branch, or a review that ends without a result, sends the ticket to `needs-human`. `specsmelter check` finds missing skills before that.
+- **Agents cannot change what judges them.** The skill files are protected paths, a `SKILL.md` together with its folder, and a reviewer reads the version of the base branch.
+
+Every review costs tokens in every round. Put into `gates` what a script can check: linters, tests, a comparison of the API description. Gates run first, cost nothing and always give the same answer. Add a review for what needs judgement, and give it `paths`, so that it runs only where it helps. All reviews use the agent under `agents.review`.
 
 ### Releasing a spec
 
@@ -663,7 +689,7 @@ projects:
       localPath: ~/git/shop                  # without it, SpecSmelter keeps its own clone
 ```
 
-`factory.yaml` holds the rest, with the same keys as a project entry (`gates`, `authorizedUsers`, `autoMerge`, `agents`, ...) at the top level. A key that the machine config sets wins over the same key in `factory.yaml`; a list replaces the whole list. Owner, name and base branch come from the git remote if no file names them. `enabled`, `repository.localPath`, `repository.url`, `repository.remote` and the API addresses can only be set in the machine config, so a repository cannot send your token to another server. The same goes for owner, name and project if they are not those of the git remote, for example when the tickets live in another repository. An empty key sets nothing. If a project names only a part of an agent, the rest comes from the machine config.
+`factory.yaml` holds the rest, with the same keys as a project entry (`gates`, `reviews`, `authorizedUsers`, `autoMerge`, `agents`, ...) at the top level. A key that the machine config sets wins over the same key in `factory.yaml`; a list replaces the whole list. Owner, name and base branch come from the git remote if no file names them. `enabled`, `repository.localPath`, `repository.url`, `repository.remote` and the API addresses can only be set in the machine config, so a repository cannot send your token to another server. The same goes for owner, name and project if they are not those of the git remote, for example when the tickets live in another repository. An empty key sets nothing. If a project names only a part of an agent, the rest comes from the machine config.
 
 A complete machine config that sets everything itself, with one GitHub and one Azure DevOps project:
 
@@ -679,6 +705,7 @@ factory:
   gateTimeoutMinutes: 20
   repairRounds: 2        # red gate -> back to the agent, at most this often
   reviewRounds: 3        # review with blocking findings -> fix round
+  maxParallelReviews: 5  # review agents at once for one run, if the project names several reviews
   pullRequestRounds: 3   # red CI, feedback or conflict after publishing; 0 = off
   usageLimitWaitMinutes: 30  # an agent at its usage limit: wait this long, then try again
   usageLimitRetries: 20      # after this many tries in a row, ask a person
@@ -929,7 +956,7 @@ The reviewer writes `.specsmelter/review.json`:
   "needsPerson": null, "discoveries": [] }
 ```
 
-`blocker` and `major` findings block; `minor` and `nit` are posted on the pull request only. `criteria` names the proof for each acceptance criterion; it is in the pull request, and the reviewer checks it. `discoveries` are problems outside the ticket. With `needsPerson` the reviewer says why a person should look before the merge; it can only stop an automatic merge, never cause one. `.specsmelter/` is excluded from git in every worktree. If the repository has `.agents/skills/implement/SKILL.md` (or the paths you configure), the brief tells the agent to follow it.
+`blocker` and `major` findings block; `minor` and `nit` are posted on the pull request only. `criteria` names the proof for each acceptance criterion; it is in the pull request, and the reviewer checks it. `discoveries` are problems outside the ticket. With several reviews, each writes its own file in its own worktree. With `needsPerson` the reviewer says why a person should look before the merge; it can only stop an automatic merge, never cause one. `.specsmelter/` is excluded from git in every worktree. If the repository has `.agents/skills/implement/SKILL.md` (or the paths you configure), the brief tells the agent to follow it.
 
 ## Dashboard and API
 
@@ -963,10 +990,10 @@ An agent that writes code and runs it is powerful. SpecSmelter limits what can g
 - **Spec and tickets:** an item of the requirement category (Product Backlog Item, User Story, Issue or Requirement, depending on the process) with work items of `taskType` below it; [Specs and tickets](#specs-and-tickets) describes what they need and how a skill creates them.
 - **Who can merge to the base branch controls the gates.** `factory.yaml` names commands that run on the factory's machine. Protect the base branch, and let the factory work only on repositories whose maintainers you trust with that machine.
 - **Agents do not change their own gates.** Changes to protected paths stop the run before anything is pushed.
-- **Two keys before a person looks:** the script gate and an independent review.
+- **Two keys before a person looks:** the script gate and an independent review, or [several](#several-reviews) if the project asks for them.
 - **Merging needs a person's word.** People merge, or release a change for [automatic merging](#automatic-merging). SpecSmelter merges exactly the tested commit, never approves a pull request and never bypasses a branch rule.
 - **The dashboard binds to loopback.** Actions need the control token; requests must name a loopback host (against DNS rebinding); a strict Content Security Policy applies. On a network bind, other machines get a read-only dashboard.
-- **Budgets:** parallel runs, run timeout, repair, review and follow-up rounds, waits for usage limits, circuit breaker.
+- **Budgets:** parallel runs, parallel reviews, run timeout, repair, review and follow-up rounds, waits for usage limits, circuit breaker.
 
 ## Development
 

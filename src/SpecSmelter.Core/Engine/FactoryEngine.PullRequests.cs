@@ -165,7 +165,7 @@ public sealed partial class FactoryEngine
         run.PullRequestRound = round;
         run.RepairRound = 0;
         run.ReviewRound = 0;
-        run.ReviewThreadId = null;
+        run.CurrentReviews = [];
         run.FeedbackSince = latestFeedback ?? run.FeedbackSince;
         run.PullRequestNote = null;
 

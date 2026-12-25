@@ -47,7 +47,7 @@ public sealed class HeadlessRunner(IProcessRunner processes, IGit git, IReadOnly
             }
         }
 
-        var id = $"{request.RunId}:{request.Role.ToString().ToLowerInvariant()}";
+        var id = $"{request.RunId}:{request.Role.ToString().ToLowerInvariant()}{(request.ReviewName is null ? "" : "-" + request.ReviewName)}";
         var process = Launch(id, request.WorktreePath, request.Prompt, request.Harness, request.Model, request.LogDirectory);
         return new RunnerHandle(Kind, id, request.WorktreePath, null, process);
     }
@@ -136,15 +136,19 @@ public sealed class HeadlessRunner(IProcessRunner processes, IGit git, IReadOnly
         return (command, args, usedPrompt ? null : prompt);
     }
 
-    private static bool IsReview(RunnerHandle handle) => handle.Id.EndsWith(":review", StringComparison.Ordinal);
+    private static bool IsReview(RunnerHandle handle) => RoleOf(handle.Id) is var role && (role == "review" || role.StartsWith("review-", StringComparison.Ordinal));
+
+    /// <summary>"implement", "review", or "review-web-api" for a named review.</summary>
+    private static string RoleOf(string id) => id[(id.LastIndexOf(':') + 1)..];
 
     private string? Launch(string id, string worktree, string prompt, HarnessDefinition harness, string? model, string logDirectory)
     {
         Directory.CreateDirectory(logDirectory);
-        var role = id[(id.LastIndexOf(':') + 1)..];
+        var role = RoleOf(id);
 
-        // The log files are the turn counter, so numbering goes on after a restart.
-        var number = Directory.GetFiles(logDirectory, role + "-*.log").Length + 1;
+        // The log files are the turn counter, so numbering goes on after a restart. "review-web-api-1.log" is none of "review".
+        var number = Directory.GetFiles(logDirectory, role + "-*.log")
+            .Count(file => Path.GetFileNameWithoutExtension(file)[(role.Length + 1)..].All(char.IsAsciiDigit)) + 1;
         var (fileName, args, stdin) = BuildCommand(harness, prompt, model);
         var turn = new Turn($"{id}#{number.ToString(CultureInfo.InvariantCulture)}");
         turn.Start(processes, new ProcessSpec

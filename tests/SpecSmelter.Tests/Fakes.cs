@@ -251,6 +251,11 @@ internal sealed class FakeRunner(string root) : IRunner
 
     public Task<RunnerHandle> StartAsync(RunnerStartRequest request, CancellationToken cancellationToken)
     {
+        if (FailStartOf is not null && request.ReviewName == FailStartOf)
+        {
+            throw new RunnerException("the runner is not available");
+        }
+
         var id = $"thread-{Starts.Count + 1}";
         var worktree = Path.Combine(root, id);
         Directory.CreateDirectory(worktree);
@@ -269,6 +274,9 @@ internal sealed class FakeRunner(string root) : IRunner
         _status[handle.Id] = new RunnerStatus(RunnerActivity.Running, handle.WorktreePath);
         return Task.FromResult(handle);
     }
+
+    /// <summary>The name of a review whose start fails.</summary>
+    public string? FailStartOf { get; set; }
 
     public List<string> Stopped { get; } = [];
 
@@ -319,9 +327,13 @@ internal sealed class FakeRunner(string root) : IRunner
     }
 
     /// <summary>The reviewer ends its turn with a verdict.</summary>
-    public void FinishReview(string verdict, params (string Severity, string Message)[] findings)
+    public void FinishReview(string verdict, params (string Severity, string Message)[] findings) => FinishReview(LastReview, verdict, findings);
+
+    /// <summary>The handle of the newest agent of a named review; null is the general one.</summary>
+    public RunnerHandle ReviewOf(string? name) => Starts.Last(s => s.Request.Role == AgentRole.Review && s.Request.ReviewName == name).Handle;
+
+    public void FinishReview(RunnerHandle handle, string verdict, params (string Severity, string Message)[] findings)
     {
-        var handle = LastReview;
         WriteJson(handle, ReviewResult.RelativePath, new
         {
             verdict,
@@ -379,6 +391,11 @@ internal sealed class FakeGit : IGit
     public Task<IReadOnlyList<string>> ChangedFilesAsync(string worktree, string baseRef, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<string>>(Changed);
 
     public Task<IReadOnlyList<string>> UncommittedFilesAsync(string worktree, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<string>>(Uncommitted);
+
+    /// <summary>Paths that are no file on the base branch.</summary>
+    public HashSet<string> MissingFiles { get; } = [];
+
+    public Task<bool> HasFileAsync(string repository, string revision, string path, CancellationToken cancellationToken) => Task.FromResult(!MissingFiles.Contains(path));
 
     public Task<int> CommitsAheadAsync(string worktree, string baseRef, CancellationToken cancellationToken) => Task.FromResult(CommitsAhead);
 
@@ -564,6 +581,9 @@ internal sealed class Factory : IDisposable
         Tracker.Children["10"] = [.. tickets.Select(id => new ChildItem(id, $"Step {id}", IsDone: false))];
         Tracker.SetReady("10", Time.Now);
     }
+
+    /// <summary>A new engine that knows only what is in the store.</summary>
+    public FactoryEngine Restarted() => new(Config, Paths, Store, Runner, Gate, Git, Bus, NullLogger.Instance, Time, [Context]);
 
     public Task TickAsync() => Engine.TickAsync(Ct);
 

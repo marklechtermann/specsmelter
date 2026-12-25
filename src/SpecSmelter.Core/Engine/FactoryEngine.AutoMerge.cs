@@ -79,7 +79,7 @@ public sealed partial class FactoryEngine
         var changeId = await _git.ChangeIdAsync(worktree, context.BaseRef, cancellationToken);
         if (!shadow && run.GatedCommit == head && run.ReviewedChangeId is not null && run.ReviewedChangeId != changeId)
         {
-            run.ReviewThreadId = null;
+            run.CurrentReviews = [];
             run.ReviewRound = 0;
             await MoveAsync(run, context, FactoryState.Review, RunPhase.Reviewing, "The change looks different from the reviewed one, for example on top of the current base branch; it is reviewed again.", cancellationToken: cancellationToken);
             return;

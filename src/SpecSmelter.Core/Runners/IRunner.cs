@@ -43,6 +43,9 @@ public sealed record RunnerStartRequest
 
     public required AgentRole Role { get; init; }
 
+    /// <summary>Tells the reviews of one run apart; null for the implementer and the general review.</summary>
+    public string? ReviewName { get; init; }
+
     public required string Title { get; init; }
 
     public required string Prompt { get; init; }

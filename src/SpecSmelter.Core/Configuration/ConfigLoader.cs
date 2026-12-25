@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text.RegularExpressions;
+using SpecSmelter.Core.Domain;
 using YamlDotNet.Core;
 using YamlDotNet.RepresentationModel;
 using YamlDotNet.Serialization;
@@ -230,11 +231,27 @@ public static partial class ConfigLoader
             project.AutoMerge ??= new AutoMergeOptions();
             project.AutoMerge.SensitivePaths ??= [];
             project.AutoMerge.TestPaths ??= [];
+            project.Reviews = [.. (project.Reviews ?? []).Select(r => r ?? new ReviewOptions())];
+            foreach (var review in project.Reviews)
+            {
+                review.Paths = [.. (review.Paths ?? []).Where(p => !string.IsNullOrWhiteSpace(p))];
+            }
 
             // The settings that hold the gates are always protected, whatever the list says.
             if (!project.ProtectedPaths.Contains(ProjectFile.FileName, StringComparer.OrdinalIgnoreCase))
             {
                 project.ProtectedPaths.Add(ProjectFile.FileName);
+            }
+
+            // So are the skills of the reviews: an agent does not change what judges it. A SKILL.md
+            // speaks for its folder, which holds the files it refers to.
+            foreach (var skill in project.Reviews.Select(r => r.Skill).Where(s => !string.IsNullOrWhiteSpace(s))
+                .Select(s => s.EndsWith("/SKILL.md", StringComparison.OrdinalIgnoreCase) ? s[..^"SKILL.md".Length] : s))
+            {
+                if (!project.ProtectedPaths.Contains(skill, StringComparer.OrdinalIgnoreCase))
+                {
+                    project.ProtectedPaths.Add(skill);
+                }
             }
 
             if (!string.IsNullOrWhiteSpace(project.Repository.Url))
@@ -308,6 +325,11 @@ public static partial class ConfigLoader
         if (config.Factory.MaxParallelRuns < 1)
         {
             problems.Add("factory.maxParallelRuns must be at least 1.");
+        }
+
+        if (config.Factory.MaxParallelReviews < 1)
+        {
+            problems.Add("factory.maxParallelReviews must be at least 1.");
         }
 
         if (config.Runner.Kind is not (RunnerKinds.T3 or RunnerKinds.Headless))
@@ -427,6 +449,7 @@ public static partial class ConfigLoader
         }
 
         CheckAutoMerge(p, where, problems);
+        CheckReviews(p, where, problems);
 
         for (var g = 0; g < p.Gates.Count; g++)
         {
@@ -469,6 +492,41 @@ public static partial class ConfigLoader
         }
     }
 
+    private static void CheckReviews(ProjectOptions project, string where, List<string> problems)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < project.Reviews.Count; i++)
+        {
+            var review = project.Reviews[i];
+            var entry = $"{where}: reviews[{i}]";
+            if (string.IsNullOrWhiteSpace(review.Name))
+            {
+                problems.Add($"{entry}: name is required.");
+            }
+            else if (!ReviewNameRegex().IsMatch(review.Name))
+            {
+                problems.Add($"{entry}: name '{review.Name}' may only contain lower-case letters, digits and '-', and at most 40 of them.");
+            }
+            else if (review.Name == ReviewRun.General)
+            {
+                problems.Add($"{entry}: the name '{ReviewRun.General}' belongs to the review that always runs. Choose another one.");
+            }
+            else if (!names.Add(review.Name))
+            {
+                problems.Add($"{entry}: the name '{review.Name}' is used twice.");
+            }
+
+            if (string.IsNullOrWhiteSpace(review.Skill))
+            {
+                problems.Add($"{entry}: skill is required (the path of a skill file in the repository).");
+            }
+            else if (!SkillPathRegex().IsMatch(review.Skill) || review.Skill.Split('/').Any(part => part is "" or "." or ".."))
+            {
+                problems.Add($"{entry}: skill '{review.Skill}' must be the path of a file inside the repository, such as .agents/skills/web-api-review/SKILL.md.");
+            }
+        }
+    }
+
     private static void CheckAgent(FactoryConfig config, AgentRef? agent, string where, List<string> problems)
     {
         if (agent is null || string.IsNullOrWhiteSpace(agent.Harness))
@@ -493,6 +551,13 @@ public static partial class ConfigLoader
 
     [GeneratedRegex("^[A-Za-z0-9._-]+$")]
     private static partial Regex ProjectNameRegex();
+
+    [GeneratedRegex(@"^[a-z0-9-]{1,40}\z")]
+    private static partial Regex ReviewNameRegex();
+
+    /// <summary>A plain path: it goes into briefs, and as a protected path it must mean exactly this file.</summary>
+    [GeneratedRegex(@"^[A-Za-z0-9._@+ /-]+\z")]
+    private static partial Regex SkillPathRegex();
 
     [GeneratedRegex("^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")]
     private static partial Regex GitHubShortRegex();

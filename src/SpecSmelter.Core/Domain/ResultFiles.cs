@@ -76,6 +76,49 @@ public sealed class ReviewResult
         BlockingFindings.Count == 0
         && (Is("approve") || (Is("changes") && Findings.Count > 0));
 
+    /// <summary>
+    /// The verdict of a round: approved only when every review approves. Plain code, no judgement; two
+    /// reviews may name the same problem.
+    /// </summary>
+    public static ReviewResult Combine(IReadOnlyList<(string Name, ReviewResult Result)> reviews)
+    {
+        var several = reviews.Count > 1;
+        var findings = new List<ReviewFinding>();
+        foreach (var (name, result) in reviews)
+        {
+            findings.AddRange(result.Findings.Select(f => new ReviewFinding
+            {
+                Severity = f.Severity,
+                File = f.File,
+                Line = f.Line,
+                Message = f.Message,
+                Source = f.Source,
+                Review = several ? name : null,
+            }));
+
+            // Otherwise the small remarks of another review would turn this refusal into an approval.
+            if (!result.Approves && result.BlockingFindings.Count == 0)
+            {
+                findings.Add(new ReviewFinding
+                {
+                    Severity = "major",
+                    Message = $"The verdict is \"{result.Verdict}\", but no finding explains it. {result.Summary}".TrimEnd(),
+                    Review = several ? name : null,
+                });
+            }
+        }
+
+        var persons = reviews.Where(r => !string.IsNullOrWhiteSpace(r.Result.NeedsPerson)).Select(r => several ? $"{r.Name}: {r.Result.NeedsPerson}" : r.Result.NeedsPerson).ToList();
+        return new ReviewResult
+        {
+            Verdict = reviews.Count > 0 && reviews.All(r => r.Result.Approves) ? "approve" : "changes",
+            Summary = string.Join("\n\n", reviews.Select(r => several ? $"{r.Name}: {r.Result.Summary}" : r.Result.Summary)),
+            Findings = findings,
+            NeedsPerson = persons.Count == 0 ? null : string.Join(" ", persons),
+            Discoveries = [.. reviews.SelectMany(r => r.Result.Discoveries)],
+        };
+    }
+
     private bool Is(string verdict) => string.Equals(Verdict?.Trim(), verdict, StringComparison.OrdinalIgnoreCase);
 }
 
@@ -99,11 +142,15 @@ public sealed class ReviewFinding
     /// <summary>What the finding relies on: the spec, a guideline, an ADR.</summary>
     public string? Source { get; set; }
 
+    /// <summary>The review it comes from, when a round has more than one. SpecSmelter sets it, not the agent.</summary>
+    public string? Review { get; set; }
+
     public override string ToString()
     {
+        var review = string.IsNullOrWhiteSpace(Review) ? "" : $" {Review}:";
         var location = File is null ? "" : Line is null ? $" `{File}`" : $" `{File}:{Line}`";
         var source = string.IsNullOrWhiteSpace(Source) ? "" : $" (source: {Source})";
-        return $"[{Severity}]{location} {Message}{source}";
+        return $"[{Severity}]{review}{location} {Message}{source}";
     }
 }
 

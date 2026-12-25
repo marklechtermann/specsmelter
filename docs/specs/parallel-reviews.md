@@ -1,10 +1,10 @@
 # Spec: Several independent reviews per pull request
 
-Status: proposed, not implemented.
+Status: implemented. The README describes the feature under "Several reviews".
 
 ## Problem
 
-SpecSmelter starts one independent review per round. A project that wants a second look with a special focus, for example at its web API or its frontend, has one way today: `factory.reviewSkill` names a skill that tells the review agent to start subagents. That has three gaps:
+SpecSmelter started one independent review per round. A project that wants a second look with a special focus, for example at its web API or its frontend, had one way: `factory.reviewSkill` names a skill that tells the review agent to start subagents. That has three gaps:
 
 - A language model decides which reviews run. SpecSmelter cannot tell whether one was left out.
 - The setting is in the machine config, so a laptop and a server can review the same repository differently.
@@ -49,9 +49,9 @@ What a script can check (build, tests, linters, breaking changes of an API descr
 - `name` and `skill` are required. `name` uses lower-case letters, digits and `-`, is unique within the project and is not `general`.
 - `skill` is a relative path of a file inside the repository.
 - `paths` uses the same rules as `protectedPaths`: prefixes, file names or globs. Without `paths` the review runs for every change.
-- Every skill file named in `reviews` is a protected path, whatever `protectedPaths` says, just like `factory.yaml` itself. An agent cannot change the review that judges it.
+- Every skill file named in `reviews` is a protected path, whatever `protectedPaths` says, just like `factory.yaml` itself. A `SKILL.md` stands for its whole folder, which holds the files it refers to. An agent cannot change the review that judges it.
 - `factory.reviewSkill` keeps its meaning and applies to the `general` review only.
-- `factory.maxParallelReviews` in the machine config limits the review agents that run at once for one run. The default is 3. The run keeps one run slot, however many reviews it has. The upper limit of review agents on a machine is therefore `maxParallelRuns` times `maxParallelReviews`.
+- `factory.maxParallelReviews` in the machine config limits the review agents that run at once for one run. The default is 5. The run keeps one run slot, however many reviews it has. The upper limit of review agents on a machine is therefore `maxParallelRuns` times `maxParallelReviews`.
 
 ### Which reviews run
 
@@ -66,7 +66,7 @@ What a script can check (build, tests, linters, breaking changes of an API descr
 - Findings are put together without a judgement by a model. Two reviews may report the same problem; it is then listed twice, each with the name of its review.
 - A round counts once against `reviewRounds` and once in the statistics, however many reviews it has.
 - A review that ends without a readable result is never an approval. The run goes to `needs-human`, and the reason names the review.
-- A skill file that is missing on the base branch stops the run in the same way, before any review of the round starts.
+- The reviewer reads the skill as it is on the base branch. A skill file that is missing there stops the run in the same way, before any review of the round starts.
 - `needsPerson` from any review stops an automatic merge, as today.
 
 ### Brief
@@ -77,6 +77,7 @@ What a script can check (build, tests, linters, breaking changes of an API descr
 ### State
 
 - Each review of a round has its own entry in the run record: name, skill, agent, thread, worktree, process, result, and its state for usage limits and lost processes. Nothing about it is kept only in memory.
+- While one review waits for a usage limit, no other starts, because all use the same agent.
 - The state machine and the signals do not change. The ticket is in `agent-review` while any review of the round is open.
 
 ### Principles
@@ -123,7 +124,7 @@ The settings are read, merged and validated. They have no effect on runs yet.
 - An invalid, missing, reserved or repeated name is reported as a mistake that names the project and the entry.
 - A missing `skill`, an absolute path and a path that leads out of the repository are reported as mistakes.
 - Every skill file named in `reviews` is a protected path, also when the project sets its own `protectedPaths`.
-- `factory.maxParallelReviews` is read from the machine config, is 3 by default and must be at least 1.
+- `factory.maxParallelReviews` is read from the machine config, is 5 by default and must be at least 1.
 - `specsmelter check` reports a skill file that does not exist on the base branch.
 
 ### 3. Run all matching reviews and combine their verdicts

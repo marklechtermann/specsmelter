@@ -44,6 +44,14 @@ public static partial class SetupFiles
         }
 
         b.AppendLine();
+        b.AppendLine("# Reviews with a special focus, besides the general one against ticket and spec. Each runs as its");
+        b.AppendLine("# own agent, all at the same time, and all must approve. Without paths a review runs for every change.");
+        b.AppendLine("# The skill files must be on the base branch. Every review costs tokens in every round.");
+        b.AppendLine("# reviews:");
+        b.AppendLine("#   - name: web-api");
+        b.AppendLine("#     skill: .agents/skills/web-api-review/SKILL.md");
+        b.AppendLine("#     paths: [src/Api/]");
+        b.AppendLine();
         b.AppendLine("# Merging without a person. off: people merge. shadow: SpecSmelter only reports what it would");
         b.AppendLine("# do. on: it merges when a person set the auto-merge signal and every rule passes.");
         b.AppendLine("autoMerge:");
