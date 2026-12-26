@@ -18,6 +18,9 @@ server:
   # Keep 127.0.0.1 unless the port is protected otherwise (SSH tunnel, VPN).
   bind: 127.0.0.1
   port: 7878
+  # The host name or IP address under which people reach this machine. Links to the dashboard
+  # and to T3 Code use it, also those on tickets.
+  # publicHost: factory.example.com   # default: localhost
 
 logging:
   # info:  polls, runs, and everything SpecSmelter changes
@@ -62,6 +65,7 @@ runner:
   kind: t3
   t3:
     executable: t3
+    # port: 3773                 # where the web page of T3 Code listens, for links
     autoAddProjects: true
 
 # Who implements and who reviews. With the T3 runner, set a model: T3 Code takes the

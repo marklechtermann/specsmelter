@@ -58,6 +58,13 @@ public sealed class ServerOptions
     public string Bind { get; set; } = "127.0.0.1";
 
     public int Port { get; set; } = 7878;
+
+    /// <summary>The host name or IP address under which people reach this machine. All links to SpecSmelter and T3 Code use it.</summary>
+    public string PublicHost { get; set; } = "localhost";
+
+    /// <summary>The address of a service on this machine as people reach it, for example <c>http://localhost:7878</c>.</summary>
+    public string PublicUrl(int port) =>
+        string.Create(System.Globalization.CultureInfo.InvariantCulture, $"http://{(PublicHost.Contains(':', StringComparison.Ordinal) ? $"[{PublicHost.Trim('[', ']')}]" : PublicHost)}:{port}");
 }
 
 public sealed class LoggingOptions
@@ -186,6 +193,9 @@ public sealed class T3Options
 
     /// <summary>Optional T3 Code data directory (<c>--base-dir</c>).</summary>
     public string? BaseDir { get; set; }
+
+    /// <summary>The port of the T3 Code web page on <see cref="ServerOptions.PublicHost"/>, for links.</summary>
+    public int Port { get; set; } = 3773;
 
     /// <summary>Register a project's local path in T3 Code if it is not a T3 project yet.</summary>
     public bool AutoAddProjects { get; set; } = true;

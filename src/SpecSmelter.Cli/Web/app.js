@@ -76,6 +76,12 @@ function link(url, text) {
   return el("a", { href, target: "_blank", rel: "noopener noreferrer", onclick: (e) => e.stopPropagation(), text });
 }
 
+// Threads open through this page, which signs the browser in to T3 Code. Older runs still hold a link to T3's hosted app.
+function threadLink(url, text) {
+  const thread = /\/threads\/[^/?#]+\/[^/?#]+$/.exec(url);
+  return link(thread ? "/t3" + thread[0] : "/t3", text);
+}
+
 function ago(iso) {
   if (!iso) return "never";
   const seconds = (Date.now() - new Date(iso).getTime()) / 1000;
@@ -206,6 +212,7 @@ function renderHeader(s) {
   else { pill.className = "pill pill-running"; pill.textContent = "running"; }
 
   $("meta").textContent = `v${s.version} · pid ${s.pid} · ${s.host} · ${s.projects.length} project(s)`;
+  $("btn-t3").hidden = s.runner !== "t3";
   $("btn-pause").textContent = s.paused ? "Resume" : "Pause";
   $("btn-pause").title = s.paused ? "Take new tickets again" : "Stop taking new tickets";
   $("sig-approved").textContent = s.signals.specApproved;
@@ -276,7 +283,7 @@ function renderAttention(runs) {
         el("div", { class: "run-links" },
           r.workItemUrl ? link(r.workItemUrl, "ticket") : null,
           r.pullRequestUrl ? link(r.pullRequestUrl, `PR #${r.pullRequestNumber ?? ""}`) : null,
-          r.threadLink ? link(r.threadLink, "agent thread") : null)),
+          r.threadLink ? threadLink(r.threadLink, "agent thread") : null)),
       el("div", { class: "attention-since", text: ago(r.waitingSince || r.updatedAt) }))));
 }
 
@@ -311,8 +318,8 @@ function renderActive(runs, s) {
       !progress && phase === "waitingforlimit" && r.retryAt ? el("div", { class: "run-note", text: "Next try " + ago(r.retryAt) }) : null,
       !progress && st === "published" && mergeNote(r) ? el("div", { class: "run-note", text: mergeNote(r) }) : null,
       el("div", { class: "run-links" },
-        r.threadLink ? link(r.threadLink, "agent thread") : null,
-        ...(r.currentReviews || []).filter((v) => v.threadLink).map((v) => link(v.threadLink, reviewLabel(r, v) + " thread")),
+        r.threadLink ? threadLink(r.threadLink, "agent thread") : null,
+        ...(r.currentReviews || []).filter((v) => v.threadLink).map((v) => threadLink(v.threadLink, reviewLabel(r, v) + " thread")),
         r.pullRequestUrl ? link(r.pullRequestUrl, `PR #${r.pullRequestNumber ?? ""}`) : null,
         r.workItemUrl ? link(r.workItemUrl, "ticket") : null));
   }));
@@ -478,7 +485,7 @@ async function renderDrawer() {
   add("Reviewer", [r.reviewHarness, r.reviewModel].filter(Boolean).join(" "));
   add("Rounds", `repair ${r.repairRound}, review ${r.reviewRound}, follow-up ${r.pullRequestRound}`);
   add("Script gate", r.gateSummary);
-  add("Agent thread", r.threadLink ? link(r.threadLink, r.threadId || r.threadLink) : r.threadId);
+  add("Agent thread", r.threadLink ? threadLink(r.threadLink, r.threadId || r.threadLink) : r.threadId);
   add("Pull request", r.pullRequestUrl ? link(r.pullRequestUrl, `#${r.pullRequestNumber ?? ""} ${r.pullRequestUrl}`) : null);
   add("Merge", mergeNote(r));
   add("Usage", usageText(r.usage));
@@ -496,7 +503,7 @@ async function renderDrawer() {
   list("Acceptance criteria", (r.proofs || []).map((p) => [el("span", { text: p.criterion }), el("div", { class: "sub", text: p.proof || "no proof given" })]));
   list("Current round of reviews", (r.currentReviews || []).map((v) => [
     el("strong", { text: v.name + " " }), reviewState(v),
-    v.threadLink ? el("span", {}, " ", link(v.threadLink, "thread")) : null]));
+    v.threadLink ? el("span", {}, " ", threadLink(v.threadLink, "thread")) : null]));
   list("Reviews", (r.reviews || []).map((v) => [
     el("strong", { text: `${v.number}. ${v.name}: ${v.verdict} ` }), v.summary,
     v.findings.map((f) => el("div", { class: "sub", text: f })),

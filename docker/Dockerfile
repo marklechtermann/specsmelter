@@ -41,7 +41,6 @@ RUN ln -s /opt/specsmelter/specsmelter /usr/local/bin/specsmelter
 
 COPY docker/config.yaml /opt/testenv/config.yaml
 COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/testenv
-COPY --chmod=755 docker/t3-link.sh /usr/local/bin/t3-link
 
 # The user has the id of the person testing, because the login of Claude Code is mounted from
 # their home folder and only they may read it. The base image already has a user 1000.

@@ -7,6 +7,8 @@ server:
   # the dashboard would be read-only.
   bind: 127.0.0.1
   port: 7878
+  # All links to SpecSmelter and T3 Code use this name.
+  publicHost: localhost
 
 factory:
   pollIntervalSeconds: 30
@@ -15,6 +17,9 @@ factory:
 
 runner:
   kind: t3
+  t3:
+    # The container puts T3_PORT here when it copies this file.
+    port: 3773
 
 agents:
   implement:

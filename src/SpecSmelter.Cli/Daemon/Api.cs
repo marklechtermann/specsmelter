@@ -7,24 +7,30 @@ using SpecSmelter.Core.Checks;
 using SpecSmelter.Core.Configuration;
 using SpecSmelter.Core.Engine;
 using SpecSmelter.Core.Infrastructure;
+using SpecSmelter.Core.Runners;
 using SpecSmelter.Core.Storage;
 
 namespace SpecSmelter.Cli.Daemon;
 
 /// <summary>Runtime facts of the daemon process that the API needs.</summary>
-public sealed class DaemonState(string token, string bind)
+public sealed class DaemonState(string token, string bind, string publicHost, T3CodeRunner? t3)
 {
     public string Token { get; } = token;
 
     public string Bind { get; } = bind;
+
+    public string PublicHost { get; } = publicHost.Trim('[', ']');
+
+    /// <summary>Null when the agents do not run in T3 Code.</summary>
+    public T3CodeRunner? T3 { get; } = t3;
 
     public bool IsLoopbackOnly => Bind is "127.0.0.1" or "localhost" or "::1";
 }
 
 /// <summary>
 /// The HTTP API and the dashboard. Reads are open on the bound interface; every action needs the
-/// control token from <c>daemon.json</c>. On a loopback bind, requests must name a loopback host,
-/// which blocks DNS rebinding from web pages.
+/// control token from <c>daemon.json</c>. On a loopback bind, requests must name a loopback host or
+/// <c>server.publicHost</c>, which blocks DNS rebinding from web pages.
 /// </summary>
 public static class Api
 {
@@ -48,7 +54,7 @@ public static class Api
         app.Use(async (context, next) =>
         {
             var state = context.RequestServices.GetRequiredService<DaemonState>();
-            if (state.IsLoopbackOnly && !IsLoopbackHost(context.Request.Host.Host))
+            if (state.IsLoopbackOnly && !IsLoopbackHost(context.Request.Host.Host) && !IsPublicHost(context, state))
             {
                 context.Response.StatusCode = (int)HttpStatusCode.Forbidden;
                 await context.Response.WriteAsync("Host not allowed.");
@@ -72,7 +78,8 @@ public static class Api
         api.MapGet("/session", (HttpContext context, DaemonState state) =>
         {
             var remote = context.Connection.RemoteIpAddress;
-            var local = remote is null || IPAddress.IsLoopback(remote);
+            // Who came in through a proxy on this machine by its public name is not on this machine.
+            var local = (remote is null || IPAddress.IsLoopback(remote)) && IsLoopbackHost(context.Request.Host.Host);
             return Results.Json(new { token = local ? state.Token : null, readOnly = !local });
         });
 
@@ -227,10 +234,43 @@ public static class Api
             return new ActionDto(true, "SpecSmelter is shutting down.");
         });
 
+        // Every click gets a new token, so a browser lands in T3 Code signed in.
+        app.MapGet(T3CodeRunner.SignInPath, (HttpContext context, DaemonState state, CancellationToken ct) => SignInToT3Async(context, state, "/", ct));
+        app.MapGet(T3CodeRunner.SignInPath + "/threads/{environment}/{thread}", (string environment, string thread, HttpContext context, DaemonState state, CancellationToken ct) =>
+            SignInToT3Async(context, state, $"/threads/{Uri.EscapeDataString(environment)}/{Uri.EscapeDataString(thread)}", ct));
+
         // Dashboard
         app.MapGet("/", () => Embedded("index.html"));
         app.MapGet("/{file}", (string file) => Embedded(file));
     }
+
+    private static async Task<IResult> SignInToT3Async(HttpContext context, DaemonState state, string path, CancellationToken cancellationToken)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        if (state.T3 is null)
+        {
+            return Results.Text("The agents of this factory do not run in T3 Code (runner.kind in the config).", statusCode: (int)HttpStatusCode.NotFound);
+        }
+
+        // Only a page that a person opens gets a token, not an image or a script of another page.
+        var destination = context.Request.Headers["Sec-Fetch-Dest"].ToString();
+        if (destination is not ("" or "document"))
+        {
+            return Results.Text("Open this address as a page.", statusCode: (int)HttpStatusCode.Forbidden);
+        }
+
+        try
+        {
+            return Results.Redirect(await state.T3.SignInLinkAsync(path, cancellationToken));
+        }
+        catch (Exception ex) when (ex is RunnerException or System.ComponentModel.Win32Exception or IOException)
+        {
+            return Results.Text($"T3 Code gave no link to sign in. Is it running on the factory's machine?\n\n{ex.Message}", statusCode: (int)HttpStatusCode.BadGateway);
+        }
+    }
+
+    private static bool IsPublicHost(HttpContext context, DaemonState state) =>
+        string.Equals(context.Request.Host.Host.Trim('[', ']'), state.PublicHost, StringComparison.OrdinalIgnoreCase);
 
     private static bool IsLoopbackHost(string host) =>
         host is "localhost" or "127.0.0.1" or "[::1]" or "::1" || host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase);

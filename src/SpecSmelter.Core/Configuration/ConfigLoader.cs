@@ -326,6 +326,16 @@ public static partial class ConfigLoader
             problems.Add($"server.port {config.Server.Port} is not a valid port.");
         }
 
+        if (config.Runner.T3.Port is < 1 or > 65535)
+        {
+            problems.Add($"runner.t3.port {config.Runner.T3.Port} is not a valid port.");
+        }
+
+        if (Uri.CheckHostName(config.Server.PublicHost.Trim('[', ']')) == UriHostNameType.Unknown)
+        {
+            problems.Add($"server.publicHost '{config.Server.PublicHost}' is not a host name or IP address. Leave out 'http://' and the port.");
+        }
+
         if (!LoggingOptions.IsKnown(config.Logging.Level))
         {
             problems.Add($"logging.level '{config.Logging.Level}' is unknown; use debug, info or warn.");

@@ -510,6 +510,57 @@ public sealed class RunnerTests
     public void T3_thread_id_is_read_from_several_shapes(string output, string? expected) =>
         Assert.Equal(expected, T3CodeRunner.ParseThreadId(output));
 
+    [Theory]
+    [InlineData("localhost", "https://app.t3.codes/threads/ed1fd4f1-70db/mcp%3A25c5062e", "http://localhost:7878/t3/threads/ed1fd4f1-70db/mcp%3A25c5062e")]
+    [InlineData("10.0.0.5", "https://app.t3.codes/threads/e/t?x=1#y", "http://10.0.0.5:7878/t3/threads/e/t")]
+    [InlineData("fd00::1", "https://t3.example/something/else", "http://[fd00::1]:7878/t3")]
+    [InlineData("localhost", null, null)]
+    public void T3_threads_are_linked_on_this_machine(string host, string? link, string? expected) =>
+        Assert.Equal(expected, new T3CodeRunner(new T3Options(), ProcessRunner.Instance, new ServerOptions { PublicHost = host }).LocalLink(link));
+
+    [Fact]
+    public async Task T3_sign_in_links_carry_a_new_token_and_errors_never_do()
+    {
+        var processes = new Answering(new ProcessResult(0, """{"id":"1","credential":"AB+12","pairUrl":"x"}""", "", false, TimeSpan.Zero));
+        var runner = new T3CodeRunner(new T3Options { Port = 4000, BaseDir = "/data/t3" }, processes, new ServerOptions { PublicHost = "factory.example.com" });
+        Assert.Equal("http://factory.example.com:4000/threads/e/t#token=AB%2B12", await runner.SignInLinkAsync("/threads/e/t", Factory.Ct));
+        Assert.Equal(["auth", "pairing", "create", "--ttl", "2m", "--label", "SpecSmelter", "--json", "--base-dir", "/data/t3"], processes.Arguments);
+
+        processes.Result = new ProcessResult(0, """{"token":"s3cret"}""", "", false, TimeSpan.Zero);
+        Assert.DoesNotContain("s3cret", (await Assert.ThrowsAsync<RunnerException>(() => runner.SignInLinkAsync("/", Factory.Ct))).Message, StringComparison.Ordinal);
+        processes.Result = new ProcessResult(1, "s3cret", "not running", false, TimeSpan.Zero);
+        var error = await Assert.ThrowsAsync<RunnerException>(() => runner.SignInLinkAsync("/", Factory.Ct));
+        Assert.Contains("not running", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("s3cret", error.Message, StringComparison.Ordinal);
+    }
+
+    private sealed class Answering(ProcessResult result) : IProcessRunner
+    {
+        public ProcessResult Result { get; set; } = result;
+
+        public IReadOnlyList<string> Arguments { get; private set; } = [];
+
+        public Task<ProcessResult> RunAsync(ProcessSpec spec, CancellationToken cancellationToken = default)
+        {
+            Arguments = spec.Arguments;
+            return Task.FromResult(Result);
+        }
+    }
+
+    [Theory]
+    [InlineData("factory.example.com", true)]
+    [InlineData("192.168.1.20", true)]
+    [InlineData("[fd00::1]", true)]
+    [InlineData("http://factory", false)]
+    [InlineData("factory:7878", false)]
+    [InlineData("", false)]
+    public void The_public_host_is_a_name_or_an_address(string host, bool valid)
+    {
+        var config = new FactoryConfig();
+        config.Server.PublicHost = host;
+        Assert.Equal(!valid, ConfigLoader.Validate(config).Any(p => p.Contains("server.publicHost", StringComparison.Ordinal)));
+    }
+
     [Fact]
     public void T3_running_thread()
     {

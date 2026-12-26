@@ -115,6 +115,7 @@ h3 { margin: 0; font-size: 17px; }
   padding: 6px 13px; cursor: pointer;
   transition: border-color .15s, background .15s, color .15s;
 }
+a.btn { text-decoration: none; }
 .btn:hover { border-color: var(--accent); color: var(--accent); }
 .btn:disabled { opacity: .5; cursor: default; }
 .btn-icon { padding: 6px 10px; }

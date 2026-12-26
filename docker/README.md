@@ -29,15 +29,11 @@ When everything runs, the log shows a block with two links to open in your brows
 | Page | Address | Sign-in |
 |---|---|---|
 | SpecSmelter dashboard | <http://localhost:7878/> | none for reading |
-| T3 Code | <http://localhost:3773/> | open the link from the log once: `http://localhost:3773/pair#token=...` |
+| T3 Code | <http://localhost:7878/t3> | none: SpecSmelter signs your browser in |
 
-In T3 Code you see the threads of the agents and can follow a run. The link from the log signs your browser in; it works once, for one hour. After that, the plain address is enough in that browser. For another browser, or if the link has expired, get a new one:
+In T3 Code you see the threads of the agents and can follow a run. The dashboard has a button for T3 Code and a link to the thread of every run; each click signs your browser in with a new token.
 
-```bash
-docker compose -f docker/compose.yaml exec factory t3-link
-```
-
-With `up -d` the log is not on the screen; read it with `docker compose -f docker/compose.yaml logs factory`, or use `t3-link`. Only this machine reaches the two pages.
+Only this machine reaches the two pages. To open them from another one, change both `127.0.0.1` in `docker/compose.yaml` to `0.0.0.0` and set `publicHost` in `docker/config.yaml` to the name or IP address of this machine. Then everybody who reaches the dashboard can also use T3 Code and with it run commands in the container, which holds your Claude login and the GitHub token. Do that only in a network you trust.
 
 After a change in the source, start again in the same way.
 
@@ -143,4 +139,4 @@ If the log says that the repository was not added, for example because the token
 - `docker compose -f docker/compose.yaml logs -f factory` shows what the factory does. For every command and request, set `SPECSMELTER_LOG_LEVEL=debug` in `docker/.env` and run `up` again.
 - T3 Code logs to `~/t3.log` in the container.
 - Docker caches the installed versions of Claude Code and T3 Code. Set `CLAUDE_VERSION` or `T3_VERSION` in `docker/.env` for a fixed version, or build with `--no-cache` for the newest.
-- `SPECSMELTER_PORT` and `T3_PORT` in `docker/.env` change the ports on your machine.
+- `SPECSMELTER_PORT` and `T3_PORT` in `docker/.env` change the ports on your machine. With another `SPECSMELTER_PORT`, the links to threads on tickets and pull requests do not fit; those in the dashboard do.

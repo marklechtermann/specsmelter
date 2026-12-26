@@ -84,7 +84,7 @@ public static class DaemonHost
         var credentials = new CredentialProvider(config.Credentials, processes, time);
         IRunner runner = config.Runner.Kind == RunnerKinds.Headless
             ? new HeadlessRunner(processes, git, config.Credentials.SecretVariables)
-            : new T3CodeRunner(config.Runner.T3, processes);
+            : new T3CodeRunner(config.Runner.T3, processes, config.Server);
         var updates = File.Exists(paths.ConfigFile)
             ? new ProjectUpdates(await File.ReadAllTextAsync(paths.ConfigFile, cancellationToken), paths, new GitProjectFiles(git), http, credentials)
             : null;
@@ -97,7 +97,7 @@ public static class DaemonHost
         builder.Services.AddSingleton(time);
         builder.Services.AddSingleton(processes);
         builder.Services.AddSingleton<ICredentialProvider>(credentials);
-        builder.Services.AddSingleton(new DaemonState(token, bind));
+        builder.Services.AddSingleton(new DaemonState(token, bind, config.Server.PublicHost, runner as T3CodeRunner));
         builder.Services.AddSingleton(new FactoryEngine(
             config,
             paths,

@@ -743,6 +743,7 @@ A complete machine config that sets everything itself, with one GitHub and one A
 server:
   bind: 127.0.0.1        # keep it on loopback; see the security model
   port: 7878
+  publicHost: localhost  # the host name or IP address in all links to SpecSmelter and T3 Code
 
 factory:
   pollIntervalSeconds: 60
@@ -765,6 +766,7 @@ runner:
   kind: t3               # t3 or headless
   t3:
     executable: t3
+    port: 3773           # where the web page of T3 Code listens, for links
 
 agents:
   implement:
@@ -976,6 +978,8 @@ T3 Code creates the worktree, runs the agent and keeps the thread. You see every
 
 T3 Code fetches the remote itself before it creates a worktree. If git has no login for the repository on that machine, for example on a server where only SpecSmelter has a token, every run fails with "Workspace preparation failed". Do not give T3 Code the token, because the agents would have it too. Switch the fetch off instead: set `"newWorktreesStartFromOrigin": false` in `~/.t3/userdata/settings.json` and restart T3 Code. SpecSmelter fetches before every run, so the worktrees still start from the current base branch.
 
+**Links to T3 Code** lead to the T3 Code of this machine, not to its hosted web app. They go through SpecSmelter (`http://localhost:7878/t3/...`): it asks T3 Code for a new one-time token and sends the browser on, so you land in the thread signed in, with one click. The *T3 Code* button of the dashboard opens the start page the same way. Links on tickets and pull requests work alike and hold no token. If people reach the factory from other machines, set `server.publicHost` to its host name or IP address; without it, all links say `localhost`. T3 Code itself must listen there too (`t3 serve --host 0.0.0.0`), on `runner.t3.port`.
+
 T3 Code cannot be told from outside to stop a thread. If you cancel a run or it times out, SpecSmelter asks you on the ticket to stop the thread, and keeps its run slot occupied until it ends.
 
 The `headless` runner works without T3 Code: SpecSmelter creates the worktrees itself and starts the agent CLI directly (`claude -p`, `opencode run`, `copilot -p`, `codex exec`). Follow-ups start a new process in the same worktree, also after a restart. With Claude Code it also reports tokens and cost, which `specsmelter stats` shows; the other agents and T3 Code report none.
@@ -1025,6 +1029,8 @@ The same data is available as JSON:
 | `GET /api/events` | Server-sent events. |
 | `POST /api/poll`, `/api/pause`, `/api/resume`, `/api/lanes/{project}/resume`, `/api/runs/{id}/cancel`, `/api/shutdown` | Actions; need the `X-SpecSmelter-Token` header. |
 
+`GET /t3` and `GET /t3/threads/{environment}/{thread}` open T3 Code with a new sign-in token.
+
 The control token is created at every start and stored in `daemon.json` in the state folder, readable only by your user.
 
 ## Security model
@@ -1040,7 +1046,8 @@ An agent that writes code and runs it is powerful. SpecSmelter limits what can g
 - **Agents do not change their own gates.** Changes to protected paths stop the run before anything is pushed.
 - **Two keys before a person looks:** the script gate and an independent review, or [several](#several-reviews) if the project asks for them.
 - **Merging needs a person's word.** People merge, or release a change for [automatic merging](#automatic-merging). SpecSmelter merges exactly the tested commit, never approves a pull request and never bypasses a branch rule.
-- **The dashboard binds to loopback.** Actions need the control token; requests must name a loopback host (against DNS rebinding); a strict Content Security Policy applies. On a network bind, other machines get a read-only dashboard.
+- **The dashboard binds to loopback.** Actions need the control token; requests must name a loopback host or `server.publicHost` (against DNS rebinding); a strict Content Security Policy applies. On a network bind, other machines get a read-only dashboard.
+- **Whoever can open the dashboard can sign in to T3 Code.** Its links hand out a token without asking who clicks, and T3 Code can run commands on the machine. SpecSmelter has no login of its own yet. So before you make the dashboard reachable from other machines, by `server.bind` or a proxy, let only people you trust through, for example with a VPN.
 - **Budgets:** parallel runs, parallel reviews, run timeout, repair, review and follow-up rounds, waits for usage limits, circuit breaker.
 
 ## Development

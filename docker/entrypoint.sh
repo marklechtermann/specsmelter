@@ -7,7 +7,7 @@ say() { echo "testenv: $*"; }
 config="$(specsmelter config path | tail -n 1)"
 if [ ! -f "$config" ]; then
     mkdir -p "$(dirname "$config")"
-    cp /opt/testenv/config.yaml "$config"
+    sed "s/^\( *port: \)3773$/\1${T3_PORT:-3773}/" /opt/testenv/config.yaml > "$config"
     say "wrote $config"
 fi
 
@@ -89,22 +89,19 @@ for _ in $(seq 60); do
 done
 
 if kill -0 "$smelter" 2>/dev/null; then
-    t3_link="$(t3-link || echo "no link, see $HOME/t3.log")"
     cat <<EOF
 
 ================================================================
  Open in your browser:
 
    SpecSmelter  http://localhost:${SPECSMELTER_PORT:-7878}/
-   T3 Code      $t3_link
+   T3 Code      http://localhost:${SPECSMELTER_PORT:-7878}/t3
 
  In the container:
 
 ${repositories:-   No repository yet, set TEST_REPOSITORY in docker/.env}
 
- The T3 Code link signs a browser in. It works once, for one hour.
- After that, this browser opens http://localhost:${T3_PORT:-3773}/
- New link: docker compose -f docker/compose.yaml exec factory t3-link
+ The T3 Code link signs the browser in. The dashboard links to every thread the same way.
 ================================================================
 
 EOF
