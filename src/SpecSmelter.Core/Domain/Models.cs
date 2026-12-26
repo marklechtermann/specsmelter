@@ -233,6 +233,12 @@ public sealed class RunRecord : IJsonOnDeserialized
     /// <summary>Checks that ran on a commit of this pull request. A new commit is not green before they ran on it too.</summary>
     public List<string> KnownChecks { get; set; } = [];
 
+    /// <summary>
+    /// The checks of the last commit that had time to register all of them. When they are back on a
+    /// newer commit, nobody has to wait for more.
+    /// </summary>
+    public List<string> SettledChecks { get; set; } = [];
+
     /// <summary>The ticket and its spec as the intake check saw them. The review judges the change against this text.</summary>
     public WorkItem? Ticket { get; set; }
 
@@ -389,6 +395,9 @@ public sealed class AutoMergeRecord
     /// <summary>Why the pull request waits for a person or for a check.</summary>
     public List<string> Reasons { get; set; } = [];
 
+    /// <summary>What a waiting pull request waits for.</summary>
+    public List<MergeWait> Waits { get; set; } = [];
+
     /// <summary>The commit the verdict is about.</summary>
     public string? Commit { get; set; }
 
@@ -420,6 +429,27 @@ public sealed class AutoMergeRecord
 
     /// <summary>SpecSmelter merged the pull request.</summary>
     public bool Merged { get; set; }
+}
+
+/// <summary>What a pull request that is to be merged automatically waits for.</summary>
+public enum MergeWait
+{
+    /// <summary>CI may not have registered all checks of a new commit yet.</summary>
+    ChecksStarting,
+    ChecksRunning,
+
+    /// <summary>A check that ran on an earlier commit has not come back.</summary>
+    ChecksMissing,
+    BaseRed,
+
+    /// <summary>CI still tests the base branch after the merge of another pull request.</summary>
+    BaseTested,
+
+    /// <summary>Another pull request is brought up to date and merged first.</summary>
+    Turn,
+
+    /// <summary>The host has not worked out whether the pull request can be merged.</summary>
+    Host,
 }
 
 public sealed record RedGate(string Name, string Log);

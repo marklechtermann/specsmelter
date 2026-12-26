@@ -61,7 +61,8 @@ public sealed record StatusDto(
     string StateDirectory,
     IReadOnlyDictionary<string, int> Counts,
     IReadOnlyList<ProjectDto> Projects,
-    SignalsDto Signals);
+    SignalsDto Signals,
+    IReadOnlyDictionary<string, RunProgress> Progress);
 
 public sealed record RunDetailDto(RunRecord Run, IReadOnlyList<RunEvent> Events, IReadOnlyList<string> Logs);
 
@@ -105,7 +106,23 @@ public static class DtoMapper
             counts,
             engine.Projects.OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Select(Project).ToList(),
             new SignalsDto(config.Signals.Ready, config.Signals.SpecApproved, config.Signals.Claimed, config.Signals.Running,
-                config.Signals.Review, config.Signals.Published, config.Signals.NeedsInfo, config.Signals.NeedsHuman, config.Signals.AutoMerge, config.Signals.Hold));
+                config.Signals.Review, config.Signals.Published, config.Signals.NeedsInfo, config.Signals.NeedsHuman, config.Signals.AutoMerge, config.Signals.Hold),
+            Progress(open, engine));
+    }
+
+    private static Dictionary<string, RunProgress> Progress(IReadOnlyList<RunRecord> open, FactoryEngine engine)
+    {
+        var projects = engine.Projects;
+        var progress = new Dictionary<string, RunProgress>(StringComparer.Ordinal);
+        foreach (var run in open)
+        {
+            if (RunProgress.Of(run, projects.FirstOrDefault(p => p.Name == run.Project)?.Options, engine.Config.Signals) is { } found)
+            {
+                progress[run.RunId] = found;
+            }
+        }
+
+        return progress;
     }
 
     private static ProjectDto Project(ProjectContext context)

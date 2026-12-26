@@ -16,8 +16,9 @@ public static partial class SetupFiles
         b.AppendLine("# Every factory that works on this repository reads this file from the base branch,");
         b.AppendLine("# on a laptop as on a server. Agents cannot change it. No secrets belong in here.");
         b.AppendLine();
-        b.AppendLine("# People who may start the factory, answer agents and release automatic merges.");
-        b.AppendLine($"authorizedUsers: [{(user is null ? "" : Quote(user))}]" + (user is null ? "   # add yourself; an empty list means everybody with access" : ""));
+        b.AppendLine("# Optional: only these people may start the factory, answer agents and release automatic merges.");
+        b.AppendLine("# Empty: everybody who may set labels in this repository.");
+        b.AppendLine($"authorizedUsers: [{(user is null ? "" : Quote(user))}]");
         b.AppendLine("# People to mention when the factory needs a person.");
         b.AppendLine($"notify: [{(user is null ? "" : Quote(user))}]");
         b.AppendLine();
@@ -172,6 +173,75 @@ public static partial class SetupFiles
 
         var removed = string.Join('\n', lines);
         return IsOnlyARemoval(text, removed, position) ? removed : null;
+    }
+
+    /// <summary>
+    /// Sets <c>autoMerge.mode</c> in a <c>factory.yaml</c> to <c>on</c> without touching anything else in
+    /// the text. Returns null when that is not safe; then a person changes it.
+    /// </summary>
+    public static string? SwitchAutoMergeOn(string yaml)
+    {
+        var text = yaml.ReplaceLineEndings("\n");
+        var root = ProjectFile.LoadMapping(text, ProjectFile.FileName);
+        var key = root.Children.Keys.OfType<YamlScalarNode>().FirstOrDefault(k => k.Value == "autoMerge");
+        var lines = text.Split('\n').ToList();
+        if (key is null)
+        {
+            lines = [.. text.TrimEnd('\n').Split('\n'), "", "autoMerge:", "  mode: on", ""];
+        }
+        else if (root.Children[key] is YamlMappingNode { Style: not YamlDotNet.Core.Events.MappingStyle.Flow } options)
+        {
+            var mode = options.Children.FirstOrDefault(c => c.Key is YamlScalarNode { Value: "mode" }).Value;
+            if (mode is null)
+            {
+                lines.Insert((int)key.Start.Line, new string(' ', (int)options.Start.Column - 1) + "mode: on");
+            }
+            else
+            {
+                var line = (int)mode.Start.Line - 1;
+                if (mode.End.Line != mode.Start.Line)
+                {
+                    return null;
+                }
+
+                lines[line] = lines[line][..((int)mode.Start.Column - 1)] + "on" + lines[line][((int)mode.End.Column - 1)..];
+            }
+        }
+        else
+        {
+            return null;
+        }
+
+        var changed = string.Join('\n', lines);
+        return IsOnlyTheMode(text, changed) ? changed : null;
+    }
+
+    private static bool IsOnlyTheMode(string before, string after)
+    {
+        try
+        {
+            var changed = ProjectFile.ParseMapping(after, ProjectFile.FileName);
+            return ProjectFile.Text(changed, ["autoMerge", "mode"]) == AutoMergeModes.On
+                && ProjectFile.Write(WithoutMode(ProjectFile.ParseMapping(before, ProjectFile.FileName))) == ProjectFile.Write(WithoutMode(changed));
+        }
+        catch (ConfigException)
+        {
+            return false;
+        }
+
+        static YamlMappingNode WithoutMode(YamlMappingNode node)
+        {
+            if (ProjectFile.Find(node, ["autoMerge"]) is YamlMappingNode options)
+            {
+                options.Children.Remove(new YamlScalarNode("mode"));
+                if (options.Children.Count == 0)
+                {
+                    node.Children.Remove(new YamlScalarNode("autoMerge"));
+                }
+            }
+
+            return node;
+        }
     }
 
     private static bool IsOnlyARemoval(string before, string after, int position)

@@ -263,6 +263,20 @@ public sealed class GitTests
     }
 
     [Fact]
+    public async Task A_failed_fetch_names_the_error_with_the_token_first_and_never_the_token()
+    {
+        using var s = await Sandbox.CreateAsync();
+        await s.RunAsync(s.Clone, "remote", "set-url", "origin", "http://127.0.0.1:1/o/r.git");
+        var token = new AccessToken("s3cret", AccessTokenKind.GitHub, "test");
+
+        var error = await Assert.ThrowsAsync<GitException>(() => s.Git.FetchAsync(s.Clone, "origin", "http://127.0.0.1:1/o/r.git", token, Factory.Ct));
+
+        Assert.Contains("With SpecSmelter's token. Without it:", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("s3cret", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("With SpecSmelter's token", (await Assert.ThrowsAsync<GitException>(() => s.Git.FetchAsync(s.Clone, "origin", null, null, Factory.Ct))).Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Hooks_do_not_run_in_commands_that_carry_the_token()
     {
         using var s = await Sandbox.CreateAsync();

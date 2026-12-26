@@ -499,11 +499,6 @@ public static partial class ConfigLoader
         {
             problems.Add($"{where}: autoMerge.maxChangedLines must be at least 1 and autoMerge.maxFixRounds at least 0.");
         }
-
-        if (options.Mode == AutoMergeModes.On && project.AuthorizedUsers.Count == 0)
-        {
-            problems.Add($"{where}: autoMerge.mode 'on' needs authorizedUsers; otherwise anyone who can set a label could have code merged.");
-        }
     }
 
     private static void CheckReviews(ProjectOptions project, string where, List<string> problems)

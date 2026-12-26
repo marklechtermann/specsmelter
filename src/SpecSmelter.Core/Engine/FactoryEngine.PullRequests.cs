@@ -86,6 +86,17 @@ public sealed partial class FactoryEngine
             _store.Save(run);
         }
 
+        if (details.ChecksProblem is null && details.Checks.Count > 0 && details.Checks.All(c => c.State != CheckState.Pending)
+            && run.PushedAt is { } pushed && _time.GetUtcNow() - pushed >= AutoMergeRules.ChecksAppearWithin)
+        {
+            var settled = details.Checks.Where(c => c.State is CheckState.Passed or CheckState.Failed).Select(c => c.Name).Distinct(StringComparer.Ordinal).ToList();
+            if (!settled.SequenceEqual(run.SettledChecks, StringComparer.Ordinal))
+            {
+                run.SettledChecks = settled;
+                _store.Save(run);
+            }
+        }
+
         if (_config.Factory.PullRequestRounds > 0)
         {
             var (reasons, latest) = FindFollowUp(run, context, details);

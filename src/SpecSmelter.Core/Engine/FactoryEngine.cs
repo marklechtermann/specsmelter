@@ -548,7 +548,8 @@ public sealed partial class FactoryEngine
         try
         {
             await AdvanceAsync(run, context, pollDue, cancellationToken);
-            if (run.LastError is not null && !run.State.WaitsForHuman())
+            // A published run is only looked at in a poll, so what happens in between says nothing about its error.
+            if (run.LastError is not null && !run.State.WaitsForHuman() && (pollDue || run.State != FactoryState.Published))
             {
                 run.LastError = null;
                 _store.Save(run);
@@ -1379,6 +1380,10 @@ public sealed partial class FactoryEngine
     private static string AutoMergeOffKey(string project) => $"auto-merge-off:{project}";
 
     private static string MergeWatchKey(string project) => $"auto-merge-watch:{project}";
+
+    private static string MergeTurnKey(string project) => $"auto-merge-turn:{project}";
+
+    private static string BaseChecksKey(string project) => $"auto-merge-base-checks:{project}";
 
     [GeneratedRegex("[^a-z0-9]+")]
     private static partial Regex SlugRegex();

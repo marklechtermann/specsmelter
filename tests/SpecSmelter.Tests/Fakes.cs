@@ -187,7 +187,8 @@ internal sealed class FakeGitHost : IGitHost
     public Task<PullRequestInfo> CreatePullRequestAsync(PullRequestDraft draft, CancellationToken cancellationToken)
     {
         Created.Add(draft);
-        return Task.FromResult(new PullRequestInfo("PR_7", 7, "https://example.test/o/r/pull/7", draft.SourceBranch));
+        var number = HeadOf is null ? 7 : 6 + Created.Count;
+        return Task.FromResult(new PullRequestInfo($"PR_{number}", number, $"https://example.test/o/r/pull/{number}", draft.SourceBranch));
     }
 
     public bool PublishFails { get; set; }
@@ -217,6 +218,11 @@ internal sealed class FakeGitHost : IGitHost
 
     public Func<string> Head { get; set; } = () => "";
 
+    /// <summary>Set for tests with several pull requests: each has its own number, head and end.</summary>
+    public Func<PullRequestInfo, string?>? HeadOf { get; set; }
+
+    private readonly HashSet<string> _merged = [];
+
     /// <summary>Checks per commit on the base branch.</summary>
     public Dictionary<string, List<CheckInfo>> BaseChecks { get; } = [];
 
@@ -225,7 +231,9 @@ internal sealed class FakeGitHost : IGitHost
     public Func<MergeOutcome>? OnMerge { get; set; }
 
     public Task<PullRequestDetails> GetPullRequestAsync(PullRequestInfo pullRequest, CancellationToken cancellationToken) =>
-        Task.FromResult(Details with { Status = Status, HeadCommit = Details.HeadCommit.Length > 0 ? Details.HeadCommit : Head() });
+        Task.FromResult(HeadOf is not null
+            ? Details with { Status = _merged.Contains(pullRequest.Url) ? PullRequestStatus.Merged : PullRequestStatus.Open, HeadCommit = HeadOf(pullRequest) ?? "" }
+            : Details with { Status = Status, HeadCommit = Details.HeadCommit.Length > 0 ? Details.HeadCommit : Head() });
 
     public Task<IReadOnlyList<CheckInfo>> GetCommitChecksAsync(string branch, string commit, CancellationToken cancellationToken) =>
         Task.FromResult<IReadOnlyList<CheckInfo>>(BaseChecks.TryGetValue(commit, out var checks) ? checks : []);
@@ -239,6 +247,7 @@ internal sealed class FakeGitHost : IGitHost
         if (outcome.Merged)
         {
             Status = PullRequestStatus.Merged;
+            _merged.Add(pullRequest.Url);
         }
 
         return Task.FromResult(outcome);
@@ -430,6 +439,11 @@ internal sealed class FakeGit : IGit
 
     public bool MergeConflicts { get; set; }
 
+    /// <summary>Set for tests with several pull requests: the worktrees that have the newest base branch. The others are one commit behind.</summary>
+    public HashSet<string>? UpToDate { get; set; }
+
+    private readonly Dictionary<string, string> _heads = [];
+
     public string ChangeId { get; set; } = "change-1";
 
     public List<DiffEntry> Diff { get; set; } = [new("src/Hello.cs", 20, 2), new("tests/HelloTests.cs", 15, 0)];
@@ -440,9 +454,9 @@ internal sealed class FakeGit : IGit
         History.Add(id);
     }
 
-    public Task<string> CommitAsync(string worktree, string revision, CancellationToken cancellationToken) => Task.FromResult(revision == "HEAD" ? Head : BaseTip);
+    public Task<string> CommitAsync(string worktree, string revision, CancellationToken cancellationToken) => Task.FromResult(revision == "HEAD" ? _heads.GetValueOrDefault(worktree, Head) : BaseTip);
 
-    public Task<int> CommitsBehindAsync(string worktree, string baseRef, CancellationToken cancellationToken) => Task.FromResult(Behind);
+    public Task<int> CommitsBehindAsync(string worktree, string baseRef, CancellationToken cancellationToken) => Task.FromResult(UpToDate is null ? Behind : UpToDate.Contains(worktree) ? 0 : 1);
 
     public Task<bool> ContainsCommitAsync(string worktree, string commit, CancellationToken cancellationToken) => Task.FromResult(History.Contains(commit));
 
@@ -452,7 +466,12 @@ internal sealed class FakeGit : IGit
 
     public Task<bool> MergeBaseAsync(string worktree, string baseRef, CancellationToken cancellationToken)
     {
-        if (!MergeConflicts)
+        if (!MergeConflicts && UpToDate is not null)
+        {
+            UpToDate.Add(worktree);
+            History.Add(_heads[worktree] = _heads.GetValueOrDefault(worktree, Head) + "+" + BaseTip);
+        }
+        else if (!MergeConflicts)
         {
             Behind = 0;
             Commit(Head + "+" + BaseTip);
@@ -640,9 +659,9 @@ internal sealed class Factory : IDisposable
     }
 
     /// <summary>Brings a ticket through gates and review to a published pull request.</summary>
-    public async Task<RunRecord> PublishAsync(string id = "12")
+    public async Task<RunRecord> PublishAsync(string id = "12", bool inSpec = true)
     {
-        AddTicket(id);
+        AddTicket(id, inSpec: inSpec);
         await TickWithPollAsync();
         Runner.FinishImplementation();
         await TickAsync();

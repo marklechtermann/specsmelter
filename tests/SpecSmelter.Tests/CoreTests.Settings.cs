@@ -254,10 +254,12 @@ public sealed class ProjectSettingsTests
     }
 
     [Fact]
-    public async Task Automatic_merging_needs_a_list_of_people()
+    public async Task Automatic_merging_needs_no_list_of_people()
     {
         var config = await BuildAsync("projects:\n  - repository:\n      localPath: /src/shop\n", Repository("autoMerge:\n  mode: 'on'\n"));
-        Assert.Contains("authorizedUsers", Assert.Single(config.Projects).SettingsError, StringComparison.Ordinal);
+        var project = Assert.Single(config.Projects);
+        Assert.Equal((null, AutoMergeModes.On), (project.SettingsError, project.AutoMerge.Mode));
+        Assert.Empty(ConfigLoader.Validate(config));
     }
 
     [Fact]

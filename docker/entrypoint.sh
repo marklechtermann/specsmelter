@@ -16,6 +16,16 @@ if [ ! -r "$HOME/.claude/.credentials.json" ]; then
     say "WARNING: no readable Claude Code login in ~/.claude. Log in on your machine with 'claude', and set HOST_UID in docker/.env if your user id is not 1000."
 fi
 
+# T3 Code would fetch the remote before it makes a worktree. It has no login for that, and must not get
+# one, because the agents would have it too. SpecSmelter fetches before every run, so T3 Code can use that.
+node - "$HOME/.t3/userdata/settings.json" <<'EOF'
+const fs = require('fs'), path = require('path'), file = process.argv[2];
+const settings = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+settings.newWorktreesStartFromOrigin = false;
+fs.mkdirSync(path.dirname(file), { recursive: true });
+fs.writeFileSync(file, JSON.stringify(settings, null, 2) + '\n', { mode: 0o600 });
+EOF
+
 # Agents inherit the environment of T3 Code, so it must not hold the tokens of SpecSmelter.
 env -u SPECSMELTER_GITHUB_TOKEN -u GH_TOKEN -u GITHUB_TOKEN -u SPECSMELTER_AZDO_PAT -u AZURE_DEVOPS_EXT_PAT \
     t3 serve --host 0.0.0.0 --port 3773 "$HOME" > "$HOME/t3.log" 2>&1 &

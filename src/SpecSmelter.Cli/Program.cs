@@ -33,6 +33,9 @@ public static class Program
             config.AddCommand<RemoveCommand>("remove")
                 .WithDescription("Take a repository out of the factory on this machine.")
                 .WithExample("remove", "shop");
+            config.AddCommand<DemoCommand>("demo")
+                .WithDescription("Try the factory: create three tiny, independent tickets and release them. Run it in your clone.")
+                .WithExample("demo");
             config.AddCommand<UpCommand>("up")
                 .WithDescription("Start the factory in the background and serve the dashboard.")
                 .WithExample("up")

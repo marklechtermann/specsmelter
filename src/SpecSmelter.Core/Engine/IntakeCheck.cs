@@ -82,7 +82,7 @@ public static class IntakeCheck
             return $"Cannot tell who set `{signals.SpecApproved}` on the spec {specId}.";
         }
 
-        return project.AuthorizedUsers.Count == 0 || project.AuthorizedUsers.Contains(approval.By, StringComparer.OrdinalIgnoreCase)
+        return project.MayRelease(approval.By)
             ? null
             : $"`{signals.SpecApproved}` on the spec {specId} was set by {approval.By}, who is not in authorizedUsers.";
     }
@@ -135,7 +135,7 @@ public static class IntakeCheck
             {
                 problems.Add($"Cannot tell who set `{signals.Ready}`; only {string.Join(", ", project.AuthorizedUsers)} may start the factory.");
             }
-            else if (!project.AuthorizedUsers.Contains(item.ReadySetBy, StringComparer.OrdinalIgnoreCase))
+            else if (!project.MayRelease(item.ReadySetBy))
             {
                 problems.Add($"`{signals.Ready}` was set by {item.ReadySetBy}, who is not allowed to start the factory.");
             }

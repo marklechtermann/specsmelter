@@ -1,6 +1,7 @@
 using SpecSmelter.Core.Configuration;
 using SpecSmelter.Core.Domain;
 using SpecSmelter.Core.Engine;
+using SpecSmelter.Core.Trackers;
 
 namespace SpecSmelter.Tests;
 
@@ -84,9 +85,9 @@ public sealed partial class FactoryEngineTests
     }
 
     [Theory]
-    [InlineData("mallory")]
-    [InlineData(null)]
-    public async Task A_release_by_somebody_else_does_not_count(string? setter)
+    [InlineData("mallory", "who is not in authorizedUsers")]
+    [InlineData(null, "Cannot tell who set `auto-merge`")]
+    public async Task A_release_by_somebody_else_does_not_count(string? setter, string reason)
     {
         using var f = AutoMerging();
         await f.PublishAsync();
@@ -96,7 +97,21 @@ public sealed partial class FactoryEngineTests
         await f.TickWithPollAsync();
 
         Assert.Empty(f.Host.Merges);
-        Assert.Single(f.Host.PullRequestComments, c => c.Contains("who is not in authorizedUsers", StringComparison.Ordinal));
+        Assert.Single(f.Host.PullRequestComments, c => c.Contains(reason, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("bob", 1)]
+    [InlineData(null, 0)]
+    public async Task Without_a_list_of_people_everybody_who_can_set_the_signal_releases(string? setter, int merges)
+    {
+        using var f = AutoMerging(project: p => p.AuthorizedUsers = []);
+        await f.PublishAsync();
+        Release(f);
+        f.Tracker.Setters["12:auto-merge"] = setter;
+        await f.TickWithPollAsync();
+
+        Assert.Equal(merges, f.Host.Merges.Count);
     }
 
     [Fact]
@@ -160,10 +175,16 @@ public sealed partial class FactoryEngineTests
         Assert.Equal(2, f.Git.Pushes.Count);
         Assert.Equal(FactoryState.Published, f.SingleRun().State);
 
-        // CI needs a moment to start on the new commit.
+        // CI needs a moment to start on the new commit, and then to end.
+        var green = f.Host.Details;
+        f.Host.Details = green with { Checks = [] };
+        await f.TickWithPollAsync();
+        f.Host.Details = green with { Checks = [Check("ci", CheckState.Pending)] };
         await f.TickWithPollAsync();
         Assert.Empty(f.Host.Merges);
-        await f.WorkAsync(TimeSpan.FromMinutes(2));
+
+        f.Host.Details = green;
+        await f.TickWithPollAsync();
         Assert.Equal([("c1+b1", "squash")], f.Host.Merges);
     }
 
@@ -248,6 +269,86 @@ public sealed partial class FactoryEngineTests
         f.Host.BaseChecks["b1"] = [Check("main-ci", CheckState.Passed)];
         await f.TickWithPollAsync();
         Assert.Equal(2, f.Host.Merges.Count);
+    }
+
+    [Fact]
+    public async Task Only_the_next_pull_request_is_brought_up_to_date()
+    {
+        using var f = AutoMerging();
+        f.Host.HeadOf = pr => f.Store.Recent().Single(r => r.PullRequestNumber == pr.Number).PushedCommit;
+        f.Host.BaseChecks["b2"] = f.Host.BaseChecks["b3"] = [Check("main-ci", CheckState.Passed)];
+        f.Git.UpToDate = [];
+        foreach (var id in new[] { "12", "13", "14" })
+        {
+            await f.PublishAsync(id, inSpec: false);
+        }
+
+        var tip = 1;
+        f.Host.OnMerge = () =>
+        {
+            f.Git.BaseTip = $"b{++tip}";
+            f.Git.UpToDate.Clear();
+            return new MergeOutcome(Merged: true, Accepted: true);
+        };
+        Release(f);
+        Release(f, "13");
+        Release(f, "14");
+        await f.TickWithPollAsync();
+
+        int[] Updates() => [.. new[] { "12", "13", "14" }.Select(id => f.Store.LastRunFor("demo", id)!.AutoMerge!.BranchUpdates)];
+        Assert.Equal(1, Updates().Sum());
+        var waiting = f.Store.OpenRuns().First(r => r.AutoMerge!.BranchUpdates == 0);
+        Assert.Equal([MergeWait.Turn], waiting.AutoMerge!.Waits);
+        Assert.Contains("is merged first", RunProgress.Of(waiting, f.Project, new SignalOptions())!.Detail, StringComparison.Ordinal);
+
+        // The check is known from the commit before, so nobody waits two minutes for more of them.
+        await f.WorkAsync(TimeSpan.FromMinutes(1));
+        Assert.Single(f.Host.Merges);
+
+        // What CI runs on the base branch is not known yet after the first merge, but it is after the second.
+        await f.WorkAsync(TimeSpan.FromMinutes(4));
+        Assert.Equal(2, f.Host.Merges.Count);
+        await f.WorkAsync(TimeSpan.FromMinutes(2));
+        Assert.Equal(3, f.Host.Merges.Count);
+        Assert.Equal([1, 1, 1], Updates());
+    }
+
+    [Fact]
+    public async Task An_error_at_a_published_pull_request_stays_visible_until_the_next_poll()
+    {
+        using var f = AutoMerging();
+        await f.PublishAsync();
+        f.Host.HeadOf = _ => throw new TrackerException("no answer in time");
+        await f.TickWithPollAsync();
+        await f.TickAsync();
+        Assert.Equal("no answer in time", f.SingleRun().LastError);
+
+        f.Host.HeadOf = null;
+        await f.TickWithPollAsync();
+        Assert.Null(f.SingleRun().LastError);
+    }
+
+    [Fact]
+    public async Task A_pull_request_that_got_stuck_lets_the_others_go_first()
+    {
+        using var f = AutoMerging();
+        f.Host.HeadOf = pr => f.Store.Recent().Single(r => r.PullRequestNumber == pr.Number).PushedCommit;
+        f.Git.UpToDate = [];
+        await f.PublishAsync("12", inSpec: false);
+        await f.PublishAsync("13", inSpec: false);
+        Release(f);
+        Release(f, "13");
+        await f.TickWithPollAsync();
+        var first = f.Store.OpenRuns().Single(r => r.AutoMerge!.BranchUpdates == 1);
+        var second = f.Store.OpenRuns().Single(r => r.AutoMerge!.BranchUpdates == 0);
+
+        // A person holds the first one back.
+        f.Tracker.Items[first.WorkItemId] = f.Tracker.Items[first.WorkItemId] with { Tags = [.. f.Tracker.Items[first.WorkItemId].Tags, "do-not-merge"] };
+        await f.WorkAsync(TimeSpan.FromMinutes(4));
+
+        Assert.Single(f.Host.Merges);
+        Assert.Equal(FactoryState.Done, f.Store.Get(second.RunId)!.State);
+        Assert.Equal(FactoryState.Published, f.Store.Get(first.RunId)!.State);
     }
 
     [Fact]
@@ -446,6 +547,13 @@ public sealed partial class FactoryEngineTests
         f.Run.PushedAt = f.Now.AddMinutes(-1);
         Assert.Equal(AutoMergeVerdict.Waiting, AutoMergeRules.Decide(f).Verdict);
         Assert.Equal(AutoMergeVerdict.Waiting, AutoMergeRules.Decide(f with { PullRequest = f.PullRequest with { Checks = [] } }).Verdict);
+
+        // The checks of an earlier commit tell what to expect, but only when all of them are back.
+        f.Run.SettledChecks = ["ci"];
+        Assert.Equal(AutoMergeVerdict.Passed, AutoMergeRules.Decide(f).Verdict);
+        f.Run.SettledChecks = ["ci", "e2e"];
+        Assert.Equal([MergeWait.ChecksStarting], AutoMergeRules.Decide(f).Waits);
+        f.Run.SettledChecks = [];
 
         f.Run.PushedAt = f.Now.AddMinutes(-10);
         Assert.Equal(AutoMergeVerdict.Passed, AutoMergeRules.Decide(f).Verdict);

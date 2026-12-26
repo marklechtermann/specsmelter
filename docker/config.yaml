@@ -1,5 +1,5 @@
 # Machine config of the test environment. The container copies it to
-# ~/.config/specsmelter/config.yaml on the first start; change it there.
+# ~/.config/specsmelter/config.yaml when its volume is new (see docker/README.md).
 # Every key that is missing here has its default, see "Configuration" in the README.
 
 server:
@@ -10,7 +10,8 @@ server:
 
 factory:
   pollIntervalSeconds: 30
-  maxParallelRuns: 1
+  # Enough for the three tickets of 'specsmelter demo' at the same time.
+  maxParallelRuns: 3
 
 runner:
   kind: t3

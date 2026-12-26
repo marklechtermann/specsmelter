@@ -111,6 +111,7 @@ public sealed class Git(IProcessRunner processes) : IGit
     public async Task FetchAsync(string repository, string remote, string? hostUrl, AccessToken? token, CancellationToken cancellationToken)
     {
         string[] arguments = ["fetch", "--prune", remote];
+        string? withToken = null;
         if (token is not null && hostUrl is not null)
         {
             var result = await RunAsync(repository, arguments, TokenEnvironment(hostUrl, token), cancellationToken, TimeSpan.FromMinutes(10));
@@ -118,10 +119,18 @@ public sealed class Git(IProcessRunner processes) : IGit
             {
                 return;
             }
+
+            withToken = Redact(result.Combined, token);
         }
 
         // SSH remotes and git's own credential helpers need no token.
-        await RunChecked(repository, arguments, cancellationToken, TimeSpan.FromMinutes(10));
+        var plain = await RunAsync(repository, arguments, cancellationToken, TimeSpan.FromMinutes(10));
+        if (!plain.Success)
+        {
+            // The first error is the one that counts: without the token, git only says that a login is missing.
+            throw new GitException($"git {string.Join(' ', arguments)} failed in {repository}: "
+                + (withToken is null ? plain.Combined : $"{withToken}\n(With SpecSmelter's token. Without it: {plain.Combined})"));
+        }
     }
 
     /// <summary>

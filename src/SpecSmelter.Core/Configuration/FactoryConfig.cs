@@ -316,8 +316,15 @@ public sealed class ProjectOptions
     /// <summary>The ticket description must contain an "Acceptance criteria" section.</summary>
     public bool RequireAcceptanceCriteria { get; set; } = true;
 
-    /// <summary>People allowed to set the ready signal (GitHub logins, Azure DevOps unique names). Empty means anyone.</summary>
+    /// <summary>
+    /// Optional: the only people who may set the signals (GitHub logins, Azure DevOps unique names).
+    /// Empty means everybody whom the tracker lets set them.
+    /// </summary>
     public List<string> AuthorizedUsers { get; set; } = [];
+
+    /// <summary>Does a signal count that this person set?</summary>
+    public bool MayRelease(string person) =>
+        AuthorizedUsers.Count == 0 || AuthorizedUsers.Contains(person, StringComparer.OrdinalIgnoreCase);
 
     /// <summary>People to @mention when the factory needs a human.</summary>
     public List<string> Notify { get; set; } = [];

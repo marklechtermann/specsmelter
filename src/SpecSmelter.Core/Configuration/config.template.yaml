@@ -114,7 +114,7 @@ projects: []
 #     repository:
 #       localPath: ~/git/demo
 #       baseBranch: main
-#     authorizedUsers: [your-user]
+#     authorizedUsers: [your-user]   # optional; without it, everybody who may set labels
 #     notify: [your-user]
 #     gates:
 #       - name: build

@@ -32,6 +32,8 @@ const PHASE_LABEL = {
   followingup: "Working on CI, feedback or a conflict",
 };
 
+const STEP_LABEL = { todo: "not started", active: "now", done: "done", person: "needs a person" };
+
 const BUSY_PHASES = new Set(["intake", "preparing", "implementing", "gating", "repairing", "openingpullrequest", "reviewing", "fixing", "publishing", "followingup"]);
 const OPEN_STATES = new Set(["ready", "claimed", "running", "review", "published", "needsinfo", "needshuman"]);
 
@@ -135,6 +137,29 @@ function mergeNote(r) {
   return (verdict === "waiting" ? "Automatic merge waits: " : "A person merges: ") + a.reasons.join(" ");
 }
 
+/** Where the run is: the steps, what happens now and why, and what comes next. */
+function progressView(r) {
+  const p = state.status && state.status.progress && state.status.progress[r.runId];
+  if (!p) return null;
+  const wait = p.until ? [p.until, "at most "] : p.atNextPoll && !state.status.paused ? [state.status.nextPollAt, "looks again in "] : null;
+  return el("div", { class: "progress" + (p.needsPerson ? " needs-person" : "") },
+    el("ol", { class: "steps" }, p.steps.map((s) =>
+      el("li", { class: "step step-" + norm(s.state), title: `${s.name}: ${STEP_LABEL[norm(s.state)]}`, "aria-current": norm(s.state) === "active" || norm(s.state) === "person" ? "step" : null }, s.name))),
+    el("dl", { class: "now-next" },
+      el("dt", { text: "Now" }),
+      el("dd", {},
+        el("div", { class: "now" }, p.needsPerson ? null : el("span", { class: "spinner" }), el("strong", { text: p.now }),
+          wait ? el("span", { class: "sub countdown", "data-until": wait[0], "data-before": wait[1], text: countdownText(wait[0], wait[1]) }) : null),
+        p.detail ? el("div", { class: "sub", text: p.detail }) : null,
+        r.lastError ? el("div", { class: "warn problem", title: r.lastError, text: "The last try failed, SpecSmelter tries again: " + r.lastError }) : null),
+      p.next ? [el("dt", { text: "Next" }), el("dd", { text: p.next })] : null));
+}
+
+function countdownText(iso, before) {
+  const seconds = (new Date(iso).getTime() - Date.now()) / 1000;
+  return seconds <= 0 ? "any moment" : before + span(seconds);
+}
+
 function toast(message, isError) {
   const node = $("toast");
   node.textContent = message;
@@ -202,6 +227,7 @@ function renderStats(s) {
 }
 
 function tickCountdown() {
+  for (const node of document.querySelectorAll("[data-until]")) node.textContent = countdownText(node.dataset.until, node.dataset.before);
   const s = state.status;
   if (!s) return;
   if (s.paused) { $("next-poll").textContent = "paused"; return; }
@@ -267,11 +293,12 @@ function renderActive(runs, s) {
   $("active").replaceChildren(...active.map((r) => {
     const phase = norm(r.phase);
     const st = norm(r.state);
+    const progress = progressView(r);
     return el("div", { class: "run", "--sc": `var(--${st})`, onclick: () => openRun(r.runId) },
       el("div", { class: "run-top" }, el("span", { class: "run-id", text: r.runId }), stateChip(r.state)),
       el("div", { class: "run-title", text: r.workItemTitle || "(untitled)" }),
       el("div", { class: "run-ticket", text: `${r.project} · ${r.workItemId}` }),
-      el("div", { class: "run-phase" },
+      progress || el("div", { class: "run-phase" },
         BUSY_PHASES.has(phase) ? el("span", { class: "spinner" }) : null,
         el("span", { text: PHASE_LABEL[phase] || r.phase })),
       el("div", { class: "run-meta" },
@@ -280,8 +307,8 @@ function renderActive(runs, s) {
         r.publishedAt && s.pullRequestRounds ? rounds(r.pullRequestRound, s.pullRequestRounds, "follow-up") : null,
         el("span", { text: [r.harness, r.model].filter(Boolean).join(" ") || "" }),
         el("span", { text: "started " + ago(r.startedAt || r.createdAt) })),
-      phase === "waitingforlimit" && r.retryAt ? el("div", { class: "run-note", text: "Next try " + ago(r.retryAt) }) : null,
-      st === "published" && mergeNote(r) ? el("div", { class: "run-note", text: mergeNote(r) }) : null,
+      !progress && phase === "waitingforlimit" && r.retryAt ? el("div", { class: "run-note", text: "Next try " + ago(r.retryAt) }) : null,
+      !progress && st === "published" && mergeNote(r) ? el("div", { class: "run-note", text: mergeNote(r) }) : null,
       el("div", { class: "run-links" },
         r.threadLink ? link(r.threadLink, "agent thread") : null,
         ...(r.currentReviews || []).filter((v) => v.threadLink).map((v) => link(v.threadLink, reviewLabel(r, v) + " thread")),
@@ -457,7 +484,7 @@ async function renderDrawer() {
   add("Created", stamp(r.createdAt));
   add("Finished", r.finishedAt ? stamp(r.finishedAt) : null);
 
-  const parts = [kv];
+  const parts = [progressView(r), kv].filter(Boolean);
   if (r.question) parts.push(el("div", { class: "callout callout-warn", text: r.question }));
   if (r.lastError) parts.push(el("div", { class: "callout callout-error", text: r.lastError }));
   if (r.summary) parts.push(el("div", {}, el("div", { class: "section-title", text: "Agent summary" }), el("div", { class: "callout", text: r.summary })));
