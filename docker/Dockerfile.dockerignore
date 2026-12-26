@@ -1,0 +1,11 @@
+**/bin
+**/obj
+artifacts
+publish
+**/TestResults
+# Tokens never go into an image.
+**/.env
+**/.env.*
+.vs
+.vscode
+.idea

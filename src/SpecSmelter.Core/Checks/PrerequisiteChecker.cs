@@ -98,7 +98,7 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
             tasks.Add(IdentityAsync(project, cancellationToken));
             if (project.Reviews.Count > 0)
             {
-                tasks.Add(ReviewSkillsAsync(project, cancellationToken));
+                tasks.Add(ReviewAgentsAsync(project, config, cancellationToken));
             }
 
             if (project.Tracker.Kind == TrackerKinds.GitHub && project.Tracker.GitHub.Board is { Project: > 0 })
@@ -118,7 +118,7 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
         var results = new List<CheckResult>();
         if (!File.Exists(paths.ConfigFile))
         {
-            results.Add(new CheckResult("Config", "config file", CheckStatus.Warn, $"{paths.ConfigFile} does not exist; defaults apply.", "Run 'specsmelter init' in your repository."));
+            results.Add(new CheckResult("Config", "config file", CheckStatus.Warn, $"{paths.ConfigFile} does not exist; defaults apply.", "Run 'specsmelter add' in your clone, or with the address of the repository."));
         }
         else
         {
@@ -132,7 +132,7 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
 
         if (config.Projects.Count == 0)
         {
-            results.Add(new CheckResult("Config", "projects", CheckStatus.Warn, "No projects configured; the factory has nothing to poll.", "Run 'specsmelter init' in your repository."));
+            results.Add(new CheckResult("Config", "projects", CheckStatus.Warn, "No projects configured; the factory has nothing to poll.", "Run 'specsmelter add' in your clone, or with the address of the repository."));
         }
 
         foreach (var project in config.Projects.Where(p => p.SettingsError is not null))
@@ -140,10 +140,10 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
             results.Add(new CheckResult("Config", $"{project.Name}: settings", CheckStatus.Fail, project.SettingsError!, $"The project waits until {ProjectFile.FileName} is repaired. Other projects go on."));
         }
 
-        foreach (var project in config.Projects.Where(p => HasSettings(p) && p.AuthorizedUsers.Count == 0))
+        foreach (var project in config.Projects.Where(p => HasSettings(p) && !p.SettingsMissing && p.AuthorizedUsers.Count == 0))
         {
-            results.Add(new CheckResult("Config", $"{project.Name}: authorizedUsers", CheckStatus.Warn,
-                "Anyone who can label or tag tickets can start the factory.", "List the people allowed to set the ready signal under 'authorizedUsers'."));
+            results.Add(new CheckResult("Config", $"{project.Name}: authorizedUsers", CheckStatus.Ok,
+                "Not set: everybody who may set labels or tags starts the factory and releases automatic merges."));
         }
 
         if (config.Runner.Kind == RunnerKinds.T3)
@@ -173,16 +173,16 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
             }
         }
 
-        foreach (var project in config.Projects.Where(p => HasSettings(p) && p.Gates.Count == 0))
+        foreach (var project in config.Projects.Where(p => HasSettings(p) && !p.SettingsMissing && p.Gates.Count == 0))
         {
-            results.Add(new CheckResult("Config", $"{project.Name}: gates", CheckStatus.Warn,
-                "No script gate configured; nothing checks the agent's work before the review.", "Add build and test commands under 'gates'."));
+            results.Add(new CheckResult("Config", $"{project.Name}: gates", CheckStatus.Ok,
+                "none; CI tests the pull request. Without CI, add build and test commands under 'gates'"));
         }
 
         foreach (var project in config.Projects.Where(HasSettings))
         {
             results.Add(project.SettingsWarning is not null
-                ? new CheckResult("Config", $"{project.Name}: settings", CheckStatus.Warn, $"{project.SettingsSource}. {project.SettingsWarning}")
+                ? new CheckResult("Config", $"{project.Name}: settings", CheckStatus.Warn, project.SettingsSource is null ? project.SettingsWarning : $"{project.SettingsSource}. {project.SettingsWarning}")
                 : new CheckResult("Config", $"{project.Name}: settings", CheckStatus.Ok, project.SettingsSource ?? $"machine config only; {ProjectFile.FileName} in the repository would work on every machine"));
             if (project.AutoMerge.Enabled)
             {
@@ -219,9 +219,7 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
                 "Set two different models under 'agents', or 'requireDifferentReviewModel: false'.");
         }
 
-        return project.Gates.Count == 0
-            ? new CheckResult("Config", name, CheckStatus.Warn, "There is no script gate, so only CI and the review stand before a merge.", "Add build and test commands under 'gates'.")
-            : new CheckResult("Config", name, CheckStatus.Ok, project.AutoMerge.Mode == AutoMergeModes.On ? $"on; released with '{config.Signals.AutoMerge}'" : "shadow; reports only");
+        return new CheckResult("Config", name, CheckStatus.Ok, project.AutoMerge.Mode == AutoMergeModes.On ? $"on; released with '{config.Signals.AutoMerge}'" : "shadow; reports only");
 
         string? Model(AgentRef agent) => !string.IsNullOrWhiteSpace(agent.Model) ? agent.Model
             : HasDefaultModel(config, agent.Harness) ? config.ResolveHarness(agent.Harness).DefaultModel : null;
@@ -326,7 +324,7 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
             var missing = await context.Tracker.MissingSignalsAsync(create: false, cancellationToken);
             return missing.Count == 0
                 ? new CheckResult("Projects", name, CheckStatus.Ok, detail)
-                : new CheckResult("Projects", name, CheckStatus.Warn, $"{detail}, but these labels are missing: {string.Join(", ", missing)}", "Run 'specsmelter init' in the repository; it creates them.");
+                : new CheckResult("Projects", name, CheckStatus.Warn, $"{detail}, but these labels are missing: {string.Join(", ", missing)}", "The factory creates them when it runs, or run 'specsmelter init' in the repository.");
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
@@ -392,8 +390,8 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
         return new CheckResult(category, name, CheckStatus.Ok, $"{project.Tracker.Kind} -> {project.Repository.Kind} {project.Repository.Name}, clone {path}");
     }
 
-    /// <summary>A review without its skill stops every run it applies to, after the agent did the work. Public for tests.</summary>
-    public async Task<CheckResult> ReviewSkillsAsync(ProjectOptions project, CancellationToken cancellationToken)
+    /// <summary>A review whose agent cannot start stops every run it applies to, after the work is done. Public for tests.</summary>
+    public async Task<CheckResult> ReviewAgentsAsync(ProjectOptions project, FactoryConfig config, CancellationToken cancellationToken)
     {
         var name = $"{project.Name}: reviews";
         var path = project.Repository.LocalPath;
@@ -404,26 +402,42 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
         }
 
         var git = new Git(processes);
-        var missing = new List<string>();
+        var problems = new List<string>();
+        var found = new List<string>();
         try
         {
             foreach (var review in project.Reviews)
             {
-                if (!await git.HasFileAsync(path, $"refs/remotes/{baseRef}", review.Skill, cancellationToken))
+                try
                 {
-                    missing.Add($"{review.Name} ({review.Skill})");
+                    var agent = (await AgentFile.ReadAsync(git, path, $"refs/remotes/{baseRef}", review.Agent, cancellationToken)).Resolve((project.Agents ?? config.Agents).Review);
+                    var harness = config.ResolveHarness(agent.Harness);
+                    if (config.Runner.Kind == RunnerKinds.T3 && string.IsNullOrWhiteSpace(harness.T3Provider))
+                    {
+                        problems.Add($"{review.Agent}: harness '{agent.Harness}' has no t3Provider.");
+                    }
+                    else if (harness.Command is { Length: > 0 } command && ProcessRunner.FindOnPath(command) is null)
+                    {
+                        problems.Add($"{review.Agent}: '{command}' of the harness '{agent.Harness}' is not on the PATH of this machine.");
+                    }
+
+                    found.Add($"{review.Agent} ({$"{agent.Harness} {agent.Model ?? harness.DefaultModel}".Trim()})");
+                }
+                catch (ConfigException ex)
+                {
+                    problems.Add($"{review.Agent}: {ex.Message}");
                 }
             }
         }
         catch (GitException ex)
         {
-            return new CheckResult("Projects", name, CheckStatus.Warn, $"cannot look for the skills on {baseRef}: {ex.Message}");
+            return new CheckResult("Projects", name, CheckStatus.Warn, $"cannot look for the agents on {baseRef}: {ex.Message}");
         }
 
-        return missing.Count == 0
-            ? new CheckResult("Projects", name, CheckStatus.Ok, string.Join(", ", project.Reviews.Select(r => r.Name)))
-            : new CheckResult("Projects", name, CheckStatus.Fail, $"No skill file on {baseRef} for {string.Join(", ", missing)}. Every run that needs the review would stop.",
-                "Commit the skill to the base branch, or correct 'reviews'. A link does not count; name the real file.");
+        return problems.Count == 0
+            ? new CheckResult("Projects", name, CheckStatus.Ok, string.Join(", ", found))
+            : new CheckResult("Projects", name, CheckStatus.Fail, $"{string.Join(" ", problems)} Every run that needs the review would stop.",
+                $"Repair the file in .agents/agents/ on {baseRef}, or correct 'reviews'. A link does not count; it has to be a real file.");
     }
 
     private static CheckResult CheckPort(FactoryConfig config, bool daemonRunning)

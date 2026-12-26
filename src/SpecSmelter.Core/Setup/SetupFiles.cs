@@ -9,15 +9,21 @@ namespace SpecSmelter.Core.Setup;
 public static partial class SetupFiles
 {
     /// <summary>A commented <c>factory.yaml</c> with what was found about the project.</summary>
-    public static string FactoryYaml(IReadOnlyList<GateOptions> gates, string? user, bool azure, string? branch = null)
+    /// <param name="gates">The commands that were found.</param>
+    /// <param name="user">The person to name in the file, if known.</param>
+    /// <param name="azure">The tickets are in Azure Boards.</param>
+    /// <param name="branch">The base branch, if it is not the default one.</param>
+    /// <param name="hasCi">CI runs the commands already, so they are only a suggestion.</param>
+    public static string FactoryYaml(IReadOnlyList<GateOptions> gates, string? user, bool azure, string? branch = null, bool hasCi = false)
     {
         var b = new StringBuilder();
         b.AppendLine("# Settings of this repository for SpecSmelter (https://github.com/marklechtermann/specsmelter).");
         b.AppendLine("# Every factory that works on this repository reads this file from the base branch,");
         b.AppendLine("# on a laptop as on a server. Agents cannot change it. No secrets belong in here.");
         b.AppendLine();
-        b.AppendLine("# People who may start the factory, answer agents and release automatic merges.");
-        b.AppendLine($"authorizedUsers: [{(user is null ? "" : Quote(user))}]" + (user is null ? "   # add yourself; an empty list means everybody with access" : ""));
+        b.AppendLine("# Optional: only these people may start the factory, answer agents and release automatic merges.");
+        b.AppendLine("# Empty: everybody who may set labels in this repository.");
+        b.AppendLine($"authorizedUsers: [{(user is null ? "" : Quote(user))}]");
         b.AppendLine("# People to mention when the factory needs a person.");
         b.AppendLine($"notify: [{(user is null ? "" : Quote(user))}]");
         b.AppendLine();
@@ -25,13 +31,17 @@ public static partial class SetupFiles
         b.AppendLine("# on the spec; the factory waits until that is done.");
         b.AppendLine("requireSpecApproval: false");
         b.AppendLine();
-        b.AppendLine("# The script gate: these commands must succeed before a review starts. Each run works in");
-        b.AppendLine("# a fresh worktree, so install packages first. Put your strictest checks here.");
-        if (gates.Count == 0)
+        b.AppendLine("# CI checks the draft pull request while the reviews run; both must be green. Gates are optional:");
+        b.AppendLine("# commands that SpecSmelter runs itself before it pushes. Use them if there is no CI, or if CI");
+        b.AppendLine("# is slow. Each run works in a fresh worktree, so install packages first.");
+        if (gates.Count == 0 || hasCi)
         {
             b.AppendLine("gates: []");
-            b.AppendLine("#  - name: test");
-            b.AppendLine("#    run: make test");
+            foreach (var gate in gates.DefaultIfEmpty(new GateOptions { Name = "test", Run = "make test" }))
+            {
+                b.AppendLine($"#  - name: {Quote(gate.Name)}");
+                b.AppendLine($"#    run: {Quote(gate.Run)}");
+            }
         }
         else
         {
@@ -44,12 +54,15 @@ public static partial class SetupFiles
         }
 
         b.AppendLine();
+        b.AppendLine("# true: reviews start only when CI is green. Slower, but no review is wasted on red CI.");
+        b.AppendLine("ciBeforeReview: false");
+        b.AppendLine();
         b.AppendLine("# Reviews with a special focus, besides the general one against ticket and spec. Each runs as its");
         b.AppendLine("# own agent, all at the same time, and all must approve. Without paths a review runs for every change.");
-        b.AppendLine("# The skill files must be on the base branch. Every review costs tokens in every round.");
+        b.AppendLine("# The file .agents/agents/web-api.md on the base branch says what to look for, and with which model.");
+        b.AppendLine("# Every review costs tokens in every round.");
         b.AppendLine("# reviews:");
-        b.AppendLine("#   - name: web-api");
-        b.AppendLine("#     skill: .agents/skills/web-api-review/SKILL.md");
+        b.AppendLine("#   - agent: web-api");
         b.AppendLine("#     paths: [src/Api/]");
         b.AppendLine();
         b.AppendLine("# Merging without a person. off: people merge. shadow: SpecSmelter only reports what it would");
@@ -134,6 +147,127 @@ public static partial class SetupFiles
         }
 
         return IsOnlyAnAddition(text, added) ? added : null;
+    }
+
+    /// <summary>
+    /// Takes the entry at <paramref name="position"/> out of the machine config without touching anything
+    /// else in the text. Returns null when that is not safe; then a person removes the entry.
+    /// </summary>
+    public static string? RemoveProject(string yaml, int position)
+    {
+        var text = yaml.ReplaceLineEndings("\n");
+        var root = ProjectFile.LoadMapping(text, "config");
+        var key = root.Children.Keys.OfType<YamlScalarNode>().FirstOrDefault(k => k.Value == "projects");
+        if (key is null || root.Children[key] is not YamlSequenceNode sequence || position < 0 || position >= sequence.Children.Count
+            || sequence.Style == YamlDotNet.Core.Events.SequenceStyle.Flow)
+        {
+            return null;
+        }
+
+        // The entry ends before the next one, before the next key, or with the file. Comments in front of what follows stay.
+        var lines = text.Split('\n').ToList();
+        var first = (int)sequence.Children[position].Start.Line - 1;
+        var after = position + 1 < sequence.Children.Count
+            ? (int)sequence.Children[position + 1].Start.Line - 1
+            : root.Children.Keys.Select(k => (int)k.Start.Line - 1).Where(l => l > first).DefaultIfEmpty(lines.Count).Min();
+        while (after - 1 > first && (lines[after - 1].Trim().Length == 0 || lines[after - 1].TrimStart().StartsWith('#')))
+        {
+            after--;
+        }
+
+        lines.RemoveRange(first, after - first);
+        if (sequence.Children.Count == 1)
+        {
+            var line = (int)key.Start.Line - 1;
+            var rest = EmptyListRegex().Replace(lines[line], "");
+            lines[line] = "projects: []" + (rest.StartsWith('#') ? "  " : "") + rest;
+        }
+
+        var removed = string.Join('\n', lines);
+        return IsOnlyARemoval(text, removed, position) ? removed : null;
+    }
+
+    /// <summary>
+    /// Sets <c>autoMerge.mode</c> in a <c>factory.yaml</c> to <c>on</c> without touching anything else in
+    /// the text. Returns null when that is not safe; then a person changes it.
+    /// </summary>
+    public static string? SwitchAutoMergeOn(string yaml)
+    {
+        var text = yaml.ReplaceLineEndings("\n");
+        var root = ProjectFile.LoadMapping(text, ProjectFile.FileName);
+        var key = root.Children.Keys.OfType<YamlScalarNode>().FirstOrDefault(k => k.Value == "autoMerge");
+        var lines = text.Split('\n').ToList();
+        if (key is null)
+        {
+            lines = [.. text.TrimEnd('\n').Split('\n'), "", "autoMerge:", "  mode: on", ""];
+        }
+        else if (root.Children[key] is YamlMappingNode { Style: not YamlDotNet.Core.Events.MappingStyle.Flow } options)
+        {
+            var mode = options.Children.FirstOrDefault(c => c.Key is YamlScalarNode { Value: "mode" }).Value;
+            if (mode is null)
+            {
+                lines.Insert((int)key.Start.Line, new string(' ', (int)options.Start.Column - 1) + "mode: on");
+            }
+            else
+            {
+                var line = (int)mode.Start.Line - 1;
+                if (mode.End.Line != mode.Start.Line)
+                {
+                    return null;
+                }
+
+                lines[line] = lines[line][..((int)mode.Start.Column - 1)] + "on" + lines[line][((int)mode.End.Column - 1)..];
+            }
+        }
+        else
+        {
+            return null;
+        }
+
+        var changed = string.Join('\n', lines);
+        return IsOnlyTheMode(text, changed) ? changed : null;
+    }
+
+    private static bool IsOnlyTheMode(string before, string after)
+    {
+        try
+        {
+            var changed = ProjectFile.ParseMapping(after, ProjectFile.FileName);
+            return ProjectFile.Text(changed, ["autoMerge", "mode"]) == AutoMergeModes.On
+                && ProjectFile.Write(WithoutMode(ProjectFile.ParseMapping(before, ProjectFile.FileName))) == ProjectFile.Write(WithoutMode(changed));
+        }
+        catch (ConfigException)
+        {
+            return false;
+        }
+
+        static YamlMappingNode WithoutMode(YamlMappingNode node)
+        {
+            if (ProjectFile.Find(node, ["autoMerge"]) is YamlMappingNode options)
+            {
+                options.Children.Remove(new YamlScalarNode("mode"));
+                if (options.Children.Count == 0)
+                {
+                    node.Children.Remove(new YamlScalarNode("autoMerge"));
+                }
+            }
+
+            return node;
+        }
+    }
+
+    private static bool IsOnlyARemoval(string before, string after, int position)
+    {
+        try
+        {
+            var old = ConfigLoader.Parse(before);
+            old.Projects.RemoveAt(position);
+            return ConfigLoader.Serialize(old) == ConfigLoader.Serialize(ConfigLoader.Parse(after));
+        }
+        catch (ConfigException)
+        {
+            return false;
+        }
     }
 
     /// <summary>The entry as text, also shown to people who have to add it by hand.</summary>

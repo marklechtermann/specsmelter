@@ -1,5 +1,6 @@
 using SpecSmelter.Core.Domain;
 using SpecSmelter.Core.Runners;
+using SpecSmelter.Core.Setup;
 
 namespace SpecSmelter.Tests;
 
@@ -316,6 +317,21 @@ public sealed partial class FactoryEngineTests
 
         Assert.Single(f.Store.OpenRuns());
         Assert.Contains(f.Context.Health.Waiting, w => w.Contains("spec 10", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Tickets_without_a_spec_run_at_the_same_time()
+    {
+        using var f = new Factory(c => c.Factory.MaxParallelRuns = 3);
+        foreach (var (id, file) in new[] { "1", "2", "3" }.Zip(Demo.Files))
+        {
+            f.AddTicket(id, Demo.TicketTitle(file), inSpec: false, acceptanceCriteria: false, description: Demo.TicketText(file));
+        }
+
+        await f.TickAsync();
+
+        Assert.Equal(["1", "2", "3"], f.Store.OpenRuns().Select(r => r.WorkItemId).Order(StringComparer.Ordinal));
+        Assert.All(f.Store.OpenRuns(), r => Assert.Equal(FactoryState.Running, r.State));
     }
 
     [Fact]

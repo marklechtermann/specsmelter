@@ -5,8 +5,8 @@
 const STAGES = [
   { key: "ready", label: "Ready", sub: "waiting in trackers" },
   { key: "claimed", label: "Claimed", sub: "intake passed" },
-  { key: "running", label: "Running", sub: "agent + script gate" },
-  { key: "review", label: "Review", sub: "independent reviewer" },
+  { key: "running", label: "Running", sub: "agent at work" },
+  { key: "review", label: "Review", sub: "CI and reviews" },
   { key: "published", label: "Published", sub: "PR waits for merge" },
   { key: "done", label: "Done", sub: "merged" },
 ];
@@ -22,8 +22,9 @@ const PHASE_LABEL = {
   implementing: "Agent is implementing",
   awaitinganswer: "Waiting for an answer",
   gating: "Running the script gate",
-  repairing: "Repairing after a red gate",
+  repairing: "Repairing after a red check",
   openingpullrequest: "Opening the draft pull request",
+  waitingforchecks: "CI is testing the change",
   reviewing: "Independent review",
   fixing: "Fixing review findings",
   publishing: "Publishing the pull request",
@@ -32,7 +33,9 @@ const PHASE_LABEL = {
   followingup: "Working on CI, feedback or a conflict",
 };
 
-const BUSY_PHASES = new Set(["intake", "preparing", "implementing", "gating", "repairing", "openingpullrequest", "reviewing", "fixing", "publishing", "followingup"]);
+const STEP_LABEL = { todo: "not started", active: "now", done: "done", person: "needs a person" };
+
+const BUSY_PHASES = new Set(["intake", "preparing", "implementing", "gating", "repairing", "openingpullrequest", "waitingforchecks", "reviewing", "fixing", "publishing", "followingup"]);
 const OPEN_STATES = new Set(["ready", "claimed", "running", "review", "published", "needsinfo", "needshuman"]);
 
 const state = { token: null, status: null, openRuns: [], history: [], drawerRun: null, drawerFile: null, online: false };
@@ -72,6 +75,12 @@ function link(url, text) {
   const href = safeUrl(url);
   if (!href) return el("span", { class: "sub", text: text });
   return el("a", { href, target: "_blank", rel: "noopener noreferrer", onclick: (e) => e.stopPropagation(), text });
+}
+
+// Threads open through this page, which signs the browser in to T3 Code. Older runs still hold a link to T3's hosted app.
+function threadLink(url, text) {
+  const thread = /\/threads\/[^/?#]+\/[^/?#]+$/.exec(url);
+  return link(thread ? "/t3" + thread[0] : "/t3", text);
 }
 
 function ago(iso) {
@@ -135,6 +144,30 @@ function mergeNote(r) {
   return (verdict === "waiting" ? "Automatic merge waits: " : "A person merges: ") + a.reasons.join(" ");
 }
 
+/** Where the run is: the steps, what happens now and why, and what comes next. */
+function progressView(r) {
+  const p = state.status && state.status.progress && state.status.progress[r.runId];
+  if (!p) return null;
+  const wait = p.until ? [p.until, "at most "] : p.atNextPoll && !state.status.paused ? [state.status.nextPollAt, "next check in "] : null;
+  return el("div", { class: "progress" + (p.needsPerson ? " needs-person" : "") },
+    el("ol", { class: "steps" }, p.steps.map((s) =>
+      el("li", { class: "step step-" + norm(s.state), title: `${s.name}: ${STEP_LABEL[norm(s.state)]}`, "aria-current": norm(s.state) === "active" || norm(s.state) === "person" ? "step" : null }, s.name))),
+    el("dl", { class: "now-next" },
+      el("dt", { text: "Now" }),
+      el("dd", {},
+        el("div", { class: "now" }, p.needsPerson ? null : el("span", { class: "spinner" }),
+          el("div", {}, el("strong", { text: p.now }), " ",
+            wait ? el("span", { class: "sub countdown", "data-until": wait[0], "data-before": wait[1], text: countdownText(wait[0], wait[1]) }) : null)),
+        p.detail ? el("div", { class: "sub", text: p.detail }) : null,
+        r.lastError ? el("div", { class: "warn problem", title: r.lastError, text: "The last try failed, SpecSmelter tries again: " + r.lastError }) : null),
+      p.next ? [el("dt", { text: "Next" }), el("dd", { text: p.next })] : null));
+}
+
+function countdownText(iso, before) {
+  const seconds = (new Date(iso).getTime() - Date.now()) / 1000;
+  return seconds <= 0 ? "any moment" : before + span(seconds);
+}
+
 function toast(message, isError) {
   const node = $("toast");
   node.textContent = message;
@@ -180,6 +213,7 @@ function renderHeader(s) {
   else { pill.className = "pill pill-running"; pill.textContent = "running"; }
 
   $("meta").textContent = `v${s.version} · pid ${s.pid} · ${s.host} · ${s.projects.length} project(s)`;
+  $("btn-t3").hidden = s.runner !== "t3";
   $("btn-pause").textContent = s.paused ? "Resume" : "Pause";
   $("btn-pause").title = s.paused ? "Take new tickets again" : "Stop taking new tickets";
   $("sig-approved").textContent = s.signals.specApproved;
@@ -202,6 +236,7 @@ function renderStats(s) {
 }
 
 function tickCountdown() {
+  for (const node of document.querySelectorAll("[data-until]")) node.textContent = countdownText(node.dataset.until, node.dataset.before);
   const s = state.status;
   if (!s) return;
   if (s.paused) { $("next-poll").textContent = "paused"; return; }
@@ -249,7 +284,7 @@ function renderAttention(runs) {
         el("div", { class: "run-links" },
           r.workItemUrl ? link(r.workItemUrl, "ticket") : null,
           r.pullRequestUrl ? link(r.pullRequestUrl, `PR #${r.pullRequestNumber ?? ""}`) : null,
-          r.threadLink ? link(r.threadLink, "agent thread") : null)),
+          r.threadLink ? threadLink(r.threadLink, "agent thread") : null)),
       el("div", { class: "attention-since", text: ago(r.waitingSince || r.updatedAt) }))));
 }
 
@@ -258,7 +293,7 @@ function renderActive(runs, s) {
   $("active-hint").textContent = active.length ? `${active.length} run(s) in flight` : "";
   if (active.length === 0) {
     const reason = s.paused ? "The factory is paused. Resume it to take new tickets."
-      : s.projects.length === 0 ? "No projects yet. Run 'specsmelter init' in your repository."
+      : s.projects.length === 0 ? "No projects yet. Run 'specsmelter add' in your repository."
       : `Nothing in flight. Label a spec or a ticket "${s.signals.ready}" and it shows up here after the next poll.`;
     $("active").replaceChildren(el("div", { class: "empty", text: reason }));
     return;
@@ -267,11 +302,12 @@ function renderActive(runs, s) {
   $("active").replaceChildren(...active.map((r) => {
     const phase = norm(r.phase);
     const st = norm(r.state);
+    const progress = progressView(r);
     return el("div", { class: "run", "--sc": `var(--${st})`, onclick: () => openRun(r.runId) },
       el("div", { class: "run-top" }, el("span", { class: "run-id", text: r.runId }), stateChip(r.state)),
       el("div", { class: "run-title", text: r.workItemTitle || "(untitled)" }),
       el("div", { class: "run-ticket", text: `${r.project} · ${r.workItemId}` }),
-      el("div", { class: "run-phase" },
+      progress || el("div", { class: "run-phase" },
         BUSY_PHASES.has(phase) ? el("span", { class: "spinner" }) : null,
         el("span", { text: PHASE_LABEL[phase] || r.phase })),
       el("div", { class: "run-meta" },
@@ -280,11 +316,11 @@ function renderActive(runs, s) {
         r.publishedAt && s.pullRequestRounds ? rounds(r.pullRequestRound, s.pullRequestRounds, "follow-up") : null,
         el("span", { text: [r.harness, r.model].filter(Boolean).join(" ") || "" }),
         el("span", { text: "started " + ago(r.startedAt || r.createdAt) })),
-      phase === "waitingforlimit" && r.retryAt ? el("div", { class: "run-note", text: "Next try " + ago(r.retryAt) }) : null,
-      st === "published" && mergeNote(r) ? el("div", { class: "run-note", text: mergeNote(r) }) : null,
+      !progress && phase === "waitingforlimit" && r.retryAt ? el("div", { class: "run-note", text: "Next try " + ago(r.retryAt) }) : null,
+      !progress && st === "published" && mergeNote(r) ? el("div", { class: "run-note", text: mergeNote(r) }) : null,
       el("div", { class: "run-links" },
-        r.threadLink ? link(r.threadLink, "agent thread") : null,
-        ...(r.currentReviews || []).filter((v) => v.threadLink).map((v) => link(v.threadLink, reviewLabel(r, v) + " thread")),
+        r.threadLink ? threadLink(r.threadLink, "agent thread") : null,
+        ...(r.currentReviews || []).filter((v) => v.threadLink).map((v) => threadLink(v.threadLink, reviewLabel(r, v) + " thread")),
         r.pullRequestUrl ? link(r.pullRequestUrl, `PR #${r.pullRequestNumber ?? ""}`) : null,
         r.workItemUrl ? link(r.workItemUrl, "ticket") : null));
   }));
@@ -300,9 +336,19 @@ function reviewState(v) {
   return v.threadId ? "at work" : "waits to start";
 }
 
+function renderNotices(s) {
+  const waiting = s.projects.filter((p) => p.enabled && p.settingsWarning);
+  $("notices").hidden = waiting.length === 0;
+  $("notices").replaceChildren(...waiting.map((p) =>
+    el("div", { class: "callout callout-warn" },
+      el("strong", { text: `${p.name}: the project settings need you` }),
+      el("div", { text: p.settingsWarning }),
+      el("div", { class: "sub", text: "The factory looks again at every poll. This note goes away by itself." }))));
+}
+
 function renderProjects(s) {
   if (s.projects.length === 0) {
-    $("projects").replaceChildren(el("div", { class: "empty" }, "No projects yet. Run ", el("code", { text: "specsmelter init" }), " in your repository."));
+    $("projects").replaceChildren(el("div", { class: "empty" }, "No projects yet. Run ", el("code", { text: "specsmelter add" }), " in your repository."));
     return;
   }
 
@@ -323,7 +369,7 @@ function renderProjects(s) {
 
     return el("tr", {},
       el("td", {}, el("strong", { text: p.name }), el("div", { class: "sub", text: p.localPath }),
-        el("div", { class: "sub", title: p.settingsWarning, text: "settings: " + (p.settingsSource || "machine config") + (p.settingsWarning ? " (!)" : "") })),
+        el("div", { class: p.settingsWarning ? "warn" : "sub", title: p.settingsWarning, text: "settings: " + (p.settingsSource || "machine config") + (p.settingsWarning ? ", see the note above" : "") })),
       el("td", {}, link(p.trackerUrl, p.trackerTarget), el("div", { class: "sub", text: (p.tracker === "azure-devops" ? "Azure Boards" : "GitHub Issues") + (p.board ? ` + board (${p.board})` : "") })),
       el("td", {}, el("span", { text: p.repository }), el("div", { class: "sub", text: `${p.repositoryKind} · ${p.baseBranch}` })),
       el("td", {}, el("span", { text: p.implement.harness }), el("span", { class: "sub", text: " → " + p.review.harness }),
@@ -440,14 +486,14 @@ async function renderDrawer() {
   add("Reviewer", [r.reviewHarness, r.reviewModel].filter(Boolean).join(" "));
   add("Rounds", `repair ${r.repairRound}, review ${r.reviewRound}, follow-up ${r.pullRequestRound}`);
   add("Script gate", r.gateSummary);
-  add("Agent thread", r.threadLink ? link(r.threadLink, r.threadId || r.threadLink) : r.threadId);
+  add("Agent thread", r.threadLink ? threadLink(r.threadLink, r.threadId || r.threadLink) : r.threadId);
   add("Pull request", r.pullRequestUrl ? link(r.pullRequestUrl, `#${r.pullRequestNumber ?? ""} ${r.pullRequestUrl}`) : null);
   add("Merge", mergeNote(r));
   add("Usage", usageText(r.usage));
   add("Created", stamp(r.createdAt));
   add("Finished", r.finishedAt ? stamp(r.finishedAt) : null);
 
-  const parts = [kv];
+  const parts = [progressView(r), kv].filter(Boolean);
   if (r.question) parts.push(el("div", { class: "callout callout-warn", text: r.question }));
   if (r.lastError) parts.push(el("div", { class: "callout callout-error", text: r.lastError }));
   if (r.summary) parts.push(el("div", {}, el("div", { class: "section-title", text: "Agent summary" }), el("div", { class: "callout", text: r.summary })));
@@ -458,7 +504,8 @@ async function renderDrawer() {
   list("Acceptance criteria", (r.proofs || []).map((p) => [el("span", { text: p.criterion }), el("div", { class: "sub", text: p.proof || "no proof given" })]));
   list("Current round of reviews", (r.currentReviews || []).map((v) => [
     el("strong", { text: v.name + " " }), reviewState(v),
-    v.threadLink ? el("span", {}, " ", link(v.threadLink, "thread")) : null]));
+    v.harness ? el("span", { class: "sub", text: " " + [v.harness, v.model].filter(Boolean).join(" ") }) : null,
+    v.threadLink ? el("span", {}, " ", threadLink(v.threadLink, "thread")) : null]));
   list("Reviews", (r.reviews || []).map((v) => [
     el("strong", { text: `${v.number}. ${v.name}: ${v.verdict} ` }), v.summary,
     v.findings.map((f) => el("div", { class: "sub", text: f })),
@@ -573,6 +620,7 @@ async function refresh() {
     renderPipeline(status);
     renderAttention(open);
     renderActive(open, status);
+    renderNotices(status);
     renderProjects(status);
     renderMetrics(metrics);
     renderHistory(history);

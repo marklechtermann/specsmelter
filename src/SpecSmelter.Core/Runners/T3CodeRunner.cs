@@ -11,8 +11,13 @@ namespace SpecSmelter.Core.Runners;
 /// The factory owner watches and steers each run in T3 Code; SpecSmelter keeps all factory state.
 /// T3 Code holds no factory state and never gets tracker credentials from SpecSmelter.
 /// </summary>
-public sealed partial class T3CodeRunner(T3Options options, IProcessRunner processes) : IRunner
+public sealed partial class T3CodeRunner(T3Options options, IProcessRunner processes, ServerOptions? server = null) : IRunner
 {
+    /// <summary>The page of SpecSmelter that signs a browser in to T3 Code and sends it there.</summary>
+    public const string SignInPath = "/t3";
+
+    private readonly ServerOptions _server = server ?? new ServerOptions();
+
     public string Kind => RunnerKinds.T3;
 
     public async Task PrepareAsync(string repositoryPath, CancellationToken cancellationToken)
@@ -78,7 +83,57 @@ public sealed partial class T3CodeRunner(T3Options options, IProcessRunner proce
             return new RunnerStatus(RunnerActivity.Unknown, Error: result.Combined);
         }
 
-        return ParseStatus(result.StdOut);
+        var status = ParseStatus(result.StdOut);
+        return status with { Link = LocalLink(status.Link) };
+    }
+
+    /// <summary>
+    /// T3 Code links to its hosted web app. SpecSmelter leads to the T3 Code of this machine instead,
+    /// through its own page, which signs the browser in.
+    /// </summary>
+    public string? LocalLink(string? link)
+    {
+        if (link is null)
+        {
+            return null;
+        }
+
+        var match = Uri.TryCreate(link, UriKind.Absolute, out var uri) ? ThreadPathRegex().Match(uri.AbsolutePath) : Match.Empty;
+        return _server.PublicUrl(_server.Port) + SignInPath + (match.Success ? match.Value : "");
+    }
+
+    /// <summary>
+    /// A link into the T3 Code of this machine that signs one browser in, once. The token is in the
+    /// fragment, which browsers do not send to servers.
+    /// </summary>
+    /// <param name="path">The page in T3 Code, starting with a slash.</param>
+    public async Task<string> SignInLinkAsync(string path, CancellationToken cancellationToken)
+    {
+        List<string> args = ["auth", "pairing", "create", "--ttl", "2m", "--label", "SpecSmelter", "--json"];
+        if (!string.IsNullOrWhiteSpace(options.BaseDir))
+        {
+            args.AddRange(["--base-dir", AppPaths.ExpandHome(options.BaseDir)]);
+        }
+
+        var result = await RunAsync(args, null, cancellationToken);
+        if (!result.Success)
+        {
+            throw new RunnerException($"t3 auth pairing create failed ({result.ExitCode}): {result.StdErr.Trim()}");
+        }
+
+        string? token = null;
+        try
+        {
+            token = Text(JsonNode.Parse(result.StdOut)?["credential"]);
+        }
+        catch (JsonException)
+        {
+        }
+
+        // The output is not part of the message: it may hold the token in another shape.
+        return token is null
+            ? throw new RunnerException("t3 auth pairing create printed no token that SpecSmelter can read.")
+            : $"{_server.PublicUrl(options.Port)}{path}#token={Uri.EscapeDataString(token)}";
     }
 
     public async Task<RunnerHandle> SendAsync(RunnerHandle handle, RunnerFollowUp followUp, CancellationToken cancellationToken)
@@ -97,6 +152,15 @@ public sealed partial class T3CodeRunner(T3Options options, IProcessRunner proce
     /// turn. The engine keeps the run slot taken until the thread ends.
     /// </summary>
     public Task<bool> StopAsync(RunnerHandle handle, CancellationToken cancellationToken) => Task.FromResult(false);
+
+    public async Task SettleAsync(RunnerHandle handle, CancellationToken cancellationToken)
+    {
+        var result = await T3Async(["thread", "settle", handle.Id], null, cancellationToken);
+        if (!result.Success)
+        {
+            throw new RunnerException($"t3 thread settle failed ({result.ExitCode}): {result.Combined}");
+        }
+    }
 
     public Task CleanupAsync(RunnerHandle handle, string repositoryPath, CancellationToken cancellationToken)
     {
@@ -189,17 +253,19 @@ public sealed partial class T3CodeRunner(T3Options options, IProcessRunner proce
             all.InsertRange(2, ["--base-dir", AppPaths.ExpandHome(options.BaseDir)]);
         }
 
-        var executable = ProcessRunner.FindOnPath(options.Executable) ?? options.Executable;
-        return await processes.RunAsync(
+        return await RunAsync(all, stdin, cancellationToken);
+    }
+
+    private Task<ProcessResult> RunAsync(IReadOnlyList<string> args, string? stdin, CancellationToken cancellationToken) =>
+        processes.RunAsync(
             new ProcessSpec
             {
-                FileName = executable,
-                Arguments = all,
+                FileName = ProcessRunner.FindOnPath(options.Executable) ?? options.Executable,
+                Arguments = args,
                 StandardInput = stdin,
                 Timeout = TimeSpan.FromMinutes(2),
             },
             cancellationToken);
-    }
 
     private static string? Text(JsonNode? node) =>
         node is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s) ? s : null;
@@ -209,4 +275,7 @@ public sealed partial class T3CodeRunner(T3Options options, IProcessRunner proce
 
     [GeneratedRegex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")]
     private static partial Regex GuidRegex();
+
+    [GeneratedRegex("/threads/[^/]+/[^/]+$")]
+    private static partial Regex ThreadPathRegex();
 }

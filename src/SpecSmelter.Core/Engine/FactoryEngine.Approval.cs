@@ -77,7 +77,7 @@ public sealed partial class FactoryEngine
         {
             await context.Tracker.CommentAsync(specId, $"{TrackerText.CommentPrefix}\n\n{text}", cancellationToken);
             _store.SetSetting(key, reason);
-            _bus.Publish("spec", $"{context.Name}: spec {specId} waits for `{signal}`.");
+            Announce("spec", $"{context.Name}: spec {specId} waits for `{signal}`.");
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {

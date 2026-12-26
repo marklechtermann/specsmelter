@@ -10,6 +10,8 @@ public sealed class FactoryConfig
 {
     public ServerOptions Server { get; set; } = new();
 
+    public LoggingOptions Logging { get; set; } = new();
+
     public FactoryOptions Factory { get; set; } = new();
 
     public SignalOptions Signals { get; set; } = new();
@@ -56,6 +58,27 @@ public sealed class ServerOptions
     public string Bind { get; set; } = "127.0.0.1";
 
     public int Port { get; set; } = 7878;
+
+    /// <summary>The host name or IP address under which people reach this machine. All links to SpecSmelter and T3 Code use it.</summary>
+    public string PublicHost { get; set; } = "localhost";
+
+    /// <summary>The address of a service on this machine as people reach it, for example <c>http://localhost:7878</c>.</summary>
+    public string PublicUrl(int port) =>
+        string.Create(System.Globalization.CultureInfo.InvariantCulture, $"http://{(PublicHost.Contains(':', StringComparison.Ordinal) ? $"[{PublicHost.Trim('[', ']')}]" : PublicHost)}:{port}");
+}
+
+public sealed class LoggingOptions
+{
+    public const string LevelVariable = "SPECSMELTER_LOG_LEVEL";
+
+    /// <summary><c>info</c> shows polls, runs and changes; <c>debug</c> also every command and request.</summary>
+    public string Level { get; set; } = "info";
+
+    /// <summary>The environment variable wins over the config, so a person can look closer without editing it.</summary>
+    public static string EffectiveLevel(LoggingOptions options, Func<string, string?> environment) =>
+        environment(LevelVariable) is { Length: > 0 } level ? level.Trim().ToLowerInvariant() : options.Level;
+
+    public static bool IsKnown(string level) => level is "debug" or "info" or "warn";
 }
 
 public sealed class FactoryOptions
@@ -70,7 +93,14 @@ public sealed class FactoryOptions
 
     public int GateTimeoutMinutes { get; set; } = 20;
 
-    /// <summary>Script gate repair rounds before the run goes to needs-human.</summary>
+    /// <summary>
+    /// How long a run waits for CI on the draft pull request, before it is published or, with
+    /// <see cref="ProjectOptions.CiBeforeReview"/>, before the review. After that it goes on without a
+    /// result. 0 does not wait; red CI then goes back to the agent after publishing.
+    /// </summary>
+    public int ChecksWaitMinutes { get; set; } = 60;
+
+    /// <summary>Repair rounds after a red script gate or red CI, before the run goes to needs-human. Each review round starts the count again.</summary>
     public int RepairRounds { get; set; } = 2;
 
     /// <summary>Review and fix rounds before the run goes to needs-human.</summary>
@@ -170,6 +200,9 @@ public sealed class T3Options
 
     /// <summary>Optional T3 Code data directory (<c>--base-dir</c>).</summary>
     public string? BaseDir { get; set; }
+
+    /// <summary>The port of the T3 Code web page on <see cref="ServerOptions.PublicHost"/>, for links.</summary>
+    public int Port { get; set; } = 3773;
 
     /// <summary>Register a project's local path in T3 Code if it is not a T3 project yet.</summary>
     public bool AutoAddProjects { get; set; } = true;
@@ -297,11 +330,24 @@ public sealed class ProjectOptions
     /// </summary>
     public bool RequireSpecApproval { get; set; }
 
+    /// <summary>
+    /// Reviews start only when CI is green on the draft pull request. Off by default: CI and reviews run
+    /// at the same time, and both must be green before the pull request is published.
+    /// </summary>
+    public bool CiBeforeReview { get; set; }
+
     /// <summary>The ticket description must contain an "Acceptance criteria" section.</summary>
     public bool RequireAcceptanceCriteria { get; set; } = true;
 
-    /// <summary>People allowed to set the ready signal (GitHub logins, Azure DevOps unique names). Empty means anyone.</summary>
+    /// <summary>
+    /// Optional: the only people who may set the signals (GitHub logins, Azure DevOps unique names).
+    /// Empty means everybody whom the tracker lets set them.
+    /// </summary>
     public List<string> AuthorizedUsers { get; set; } = [];
+
+    /// <summary>Does a signal count that this person set?</summary>
+    public bool MayRelease(string person) =>
+        AuthorizedUsers.Count == 0 || AuthorizedUsers.Contains(person, StringComparer.OrdinalIgnoreCase);
 
     /// <summary>People to @mention when the factory needs a human.</summary>
     public List<string> Notify { get; set; } = [];
@@ -347,7 +393,14 @@ public sealed class ProjectOptions
     [YamlIgnore]
     public string? SettingsError { get; set; }
 
-    /// <summary>The place of the project in the machine config.</summary>
+    /// <summary>
+    /// Neither the repository nor the machine config has settings for the project. It waits for its
+    /// <c>factory.yaml</c>, because an agent must not start without the rules of the project.
+    /// </summary>
+    [YamlIgnore]
+    public bool SettingsMissing { get; set; }
+
+    /// <summary>The place of the project in the machine config, or -1 when it is not in there any more.</summary>
     [YamlIgnore]
     public int Position { get; set; }
 }
@@ -355,11 +408,11 @@ public sealed class ProjectOptions
 /// <summary>A review with a special focus, run by an agent of its own.</summary>
 public sealed class ReviewOptions
 {
-    /// <summary>Lower-case letters, digits and '-'. Shown to people and part of branch and file names.</summary>
-    public string Name { get; set; } = "";
-
-    /// <summary>The skill file in the repository. Agents cannot change it.</summary>
-    public string Skill { get; set; } = "";
+    /// <summary>
+    /// The name of the review and of its <see cref="AgentFile"/> in the repository. Lower-case letters,
+    /// digits and '-'. Shown to people and part of branch and file names.
+    /// </summary>
+    public string Agent { get; set; } = "";
 
     /// <summary>Prefixes, file names or globs, like protectedPaths. Empty: the review runs for every change.</summary>
     public List<string> Paths { get; set; } = [];

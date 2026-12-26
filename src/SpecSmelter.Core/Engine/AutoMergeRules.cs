@@ -42,6 +42,9 @@ public sealed record AutoMergeFacts
 
     /// <summary>A merge of this project whose result on the base branch is not known yet.</summary>
     public string? MergeInProgress { get; init; }
+
+    /// <summary>The checks a commit of this project should get.</summary>
+    public ExpectedChecks Expected { get; init; } = ExpectedChecks.None;
 }
 
 /// <summary>What the rules say.</summary>
@@ -49,6 +52,9 @@ public sealed record AutoMergeFacts
 /// <param name="Waiting">Reasons that go away by themselves.</param>
 public sealed record AutoMergeDecision(IReadOnlyList<string> Person, IReadOnlyList<string> Waiting)
 {
+    /// <summary>What <see cref="Waiting"/> is about, for the dashboard.</summary>
+    public IReadOnlyList<MergeWait> Waits { get; init; } = [];
+
     public AutoMergeVerdict Verdict => Person.Count > 0 ? AutoMergeVerdict.Person : Waiting.Count > 0 ? AutoMergeVerdict.Waiting : AutoMergeVerdict.Passed;
 }
 
@@ -58,16 +64,19 @@ public sealed record AutoMergeDecision(IReadOnlyList<string> Person, IReadOnlyLi
 /// </summary>
 public static class AutoMergeRules
 {
-    /// <summary>Hosts register the checks of a new commit one after the other.</summary>
+    /// <summary>Hosts register the checks of a new commit one after the other. Applies while it is not known which ones there are.</summary>
     public static readonly TimeSpan ChecksAppearWithin = TimeSpan.FromMinutes(2);
 
     /// <summary>A check that ran before and does not start again in this time is missing for good.</summary>
     public static readonly TimeSpan MissingChecksAfter = TimeSpan.FromMinutes(30);
 
+    public const string NotReleased = "Nobody released it for an automatic merge.";
+
     public static AutoMergeDecision Decide(AutoMergeFacts facts)
     {
         var person = new List<string>();
         var waiting = new List<string>();
+        var waits = new List<MergeWait>();
         var run = facts.Run;
         var pr = facts.PullRequest;
         var options = facts.Project.AutoMerge;
@@ -75,7 +84,7 @@ public static class AutoMergeRules
         // 1. A person released it, and nobody holds it back.
         if (facts.ReleasedBy is null)
         {
-            person.Add(facts.ReleaseProblem ?? "Nobody released it for an automatic merge.");
+            person.Add(facts.ReleaseProblem ?? NotReleased);
         }
 
         if (facts.ParentChanged is not null)
@@ -117,23 +126,50 @@ public static class AutoMergeRules
         }
 
         var age = run.PushedAt is { } pushed ? facts.Now - pushed : TimeSpan.MaxValue;
-        if (age < ChecksAppearWithin)
+        // An earlier commit of the same pull request tells more than other pull requests.
+        var expected = ExpectedChecks.Union(run.SettledChecks.Count > 0 ? run.SettledChecks : facts.Expected.PullRequest, facts.Expected.Required);
+        var missing = run.KnownChecks.Except(pr.Checks.Select(c => c.Name), StringComparer.Ordinal).ToList();
+        var toCome = expected.Distinct(StringComparer.Ordinal).Where(name => !AllStarted([.. expected.Where(n => n == name)], pr.Checks)).Except(missing, StringComparer.Ordinal).ToList();
+        if (age < ChecksAppearWithin && (expected.Count == 0 || toCome.Count > 0))
         {
-            waiting.Add("The commit was pushed a moment ago; CI may not have started all checks yet.");
+            Wait(MergeWait.ChecksStarting, "The change was pushed a moment ago. " + (toCome.Count > 0
+                ? $"SpecSmelter waits up to two minutes for these checks to start: {Some(toCome)}."
+                : "SpecSmelter gives CI up to two minutes to start everything, so that it does not merge before all tests ran."));
         }
-        else if (pr.Checks.Count == 0)
+        else if (pr.Checks.Count == 0 && (missing.Count == 0 || age >= MissingChecksAfter))
         {
             person.Add("The pull request has no CI checks.");
         }
-        else if (pr.Checks.All(c => c.State == CheckState.Skipped))
+        else if (pr.Checks.Count > 0 && pr.Checks.All(c => c.State == CheckState.Skipped))
         {
             person.Add("CI skipped every check on this commit, so nothing was tested. If the workflows skip drafts, let them also run on `ready_for_review`.");
         }
 
-        var missing = run.KnownChecks.Except(pr.Checks.Select(c => c.Name), StringComparer.Ordinal).ToList();
         if (missing.Count > 0)
         {
-            (age < MissingChecksAfter ? waiting : person).Add($"Checks that ran on an earlier commit are missing on this one: {Some(missing)}.");
+            var text = $"Checks that ran on an earlier commit are missing on this one: {Some(missing)}.";
+            if (age < MissingChecksAfter)
+            {
+                Wait(MergeWait.ChecksMissing, text);
+            }
+            else
+            {
+                person.Add(text);
+            }
+        }
+
+        var required = facts.Expected.Required.Except(pr.Checks.Select(c => c.Name), StringComparer.Ordinal).Except(missing, StringComparer.Ordinal).ToList();
+        if (required.Count > 0 && age >= ChecksAppearWithin)
+        {
+            var text = $"Checks that the branch rules require did not start: {Some(required)}.";
+            if (age < MissingChecksAfter)
+            {
+                Wait(MergeWait.ChecksMissing, text);
+            }
+            else
+            {
+                person.Add(text);
+            }
         }
 
         if (pr.Checks.Any(c => c.State is CheckState.Failed or CheckState.Stopped))
@@ -143,18 +179,18 @@ public static class AutoMergeRules
 
         if (pr.Checks.Any(c => c.State == CheckState.Pending))
         {
-            waiting.Add($"CI is still running: {Names(pr.Checks, CheckState.Pending)}.");
+            Wait(MergeWait.ChecksRunning, $"CI is still running: {Names(pr.Checks, CheckState.Pending)}.");
         }
 
         // 4. The base branch is healthy, and one merge happens at a time.
         if (facts.BaseChecks.Any(c => c.State == CheckState.Failed))
         {
-            waiting.Add($"The base branch is red: {Names(facts.BaseChecks, CheckState.Failed)}.");
+            Wait(MergeWait.BaseRed, $"The base branch is red: {Names(facts.BaseChecks, CheckState.Failed)}.");
         }
 
         if (facts.MergeInProgress is not null)
         {
-            waiting.Add($"The base branch is still being tested after the merge of {facts.MergeInProgress}.");
+            Wait(MergeWait.BaseTested, $"The base branch is still being tested after the merge of {facts.MergeInProgress}.");
         }
 
         // 5. Nobody asked for something.
@@ -180,7 +216,7 @@ public static class AutoMergeRules
         }
         else if (pr.HasConflicts is null)
         {
-            waiting.Add("The host still checks whether the pull request can be merged.");
+            Wait(MergeWait.Host, "The host still checks whether the pull request can be merged.");
         }
 
         // 7. Small, ordinary changes only.
@@ -212,8 +248,22 @@ public static class AutoMergeRules
             person.Add(problem);
         }
 
-        return new AutoMergeDecision(person, waiting);
+        return new AutoMergeDecision(person, waiting) { Waits = waits };
+
+        void Wait(MergeWait kind, string text)
+        {
+            waits.Add(kind);
+            waiting.Add(text);
+        }
     }
+
+    /// <summary>
+    /// Hosts register checks one after the other, so a green one alone says little. When every check that
+    /// is expected is there, as often as it is expected, no other one has to be waited for.
+    /// </summary>
+    public static bool AllStarted(IReadOnlyCollection<string> expected, IReadOnlyList<CheckInfo> checks) =>
+        expected.Count > 0
+        && expected.GroupBy(n => n, StringComparer.Ordinal).All(g => checks.Count(c => string.Equals(c.Name, g.Key, StringComparison.Ordinal)) >= g.Count());
 
     private static string? ModelProblem(RunRecord run)
     {

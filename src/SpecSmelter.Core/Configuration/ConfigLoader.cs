@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Text.RegularExpressions;
 using SpecSmelter.Core.Domain;
+using SpecSmelter.Core.Engine;
 using YamlDotNet.Core;
 using YamlDotNet.RepresentationModel;
 using YamlDotNet.Serialization;
@@ -40,6 +41,7 @@ public static partial class ConfigLoader
 
         var settings = new RepositorySettings?[projects.Children.Count];
         var errors = new string?[projects.Children.Count];
+        var bare = projects.Children.Select(p => p is YamlMappingNode entry && entry.Children.Keys.All(k => k is YamlScalarNode { Value: "name" or "enabled" or "repository" or "tracker" })).ToArray();
         for (var i = 0; i < projects.Children.Count; i++)
         {
             if (projects.Children[i] is not YamlMappingNode entry || string.IsNullOrWhiteSpace(machine.Projects[i].Repository.LocalPath))
@@ -101,6 +103,13 @@ public static partial class ConfigLoader
             config.Projects[i].SettingsSource = settings[i]?.Source;
             config.Projects[i].SettingsWarning = settings[i]?.Warning;
             config.Projects[i].SettingsError = errors[i];
+            if (bare[i] && settings[i] is { Yaml: null })
+            {
+                var repository = config.Projects[i].Repository;
+                config.Projects[i].SettingsMissing = true;
+                config.Projects[i].SettingsWarning = $"{ProjectFile.FileName} is not on {repository.Remote}/{repository.BaseBranch} yet, so the factory starts nothing here. Run 'specsmelter init' in your own clone of the repository, read the file, then commit and push it.";
+            }
+
             KeepsItsServer(machine.Projects[i], config.Projects[i], paths.ConfigFile);
         }
 
@@ -219,6 +228,7 @@ public static partial class ConfigLoader
     private static FactoryConfig Normalize(FactoryConfig config, string? repositoriesDirectory = null)
     {
         config.Projects ??= [];
+        config.Logging ??= new LoggingOptions();
         config.Harnesses ??= [];
         foreach (var project in config.Projects)
         {
@@ -243,14 +253,12 @@ public static partial class ConfigLoader
                 project.ProtectedPaths.Add(ProjectFile.FileName);
             }
 
-            // So are the skills of the reviews: an agent does not change what judges it. A SKILL.md
-            // speaks for its folder, which holds the files it refers to.
-            foreach (var skill in project.Reviews.Select(r => r.Skill).Where(s => !string.IsNullOrWhiteSpace(s))
-                .Select(s => s.EndsWith("/SKILL.md", StringComparison.OrdinalIgnoreCase) ? s[..^"SKILL.md".Length] : s))
+            // So are the agents of the reviews: an agent does not change what judges it.
+            foreach (var agent in project.Reviews.Where(r => !string.IsNullOrWhiteSpace(r.Agent)).Select(r => AgentFile.PathOf(r.Agent)))
             {
-                if (!project.ProtectedPaths.Contains(skill, StringComparer.OrdinalIgnoreCase))
+                if (DiffScope.Violations([agent], project.ProtectedPaths).Count == 0)
                 {
-                    project.ProtectedPaths.Add(skill);
+                    project.ProtectedPaths.Add(agent);
                 }
             }
 
@@ -317,6 +325,21 @@ public static partial class ConfigLoader
             problems.Add($"server.port {config.Server.Port} is not a valid port.");
         }
 
+        if (config.Runner.T3.Port is < 1 or > 65535)
+        {
+            problems.Add($"runner.t3.port {config.Runner.T3.Port} is not a valid port.");
+        }
+
+        if (Uri.CheckHostName(config.Server.PublicHost.Trim('[', ']')) == UriHostNameType.Unknown)
+        {
+            problems.Add($"server.publicHost '{config.Server.PublicHost}' is not a host name or IP address. Leave out 'http://' and the port.");
+        }
+
+        if (!LoggingOptions.IsKnown(config.Logging.Level))
+        {
+            problems.Add($"logging.level '{config.Logging.Level}' is unknown; use debug, info or warn.");
+        }
+
         if (config.Factory.PollIntervalSeconds < 10)
         {
             problems.Add("factory.pollIntervalSeconds must be at least 10.");
@@ -343,6 +366,11 @@ public static partial class ConfigLoader
         if (config.Factory is { PullRequestRounds: < 0 } or { UsageLimitRetries: < 0 } or { UsageLimitWaitMinutes: < 1 })
         {
             problems.Add("factory.pullRequestRounds and factory.usageLimitRetries must not be negative, factory.usageLimitWaitMinutes must be at least 1.");
+        }
+
+        if (config.Factory.ChecksWaitMinutes < 0)
+        {
+            problems.Add("factory.checksWaitMinutes must not be negative; 0 does not wait for CI.");
         }
 
         var signalNames = config.Signals.PeopleOwned.Concat(config.Signals.FactoryOwned).ToList();
@@ -485,11 +513,6 @@ public static partial class ConfigLoader
         {
             problems.Add($"{where}: autoMerge.maxChangedLines must be at least 1 and autoMerge.maxFixRounds at least 0.");
         }
-
-        if (options.Mode == AutoMergeModes.On && project.AuthorizedUsers.Count == 0)
-        {
-            problems.Add($"{where}: autoMerge.mode 'on' needs authorizedUsers; otherwise anyone who can set a label could have code merged.");
-        }
     }
 
     private static void CheckReviews(ProjectOptions project, string where, List<string> problems)
@@ -499,30 +522,21 @@ public static partial class ConfigLoader
         {
             var review = project.Reviews[i];
             var entry = $"{where}: reviews[{i}]";
-            if (string.IsNullOrWhiteSpace(review.Name))
+            if (string.IsNullOrWhiteSpace(review.Agent))
             {
-                problems.Add($"{entry}: name is required.");
+                problems.Add($"{entry}: agent is required (the name of a file in .agents/agents/, without '.md').");
             }
-            else if (!ReviewNameRegex().IsMatch(review.Name))
+            else if (!ReviewNameRegex().IsMatch(review.Agent))
             {
-                problems.Add($"{entry}: name '{review.Name}' may only contain lower-case letters, digits and '-', and at most 40 of them.");
+                problems.Add($"{entry}: agent '{review.Agent}' may only contain lower-case letters, digits and '-', and at most 40 of them.");
             }
-            else if (review.Name == ReviewRun.General)
+            else if (review.Agent == ReviewRun.General)
             {
                 problems.Add($"{entry}: the name '{ReviewRun.General}' belongs to the review that always runs. Choose another one.");
             }
-            else if (!names.Add(review.Name))
+            else if (!names.Add(review.Agent))
             {
-                problems.Add($"{entry}: the name '{review.Name}' is used twice.");
-            }
-
-            if (string.IsNullOrWhiteSpace(review.Skill))
-            {
-                problems.Add($"{entry}: skill is required (the path of a skill file in the repository).");
-            }
-            else if (!SkillPathRegex().IsMatch(review.Skill) || review.Skill.Split('/').Any(part => part is "" or "." or ".."))
-            {
-                problems.Add($"{entry}: skill '{review.Skill}' must be the path of a file inside the repository, such as .agents/skills/web-api-review/SKILL.md.");
+                problems.Add($"{entry}: the agent '{review.Agent}' is used twice.");
             }
         }
     }
@@ -554,10 +568,6 @@ public static partial class ConfigLoader
 
     [GeneratedRegex(@"^[a-z0-9-]{1,40}\z")]
     private static partial Regex ReviewNameRegex();
-
-    /// <summary>A plain path: it goes into briefs, and as a protected path it must mean exactly this file.</summary>
-    [GeneratedRegex(@"^[A-Za-z0-9._@+ /-]+\z")]
-    private static partial Regex SkillPathRegex();
 
     [GeneratedRegex("^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")]
     private static partial Regex GitHubShortRegex();

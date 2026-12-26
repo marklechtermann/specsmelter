@@ -175,6 +175,9 @@ public sealed class RunRecord : IJsonOnDeserialized
 
     public string? GateSummary { get; set; }
 
+    /// <summary>What CI does with the draft, or what was red when it went back to the agent.</summary>
+    public string? ChecksNote { get; set; }
+
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
@@ -202,6 +205,9 @@ public sealed class RunRecord : IJsonOnDeserialized
 
     /// <summary>How often an agent process was lost in a row (restart, crash) and started again.</summary>
     public int LostTurns { get; set; }
+
+    /// <summary>Threads of this run, of the implementer and of reviews, that the runner still lists as active work.</summary>
+    public List<string> OpenThreads { get; set; } = [];
 
     /// <summary>Threads that could not be stopped. The run keeps its slot until the last one ends.</summary>
     public List<string> LeftoverThreads { get; set; } = [];
@@ -232,6 +238,12 @@ public sealed class RunRecord : IJsonOnDeserialized
 
     /// <summary>Checks that ran on a commit of this pull request. A new commit is not green before they ran on it too.</summary>
     public List<string> KnownChecks { get; set; } = [];
+
+    /// <summary>
+    /// The checks of the last commit that had time to register all of them. When they are back on a
+    /// newer commit, nobody has to wait for more. A name is in it as often as checks with it ran.
+    /// </summary>
+    public List<string> SettledChecks { get; set; } = [];
 
     /// <summary>The ticket and its spec as the intake check saw them. The review judges the change against this text.</summary>
     public WorkItem? Ticket { get; set; }
@@ -327,8 +339,10 @@ public sealed class ReviewRun
 
     public required string Name { get; init; }
 
-    /// <summary>The skill file the review follows. The general review has none here.</summary>
-    public string? Skill { get; init; }
+    /// <summary>Who does this review. Null in records of older versions: then it is the run's review agent.</summary>
+    public string? Harness { get; init; }
+
+    public string? Model { get; init; }
 
     /// <summary>The round, counted over the whole run.</summary>
     public int Number { get; init; }
@@ -389,6 +403,9 @@ public sealed class AutoMergeRecord
     /// <summary>Why the pull request waits for a person or for a check.</summary>
     public List<string> Reasons { get; set; } = [];
 
+    /// <summary>What a waiting pull request waits for.</summary>
+    public List<MergeWait> Waits { get; set; } = [];
+
     /// <summary>The commit the verdict is about.</summary>
     public string? Commit { get; set; }
 
@@ -420,6 +437,27 @@ public sealed class AutoMergeRecord
 
     /// <summary>SpecSmelter merged the pull request.</summary>
     public bool Merged { get; set; }
+}
+
+/// <summary>What a pull request that is to be merged automatically waits for.</summary>
+public enum MergeWait
+{
+    /// <summary>CI may not have registered all checks of a new commit yet.</summary>
+    ChecksStarting,
+    ChecksRunning,
+
+    /// <summary>A check that ran on an earlier commit has not come back.</summary>
+    ChecksMissing,
+    BaseRed,
+
+    /// <summary>CI still tests the base branch after the merge of another pull request.</summary>
+    BaseTested,
+
+    /// <summary>Another pull request is brought up to date and merged first.</summary>
+    Turn,
+
+    /// <summary>The host has not worked out whether the pull request can be merged.</summary>
+    Host,
 }
 
 public sealed record RedGate(string Name, string Log);

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using SpecSmelter.Core.Configuration;
 using SpecSmelter.Core.Domain;
@@ -58,8 +59,11 @@ internal sealed class FakeTracker : ITracker
 
     public string Kind => TrackerKinds.GitHub;
 
+    /// <summary>Only the search for ready tickets fails.</summary>
+    public bool SearchFails { get; set; }
+
     public Task<IReadOnlyList<WorkItem>> FindReadyAsync(CancellationToken cancellationToken) =>
-        Task.FromResult<IReadOnlyList<WorkItem>>(Items.Values.Where(i => i.HasTag(Signals.Ready)).OrderBy(i => i.Id, StringComparer.Ordinal).ToList());
+        SearchFails ? throw new TrackerException("503 Service Unavailable") : Task.FromResult<IReadOnlyList<WorkItem>>(Items.Values.Where(i => i.HasTag(Signals.Ready)).OrderBy(i => i.Id, StringComparer.Ordinal).ToList());
 
     public Task<WorkItem> GetAsync(string id, CancellationToken cancellationToken) =>
         Items.TryGetValue(id, out var item) ? Task.FromResult(item) : throw new TrackerException($"no item {id}");
@@ -110,7 +114,22 @@ internal sealed class FakeTracker : ITracker
         return Task.FromResult(by is null ? null : new SignalSetter(by, SetAt.TryGetValue($"{id}:{signal}", out var at) ? at : DateTimeOffset.UnixEpoch));
     }
 
-    public Task<IReadOnlyList<string>> MissingSignalsAsync(bool create, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<string>>([]);
+    public List<string> MissingSignals { get; } = [];
+
+    public int SignalChecks { get; private set; }
+
+    public Task<IReadOnlyList<string>> MissingSignalsAsync(bool create, CancellationToken cancellationToken)
+    {
+        SignalChecks++;
+        ThrowIfDown();
+        IReadOnlyList<string> missing = [.. MissingSignals];
+        if (create)
+        {
+            MissingSignals.Clear();
+        }
+
+        return Task.FromResult(missing);
+    }
 
     private void ThrowIfDown()
     {
@@ -168,7 +187,8 @@ internal sealed class FakeGitHost : IGitHost
     public Task<PullRequestInfo> CreatePullRequestAsync(PullRequestDraft draft, CancellationToken cancellationToken)
     {
         Created.Add(draft);
-        return Task.FromResult(new PullRequestInfo("PR_7", 7, "https://example.test/o/r/pull/7", draft.SourceBranch));
+        var number = HeadOf is null ? 7 : 6 + Created.Count;
+        return Task.FromResult(new PullRequestInfo($"PR_{number}", number, $"https://example.test/o/r/pull/{number}", draft.SourceBranch));
     }
 
     public bool PublishFails { get; set; }
@@ -198,6 +218,11 @@ internal sealed class FakeGitHost : IGitHost
 
     public Func<string> Head { get; set; } = () => "";
 
+    /// <summary>Set for tests with several pull requests: each has its own number, head and end.</summary>
+    public Func<PullRequestInfo, string?>? HeadOf { get; set; }
+
+    private readonly HashSet<string> _merged = [];
+
     /// <summary>Checks per commit on the base branch.</summary>
     public Dictionary<string, List<CheckInfo>> BaseChecks { get; } = [];
 
@@ -206,10 +231,16 @@ internal sealed class FakeGitHost : IGitHost
     public Func<MergeOutcome>? OnMerge { get; set; }
 
     public Task<PullRequestDetails> GetPullRequestAsync(PullRequestInfo pullRequest, CancellationToken cancellationToken) =>
-        Task.FromResult(Details with { Status = Status, HeadCommit = Details.HeadCommit.Length > 0 ? Details.HeadCommit : Head() });
+        Task.FromResult(HeadOf is not null
+            ? Details with { Status = _merged.Contains(pullRequest.Url) ? PullRequestStatus.Merged : PullRequestStatus.Open, HeadCommit = HeadOf(pullRequest) ?? "" }
+            : Details with { Status = Status, HeadCommit = Details.HeadCommit.Length > 0 ? Details.HeadCommit : Head() });
 
     public Task<IReadOnlyList<CheckInfo>> GetCommitChecksAsync(string branch, string commit, CancellationToken cancellationToken) =>
         Task.FromResult<IReadOnlyList<CheckInfo>>(BaseChecks.TryGetValue(commit, out var checks) ? checks : []);
+
+    public ExpectedChecks Expected { get; set; } = ExpectedChecks.None;
+
+    public Task<ExpectedChecks> GetExpectedChecksAsync(string branch, DateTimeOffset mergedBefore, CancellationToken cancellationToken) => Task.FromResult(Expected);
 
     public Task<string?> GetCheckLogAsync(CheckInfo check, CancellationToken cancellationToken) => Task.FromResult<string?>($"log of {check.Name}: expected 200 but was 500");
 
@@ -220,6 +251,7 @@ internal sealed class FakeGitHost : IGitHost
         if (outcome.Merged)
         {
             Status = PullRequestStatus.Merged;
+            _merged.Add(pullRequest.Url);
         }
 
         return Task.FromResult(outcome);
@@ -292,6 +324,21 @@ internal sealed class FakeRunner(string root) : IRunner
         }
 
         return Task.FromResult(CanStop);
+    }
+
+    public List<string> Settled { get; } = [];
+
+    public bool SettleFails { get; set; }
+
+    public Task SettleAsync(RunnerHandle handle, CancellationToken cancellationToken)
+    {
+        if (SettleFails)
+        {
+            throw new RunnerException("t3 is not running");
+        }
+
+        Settled.Add(handle.Id);
+        return Task.CompletedTask;
     }
 
     public Task CleanupAsync(RunnerHandle handle, string repositoryPath, CancellationToken cancellationToken)
@@ -397,6 +444,12 @@ internal sealed class FakeGit : IGit
 
     public Task<bool> HasFileAsync(string repository, string revision, string path, CancellationToken cancellationToken) => Task.FromResult(!MissingFiles.Contains(path));
 
+    /// <summary>Files on the base branch. Every other one has a short text.</summary>
+    public Dictionary<string, string> Files { get; } = [];
+
+    public Task<string?> ReadFileAsync(string repository, string revision, string path, CancellationToken cancellationToken) =>
+        Task.FromResult(MissingFiles.Contains(path) ? null : Files.GetValueOrDefault(path, "Look closely."));
+
     public Task<int> CommitsAheadAsync(string worktree, string baseRef, CancellationToken cancellationToken) => Task.FromResult(CommitsAhead);
 
     /// <summary>HEAD of the implementation worktree. Every agent turn that commits sets a new one.</summary>
@@ -411,6 +464,11 @@ internal sealed class FakeGit : IGit
 
     public bool MergeConflicts { get; set; }
 
+    /// <summary>Set for tests with several pull requests: the worktrees that have the newest base branch. The others are one commit behind.</summary>
+    public HashSet<string>? UpToDate { get; set; }
+
+    private readonly Dictionary<string, string> _heads = [];
+
     public string ChangeId { get; set; } = "change-1";
 
     public List<DiffEntry> Diff { get; set; } = [new("src/Hello.cs", 20, 2), new("tests/HelloTests.cs", 15, 0)];
@@ -421,9 +479,9 @@ internal sealed class FakeGit : IGit
         History.Add(id);
     }
 
-    public Task<string> CommitAsync(string worktree, string revision, CancellationToken cancellationToken) => Task.FromResult(revision == "HEAD" ? Head : BaseTip);
+    public Task<string> CommitAsync(string worktree, string revision, CancellationToken cancellationToken) => Task.FromResult(revision == "HEAD" ? _heads.GetValueOrDefault(worktree, Head) : BaseTip);
 
-    public Task<int> CommitsBehindAsync(string worktree, string baseRef, CancellationToken cancellationToken) => Task.FromResult(Behind);
+    public Task<int> CommitsBehindAsync(string worktree, string baseRef, CancellationToken cancellationToken) => Task.FromResult(UpToDate is null ? Behind : UpToDate.Contains(worktree) ? 0 : 1);
 
     public Task<bool> ContainsCommitAsync(string worktree, string commit, CancellationToken cancellationToken) => Task.FromResult(History.Contains(commit));
 
@@ -433,7 +491,12 @@ internal sealed class FakeGit : IGit
 
     public Task<bool> MergeBaseAsync(string worktree, string baseRef, CancellationToken cancellationToken)
     {
-        if (!MergeConflicts)
+        if (!MergeConflicts && UpToDate is not null)
+        {
+            UpToDate.Add(worktree);
+            History.Add(_heads[worktree] = _heads.GetValueOrDefault(worktree, Head) + "+" + BaseTip);
+        }
+        else if (!MergeConflicts)
         {
             Behind = 0;
             Commit(Head + "+" + BaseTip);
@@ -475,6 +538,20 @@ internal sealed class FakeGit : IGit
     public Task EnsureLocalExcludeAsync(string repository, string pattern, CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
+/// <summary>Keeps the lines of the log.</summary>
+internal sealed class ListLogger : ILogger
+{
+    public List<string> Lines { get; } = [];
+
+    public IDisposable? BeginScope<TState>(TState state)
+        where TState : notnull => null;
+
+    public bool IsEnabled(LogLevel logLevel) => true;
+
+    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+        Lines.Add($"{logLevel}: {formatter(state, exception)}");
+}
+
 /// <summary>A complete factory with fakes around the real engine, store and state machine.</summary>
 internal sealed class Factory : IDisposable
 {
@@ -495,7 +572,9 @@ internal sealed class Factory : IDisposable
             OperatingSystemKind.Linux);
         Paths.EnsureDirectories();
 
+        // Most tests are about something else than CI before the review; those about it set a time.
         Config = new FactoryConfig();
+        Config.Factory.ChecksWaitMinutes = 0;
         configure?.Invoke(Config);
         Project = new ProjectOptions
         {
@@ -518,7 +597,7 @@ internal sealed class Factory : IDisposable
         Bus = new EventBus();
         Store = new RunStore(Paths.DatabaseFile);
         Context = new ProjectContext(Project, Tracker, Host, agents ?? new AgentOptions(), board);
-        Engine = new FactoryEngine(Config, Paths, Store, Runner, Gate, Git, Bus, NullLogger.Instance, Time, [Context], updates);
+        Engine = new FactoryEngine(Config, Paths, Store, Runner, Gate, Git, Bus, Log, Time, [Context], updates);
     }
 
     public ManualTime Time { get; } = new(new DateTimeOffset(2026, 12, 14, 9, 0, 0, TimeSpan.Zero));
@@ -540,6 +619,8 @@ internal sealed class Factory : IDisposable
     public FakeGit Git { get; }
 
     public EventBus Bus { get; }
+
+    public ListLogger Log { get; } = new();
 
     public RunStore Store { get; }
 
@@ -605,9 +686,9 @@ internal sealed class Factory : IDisposable
     }
 
     /// <summary>Brings a ticket through gates and review to a published pull request.</summary>
-    public async Task<RunRecord> PublishAsync(string id = "12")
+    public async Task<RunRecord> PublishAsync(string id = "12", bool inSpec = true)
     {
-        AddTicket(id);
+        AddTicket(id, inSpec: inSpec);
         await TickWithPollAsync();
         Runner.FinishImplementation();
         await TickAsync();

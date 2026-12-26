@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using SpecSmelter.Core.Configuration;
 using SpecSmelter.Core.Domain;
 using SpecSmelter.Core.Storage;
@@ -22,7 +23,18 @@ public sealed partial class FactoryEngine
 
     /// <summary>A base branch without any check after this time has no CI.</summary>
     private static readonly TimeSpan BaseChecksAppearWithin = TimeSpan.FromMinutes(10);
+
+    /// <summary>How long the list of checks to expect is used before the host is asked again.</summary>
+    private static readonly TimeSpan ExpectedChecksLast = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan BaseChecksEndWithin = TimeSpan.FromHours(6);
+
+    /// <summary>A pull request that is not merged by then lets the others go first.</summary>
+    private static readonly TimeSpan MergeTurnLasts = TimeSpan.FromHours(1);
+
+    /// <summary>The pull request that is brought up to date with the base branch, to be merged next.</summary>
+    private sealed record MergeTurn(string RunId, DateTimeOffset Since);
+
+    private sealed record ExpectedChecksRead(ExpectedChecks Checks, DateTimeOffset At);
 
     /// <summary>The merge whose effect on the base branch is not known yet.</summary>
     private sealed record MergeWatch(string RunId, string Url, string? Commit, DateTimeOffset Since);
@@ -44,7 +56,7 @@ public sealed partial class FactoryEngine
         if (releasedBy is null && releaseProblem is null && !shadow)
         {
             // Nobody asked for an automatic merge. That is the normal case and needs no comment.
-            Decide(run, details, new AutoMergeDecision(["Nobody released it for an automatic merge."], []));
+            Decide(run, details, new AutoMergeDecision([AutoMergeRules.NotReleased], []));
             return;
         }
 
@@ -81,7 +93,7 @@ public sealed partial class FactoryEngine
         {
             run.CurrentReviews = [];
             run.ReviewRound = 0;
-            await MoveAsync(run, context, FactoryState.Review, RunPhase.Reviewing, "The change looks different from the reviewed one, for example on top of the current base branch; it is reviewed again.", cancellationToken: cancellationToken);
+            await MoveAsync(run, context, FactoryState.Review, AfterPush(context), "The change looks different from the reviewed one, for example on top of the current base branch; it is reviewed again.", cancellationToken: cancellationToken);
             return;
         }
 
@@ -99,6 +111,7 @@ public sealed partial class FactoryEngine
             ChangeId = changeId,
             SwitchedOff = context.Health.AutoMergeOff,
             MergeInProgress = ReadWatch(context)?.Url,
+            Expected = await ExpectedChecksAsync(context, cancellationToken),
         };
         var decision = AutoMergeRules.Decide(facts);
         if (decision.Person.Count == 0)
@@ -116,6 +129,12 @@ public sealed partial class FactoryEngine
         if (!shadow && behind > 0 && decision.Verdict == AutoMergeVerdict.Passed && await LeftoverFilesAsync(worktree, cancellationToken) is { } leftover)
         {
             decision = new AutoMergeDecision([leftover], []);
+        }
+
+        if (!shadow && behind > 0 && decision.Verdict == AutoMergeVerdict.Passed && NextToMerge(context, run) is { } first)
+        {
+            // Only one can be merged next, and that makes the others outdated again.
+            decision = new AutoMergeDecision([], [$"Pull request #{first.PullRequestNumber} is merged first. After that, this one is brought up to date and tested again."]) { Waits = [MergeWait.Turn] };
         }
 
         Decide(run, details, decision);
@@ -159,7 +178,7 @@ public sealed partial class FactoryEngine
             : $"The agent's worktree has files that are not committed ({string.Join(", ", files.Take(5))}), so the change cannot be tested again. If your gates write them, add them to `.gitignore`.";
     }
 
-    /// <summary>The spec releases the tickets linked below it, a ticket only itself. Only the word of an authorised person counts.</summary>
+    /// <summary>The spec releases the tickets linked below it, a ticket only itself. With <c>authorizedUsers</c> only the word of those people counts, else that of everybody who may set the signal.</summary>
     private async Task<(string? By, string? Problem)> FindReleaseAsync(ProjectContext context, WorkItem item, CancellationToken cancellationToken)
     {
         var signal = _config.Signals.AutoMerge;
@@ -185,12 +204,14 @@ public sealed partial class FactoryEngine
         foreach (var id in places)
         {
             var setter = await context.Tracker.FindSignalSetterAsync(id, signal, cancellationToken);
-            if (setter is not null && context.Options.AuthorizedUsers.Contains(setter.By, StringComparer.OrdinalIgnoreCase))
+            if (setter is not null && context.Options.MayRelease(setter.By))
             {
                 return (setter.By, null);
             }
 
-            problem = $"`{signal}` on {id} was set by {setter?.By ?? "an unknown person"}, who is not in authorizedUsers.";
+            problem = setter is null
+                ? $"Cannot tell who set `{signal}` on {id}."
+                : $"`{signal}` on {id} was set by {setter.By}, who is not in authorizedUsers.";
         }
 
         return (null, problem);
@@ -217,6 +238,7 @@ public sealed partial class FactoryEngine
 
         record.Verdict = decision.Verdict;
         record.Reasons = reasons;
+        record.Waits = [.. decision.Waits];
         record.Commit = details.HeadCommit;
         if (decision.Verdict == AutoMergeVerdict.Passed)
         {
@@ -224,7 +246,7 @@ public sealed partial class FactoryEngine
         }
 
         _store.Save(run);
-        _store.AddEvent(run.RunId, "auto-merge", decision.Verdict == AutoMergeVerdict.Passed ? "Every rule for automatic merging passed." : $"Not now: {string.Join(" ", reasons)}");
+        Record(run.RunId, "auto-merge", decision.Verdict == AutoMergeVerdict.Passed ? "Every rule for automatic merging passed." : $"Not now: {string.Join(" ", reasons)}");
     }
 
     /// <summary>Tells people on the pull request, once per result and not before CI has ended.</summary>
@@ -251,7 +273,7 @@ public sealed partial class FactoryEngine
         record.Comments++;
         _store.Save(run);
         await context.GitHost.CommentOnPullRequestAsync(PullRequestOf(run), $"{TrackerText.CommentPrefix} · automatic merge · commit `{details.HeadCommit}`\n\n{text}", cancellationToken);
-        _bus.Publish("auto-merge", $"{run.RunId}: {(decision.Verdict == AutoMergeVerdict.Passed ? "would merge" : "a person merges: " + string.Join(" ", decision.Person))}", run.RunId);
+        Announce("auto-merge", $"{run.RunId}: {(decision.Verdict == AutoMergeVerdict.Passed ? "would merge" : "a person merges: " + string.Join(" ", decision.Person))}", run.RunId);
     }
 
     private static string ShadowNote(string? releasedBy, string? releaseProblem, int behind, string signal)
@@ -272,10 +294,25 @@ public sealed partial class FactoryEngine
 
     // ------------------------------------------------------------------ taking in the base branch
 
+    /// <summary>The other pull request that is on its way to the next merge, or null when this one may go.</summary>
+    private RunRecord? NextToMerge(ProjectContext context, RunRecord run) =>
+        ReadTurn(context) is { } turn && turn.RunId != run.RunId && _time.GetUtcNow() - turn.Since < MergeTurnLasts
+        && _store.Get(turn.RunId) is { State: FactoryState.Published, PullRequestNote: null, AutoMerge: { Verdict: not AutoMergeVerdict.Person, RedCommit: null } } first
+            ? first
+            : null;
+
+    private MergeTurn? ReadTurn(ProjectContext context) =>
+        _store.GetSetting(MergeTurnKey(context.Name)) is { } json ? JsonSerializer.Deserialize<MergeTurn>(json, RunStore.Json) : null;
+
     /// <summary>The change has to be tested together with the current base branch before it is merged.</summary>
     private async Task UpdateBranchAsync(RunRecord run, ProjectContext context, PullRequestDetails details, string worktree, int behind, CancellationToken cancellationToken)
     {
-        _store.AddEvent(run.RunId, "auto-merge", string.Create(CultureInfo.InvariantCulture, $"The branch is {behind} commit(s) behind {context.BaseRef}; taking them in."));
+        if (ReadTurn(context)?.RunId != run.RunId)
+        {
+            _store.SetSetting(MergeTurnKey(context.Name), JsonSerializer.Serialize(new MergeTurn(run.RunId, _time.GetUtcNow()), RunStore.Json));
+        }
+
+        Record(run.RunId, "auto-merge", string.Create(CultureInfo.InvariantCulture, $"The branch is {behind} commit(s) behind {context.BaseRef}; taking them in."));
         if (!await _git.MergeBaseAsync(worktree, context.BaseRef, cancellationToken))
         {
             await StartFollowUpAsync(run, context, new FollowUpReasons(Conflict: true, [], []), details, null, cancellationToken);
@@ -324,7 +361,7 @@ public sealed partial class FactoryEngine
         record.RequestedAt = _time.GetUtcNow();
         record.Refused = false;
         _store.Save(run);
-        _store.AddEvent(run.RunId, "auto-merge", $"Merging commit {details.HeadCommit}, released by {releasedBy}.");
+        Record(run.RunId, "auto-merge", $"Merging commit {details.HeadCommit}, released by {releasedBy}.");
 
         var outcome = await context.GitHost.MergePullRequestAsync(PullRequestOf(run), details.HeadCommit, context.Options.AutoMerge.Method, cancellationToken);
         if (outcome.Merged)
@@ -353,6 +390,42 @@ public sealed partial class FactoryEngine
 
     private MergeWatch? ReadWatch(ProjectContext context) =>
         _store.GetSetting(MergeWatchKey(context.Name)) is { } json ? JsonSerializer.Deserialize<MergeWatch>(json, RunStore.Json) : null;
+
+    /// <summary>
+    /// The checks a new commit should get. It only shortens a wait, so an answer that is missing is no
+    /// error: SpecSmelter then waits as long as for a repository it does not know.
+    /// </summary>
+    private async Task<ExpectedChecks> ExpectedChecksAsync(ProjectContext context, CancellationToken cancellationToken)
+    {
+        var key = ExpectedChecksKey(context.Name);
+        var last = _store.GetSetting(key) is { } json ? JsonSerializer.Deserialize<ExpectedChecksRead>(json, RunStore.Json) : null;
+        var now = _time.GetUtcNow();
+        if (last is not null && now - last.At < ExpectedChecksLast)
+        {
+            return last.Checks;
+        }
+
+        try
+        {
+            // The checks of a merge that just happened may not be complete.
+            var checks = await context.GitHost.GetExpectedChecksAsync(context.Options.Repository.BaseBranch, now - AutoMergeRules.ChecksAppearWithin, cancellationToken);
+            _store.SetSetting(key, JsonSerializer.Serialize(new ExpectedChecksRead(checks, now), RunStore.Json));
+            if (_logger.IsEnabled(LogLevel.Information))
+            {
+                _logger.LogInformation("{Project}: checks to expect, from {Merged} merged pull request(s): {PullRequest}; on {Base}: {OnBase}; required: {Required}",
+                    context.Name, checks.Merged, List(checks.PullRequest), context.BaseRef, List(checks.Base), List(checks.Required));
+            }
+
+            return checks;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "{Project}: cannot read which checks to expect", context.Name);
+            return last?.Checks ?? ExpectedChecks.None;
+        }
+
+        static string List(IReadOnlyList<string> names) => names.Count == 0 ? "none" : string.Join(", ", names);
+    }
 
     /// <summary>After an automatic merge: is the base branch still green?</summary>
     private async Task WatchBaseAfterMergeAsync(ProjectContext context, CancellationToken cancellationToken)
@@ -387,15 +460,29 @@ public sealed partial class FactoryEngine
                 return;
             }
 
-            if (checks.Count == 0 ? age > BaseChecksAppearWithin : age > AutoMergeRules.ChecksAppearWithin && checks.All(c => c.State != CheckState.Pending))
+            var known = _store.GetSetting(BaseChecksKey(context.Name)) is { } json ? JsonSerializer.Deserialize<List<string>>(json, RunStore.Json) ?? [] : [];
+            var expected = await ExpectedChecksAsync(context, cancellationToken);
+            var names = ExpectedChecks.Union(known, expected.Base);
+            var neverAny = names.Count == 0 && expected.Merged > 0;
+            var ended = checks.Count == 0
+                ? age > (neverAny ? AutoMergeRules.ChecksAppearWithin : BaseChecksAppearWithin)
+                : checks.All(c => c.State != CheckState.Pending) && (AutoMergeRules.AllStarted(names, checks) || age > AutoMergeRules.ChecksAppearWithin);
+            if (ended)
             {
+                // Keeps every name ever seen: a workflow that runs only for some changes is waited for once more, not missed.
+                var all = ExpectedChecks.Union(known, checks.Select(c => c.Name));
+                if (all.Count > known.Count)
+                {
+                    _store.SetSetting(BaseChecksKey(context.Name), JsonSerializer.Serialize(all, RunStore.Json));
+                }
+
                 _store.SetSetting(MergeWatchKey(context.Name), null);
                 return;
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            _bus.Publish("auto-merge", $"{context.Name}: cannot check {context.BaseRef} after the merge: {ex.Message}", level: "warn");
+            Announce("auto-merge", $"{context.Name}: cannot check {context.BaseRef} after the merge: {ex.Message}", level: "warn");
         }
 
         if (age > BaseChecksEndWithin)
@@ -409,10 +496,10 @@ public sealed partial class FactoryEngine
         context.Health.AutoMergeOff = reason;
         _store.SetSetting(AutoMergeOffKey(context.Name), reason);
         _store.SetSetting(MergeWatchKey(context.Name), null);
-        _bus.Publish("auto-merge", $"{context.Name}: automatic merging is off. {reason}", watch.RunId, "error");
+        Announce("auto-merge", $"{context.Name}: automatic merging is off. {reason}", watch.RunId, "error");
         if (run is not null)
         {
-            _store.AddEvent(run.RunId, "auto-merge", $"Automatic merging switched off: {reason}");
+            Record(run.RunId, "auto-merge", $"Automatic merging switched off: {reason}");
             await SafeCommentAsync(run, context,
                 NeedsText("Automatic merging is switched off for this project.", [reason], context)
                 + $"\n\nRepair or revert the change, then switch it on again with `specsmelter resume --project {context.Name}`. Until then people merge.",

@@ -1,4 +1,5 @@
 using System.Globalization;
+using Microsoft.Extensions.Logging;
 using SpecSmelter.Core.Domain;
 using SpecSmelter.Core.Runners;
 using SpecSmelter.Core.Trackers;
@@ -120,13 +121,13 @@ public sealed partial class FactoryEngine
 
             if (await _runner.StopAsync(handle, cancellationToken))
             {
-                _store.AddEvent(run.RunId, "agent", "The agent was stopped.");
+                Record(run.RunId, "agent", "The agent was stopped.");
                 return StopOutcome.Stopped;
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            _store.AddEvent(run.RunId, "agent", "Stopping the agent failed: " + ex.Message);
+            Record(run.RunId, "agent", "Stopping the agent failed: " + ex.Message);
         }
 
         if (!run.LeftoverThreads.Contains(handle.Id))
@@ -150,16 +151,55 @@ public sealed partial class FactoryEngine
                 if (expired || status.Activity is not (RunnerActivity.Running or RunnerActivity.Unknown))
                 {
                     run.LeftoverThreads.Remove(thread);
+                    await SettleAsync(run, thread, cancellationToken);
                 }
             }
 
             if (run.LeftoverThreads.Count == 0)
             {
                 run.LeftoverSince = null;
-                _store.AddEvent(run.RunId, "agent", expired ? "Gave up waiting for the old agent thread; its run slot is free." : "The old agent thread ended; its run slot is free.");
+                Record(run.RunId, "agent", expired ? "Gave up waiting for the old agent thread; its run slot is free." : "The old agent thread ended; its run slot is free.");
             }
 
             _store.Save(run);
+        }
+    }
+
+    // ------------------------------------------------------------------ threads that are done
+
+    /// <summary>The run is over: none of its threads needs anybody any more, except one that still works.</summary>
+    private async Task SettleAllAsync(RunRecord run, CancellationToken cancellationToken)
+    {
+        foreach (var thread in run.OpenThreads.Except(run.LeftoverThreads, StringComparer.Ordinal).ToList())
+        {
+            await SettleAsync(run, thread, cancellationToken);
+        }
+    }
+
+    /// <summary>Keeps the runner's list of active work short. It is only tidiness, so a failure stops nothing.</summary>
+    private async Task SettleAsync(RunRecord run, string? thread, CancellationToken cancellationToken)
+    {
+        if (thread is null || !run.OpenThreads.Contains(thread))
+        {
+            return;
+        }
+
+        try
+        {
+            var handle = new RunnerHandle(run.Runner ?? _runner.Kind, thread, null, null);
+            if ((await _runner.GetStatusAsync(handle, cancellationToken)).Activity == RunnerActivity.Running)
+            {
+                // Somebody works with the agent, so the thread stays in sight.
+                return;
+            }
+
+            await _runner.SettleAsync(handle, cancellationToken);
+            run.OpenThreads.Remove(thread);
+            _store.Save(run);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "Settling the thread {Thread} of run {RunId} failed", thread, run.RunId);
         }
     }
 
@@ -178,7 +218,7 @@ public sealed partial class FactoryEngine
         }
 
         run.WorkingSince = _time.GetUtcNow();
-        _store.AddEvent(run.RunId, "agent", $"{status.Error} It starts again in the same worktree ({run.LostTurns} of {MaxLostTurns}).");
+        Record(run.RunId, "agent", $"{status.Error} It starts again in the same worktree ({run.LostTurns} of {MaxLostTurns}).");
         _bus.Publish("agent", $"{run.RunId}: the agent was lost and starts again.", run.RunId, "warn");
         await RestartTurnAsync(run, context, "You were interrupted because SpecSmelter or the machine restarted.", cancellationToken);
     }
@@ -206,7 +246,7 @@ public sealed partial class FactoryEngine
         run.RetryAt = _time.GetUtcNow().AddMinutes(_config.Factory.UsageLimitWaitMinutes);
         run.Phase = RunPhase.WaitingForLimit;
         _store.Save(run);
-        _store.AddEvent(run.RunId, "limit", $"Usage limit of {harness} reached. Next try at {run.RetryAt:u} ({run.LimitRetries} of {_config.Factory.UsageLimitRetries}).");
+        Record(run.RunId, "limit", $"Usage limit of {harness} reached. Next try at {run.RetryAt:u} ({run.LimitRetries} of {_config.Factory.UsageLimitRetries}).");
         _bus.Publish("limit", $"{run.RunId}: usage limit of {harness} reached, next try at {run.RetryAt:u}.", run.RunId, "warn");
         if (first)
         {
@@ -223,7 +263,7 @@ public sealed partial class FactoryEngine
     {
         run.RetryAt = null;
         run.WorkingSince = _time.GetUtcNow();
-        _store.AddEvent(run.RunId, "limit", "Trying again after the usage limit.");
+        Record(run.RunId, "limit", "Trying again after the usage limit.");
         await RestartTurnAsync(run, context, "You were interrupted because your usage limit was reached.", cancellationToken);
     }
 
@@ -304,7 +344,7 @@ public sealed partial class FactoryEngine
 
         run.Discoveries.AddRange(fresh);
         _store.Save(run);
-        _store.AddEvent(run.RunId, "discovery", $"{fresh.Count} side finding(s) outside the ticket.");
+        Record(run.RunId, "discovery", $"{fresh.Count} side finding(s) outside the ticket.");
         await SafeCommentAsync(run, context,
             "The agent noticed something outside this ticket and left it alone:\n\n"
             + string.Join('\n', fresh.Select(d => $"- {d}"))

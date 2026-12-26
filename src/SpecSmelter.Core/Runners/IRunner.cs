@@ -27,6 +27,9 @@ public interface IRunner
     /// <summary>Stops the agent. Returns false when the runner cannot stop it and it may keep working.</summary>
     Task<bool> StopAsync(RunnerHandle handle, CancellationToken cancellationToken);
 
+    /// <summary>Nobody has to look at this agent any more: takes it out of the runner's list of active work. Its history stays, and a new message brings it back.</summary>
+    Task SettleAsync(RunnerHandle handle, CancellationToken cancellationToken);
+
     /// <summary>Frees what the runner created for the run. Never touches the branch.</summary>
     Task CleanupAsync(RunnerHandle handle, string repositoryPath, CancellationToken cancellationToken);
 }

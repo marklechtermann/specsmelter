@@ -115,6 +115,7 @@ h3 { margin: 0; font-size: 17px; }
   padding: 6px 13px; cursor: pointer;
   transition: border-color .15s, background .15s, color .15s;
 }
+a.btn { text-decoration: none; }
 .btn:hover { border-color: var(--accent); color: var(--accent); }
 .btn:disabled { opacity: .5; cursor: default; }
 .btn-icon { padding: 6px 10px; }
@@ -127,6 +128,9 @@ h3 { margin: 0; font-size: 17px; }
 .banner-error { background: color-mix(in srgb, var(--needshuman) 13%, transparent); border: 1px solid color-mix(in srgb, var(--needshuman) 40%, transparent); }
 
 main { max-width: 1320px; margin: 0 auto; padding: 22px 28px 40px; display: grid; gap: 18px; }
+
+.notices { display: grid; gap: 10px; }
+.notices[hidden] { display: none; }
 
 /* Stats */
 .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
@@ -215,6 +219,21 @@ main { max-width: 1320px; margin: 0 auto; padding: 22px 28px 40px; display: grid
 .run-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 10px; font-size: 12px; color: var(--muted); }
 .run-links { display: flex; gap: 12px; margin-top: 10px; font-size: 12.5px; }
 .run-note { margin-top: 8px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+/* Where a run is, on its card and in the drawer */
+.progress { margin-top: 12px; }
+.steps { display: flex; gap: 4px; list-style: none; margin: 0; padding: 0; }
+.step { flex: 1; min-width: 0; padding-top: 6px; border-top: 3px solid var(--border); font-size: 11px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.step-done { border-top-color: var(--done); color: var(--muted); }
+.step-active { border-top-color: var(--accent); color: var(--text); font-weight: 600; }
+.step-person { border-top-color: var(--needsinfo); color: var(--text); font-weight: 600; }
+.now-next { display: grid; grid-template-columns: auto 1fr; gap: 8px 12px; margin: 12px 0 0; font-size: 12.5px; line-height: 1.4; }
+.now-next dt { color: var(--muted); }
+.now-next dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.now { display: flex; align-items: flex-start; gap: 8px; }
+.now .spinner { --sc: var(--accent); flex: none; margin-top: 3px; }
+.countdown { font-variant-numeric: tabular-nums; }
+.needs-person .now strong { color: var(--needsinfo); }
+.problem { font-size: 12px; margin-top: 4px; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .rounds { display: flex; gap: 3px; align-items: center; }
 .round { width: 9px; height: 9px; border-radius: 2px; background: var(--border); }
 .round.used { background: var(--sc, var(--accent)); }

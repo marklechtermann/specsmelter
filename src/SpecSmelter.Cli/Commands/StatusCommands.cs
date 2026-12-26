@@ -60,7 +60,7 @@ public sealed class StatusCommand : AsyncCommand<JsonSettings>
 
         if (status.Projects.Count == 0)
         {
-            AnsiConsole.MarkupLine($"{Cli.Warn} No projects yet. Run [bold]specsmelter init[/] in your repository.");
+            AnsiConsole.MarkupLine($"{Cli.Warn} No projects yet. Run [bold]specsmelter add[/] in your repository.");
         }
         else
         {
@@ -208,14 +208,21 @@ public sealed class LogsCommand : AsyncCommand<LogsCommand.Settings>
             return 0;
         }
 
-        using var stream = new FileStream(paths.LogFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        stream.Seek(0, SeekOrigin.End);
-        using var reader = new StreamReader(stream);
+        var reader = Open();
+        reader.BaseStream.Seek(0, SeekOrigin.End);
         while (!cancellationToken.IsCancellationRequested)
         {
             var line = await reader.ReadLineAsync(cancellationToken);
             if (line is null)
             {
+                // A shorter file under the same name is a new one: the log was rotated.
+                if (File.Exists(paths.LogFile) && new FileInfo(paths.LogFile).Length < reader.BaseStream.Position)
+                {
+                    reader.Dispose();
+                    reader = Open();
+                    continue;
+                }
+
                 try
                 {
                     await Task.Delay(500, cancellationToken);
@@ -231,7 +238,10 @@ public sealed class LogsCommand : AsyncCommand<LogsCommand.Settings>
             WriteLine(line);
         }
 
+        reader.Dispose();
         return 0;
+
+        StreamReader Open() => new(new FileStream(paths.LogFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
     }
 
     private static void WriteLine(string line)

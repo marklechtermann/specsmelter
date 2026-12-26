@@ -390,7 +390,7 @@ public sealed class GitHubHost : IGitHost
             return details;
         }
 
-        var (checks, problem) = await ChecksAsync(details.HeadCommit, cancellationToken);
+        var (checks, problem, _) = await ChecksAsync(details.HeadCommit, cancellationToken);
         return details with { Checks = WithUnseen(checks, (result?["data"]?["repository"]?["pullRequest"]).Str("mergeStateStatus")), ChecksProblem = problem };
     }
 
@@ -478,8 +478,52 @@ public sealed class GitHubHost : IGitHost
 
     public async Task<IReadOnlyList<CheckInfo>> GetCommitChecksAsync(string branch, string commit, CancellationToken cancellationToken)
     {
-        var (checks, problem) = await ChecksAsync(commit, cancellationToken);
+        var (checks, problem, _) = await ChecksAsync(commit, cancellationToken);
         return problem is null ? checks : throw new TrackerException(problem);
+    }
+
+    /// <summary>Workflows can run for some files only, so one merged pull request may not show all of them.</summary>
+    private const int MergedToLookAt = 3;
+
+    public async Task<ExpectedChecks> GetExpectedChecksAsync(string branch, DateTimeOffset mergedBefore, CancellationToken cancellationToken)
+    {
+        var closed = await _rest.SendAsync(HttpMethod.Get, $"{_repoApi}/pulls?state=closed&base={Uri.EscapeDataString(branch)}&sort=updated&direction=desc&per_page=30", null, cancellationToken);
+        var merged = closed.Items()
+            .Where(p => p.StrOrNull("merged_at") is not null && p.Time("merged_at") < mergedBefore)
+            .OrderByDescending(p => p.Time("merged_at"))
+            .Take(MergedToLookAt)
+            .ToList();
+        List<string> onPullRequests = [], onBase = [];
+        foreach (var pr in merged)
+        {
+            onPullRequests = ExpectedChecks.Union(onPullRequests, await NamesAsync(pr["head"].Str("sha")));
+            onBase = ExpectedChecks.Union(onBase, await NamesAsync(pr.Str("merge_commit_sha")));
+        }
+
+        return new ExpectedChecks(await RequiredChecksAsync(branch, cancellationToken), onPullRequests, onBase, merged.Count);
+
+        async Task<IEnumerable<string>> NamesAsync(string commit) =>
+            (await GetCommitChecksAsync(branch, commit, cancellationToken)).Select(c => c.Name);
+    }
+
+    /// <summary>
+    /// The required checks of rulesets and of classic branch protection. Both need no permission beyond
+    /// reading the repository. They name check runs; a token that sees only workflow runs cannot compare
+    /// them, and then GitHub alone refuses a merge that is too early.
+    /// </summary>
+    private async Task<IReadOnlyList<string>> RequiredChecksAsync(string branch, CancellationToken cancellationToken)
+    {
+        var name = Uri.EscapeDataString(branch);
+        var (_, rules, _) = await _rest.SendRawAsync(HttpMethod.Get, $"{_repoApi}/rules/branches/{name}?per_page=100", null, cancellationToken, throwOnError: false);
+        var (_, protection, _) = await _rest.SendRawAsync(HttpMethod.Get, $"{_repoApi}/branches/{name}", null, cancellationToken, throwOnError: false);
+        var required = (rules as JsonArray).Items()
+            .Where(r => r.Str("type") == "required_status_checks")
+            .SelectMany(r => (r["parameters"]?["required_status_checks"]).Items().Select(c => c.Str("context")))
+            .Concat((protection?["protection"]?["required_status_checks"]?["checks"]).Items().Select(c => c.Str("context")))
+            .Where(c => c.Length > 0)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        return required.Count > 0 && (await ChecksAsync(name, cancellationToken)).Readable ? required : [];
     }
 
     /// <summary>
@@ -487,7 +531,7 @@ public sealed class GitHubHost : IGitHost
     /// read check runs; then the workflow runs stand for them. Otherwise only unfinished workflow runs
     /// matter: a job that waits for another job has no check run yet.
     /// </summary>
-    private async Task<(IReadOnlyList<CheckInfo> Checks, string? Problem)> ChecksAsync(string commit, CancellationToken cancellationToken)
+    private async Task<(IReadOnlyList<CheckInfo> Checks, string? Problem, bool Readable)> ChecksAsync(string commit, CancellationToken cancellationToken)
     {
         var checks = new List<CheckInfo>();
         string? problem = null;
@@ -542,7 +586,7 @@ public sealed class GitHubHost : IGitHost
             problem ??= $"SpecSmelter cannot read the commit statuses ({(int)combinedStatus}). Give the token 'Commit statuses: read'.";
         }
 
-        return (checks, problem);
+        return (checks, problem, readable);
 
         static bool IsSuccess(System.Net.HttpStatusCode code) => (int)code is >= 200 and < 300;
 

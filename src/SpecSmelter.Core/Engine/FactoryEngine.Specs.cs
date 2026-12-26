@@ -88,7 +88,7 @@ public sealed partial class FactoryEngine
         MoveSpec(release, FactoryState.Running,
             $"Released by {spec.ReadySetBy ?? "an unknown person"}. SpecSmelter works through these tickets, one after the other:\n\n{TicketList(release)}\n\n" +
             $"Tickets that are added later do not start by themselves. Set `{_config.Signals.Ready}` on this spec again to take them in, or on one ticket to start only that one. To stop, close this spec.");
-        _bus.Publish("spec", $"{context.Name} {spec.Id} \"{spec.Title}\" was released with {tickets.Count(t => t.IsPending)} ticket(s) to start.");
+        Announce("spec", $"{context.Name} {spec.Id} \"{spec.Title}\" was released with {tickets.Count(t => t.IsPending)} ticket(s) to start.");
     }
 
     private async Task<IntakeResult> CheckSpecAsync(ProjectContext context, WorkItem spec, IReadOnlyList<ChildItem> children, CancellationToken cancellationToken)

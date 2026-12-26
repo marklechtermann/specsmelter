@@ -67,6 +67,12 @@ public interface IGitHost
     /// <summary>The CI checks of one commit on a branch, for example the tip of the base branch.</summary>
     Task<IReadOnlyList<CheckInfo>> GetCommitChecksAsync(string branch, string commit, CancellationToken cancellationToken);
 
+    /// <summary>
+    /// The checks that a new commit should get, from the rules of the branch and from pull requests that
+    /// were merged before <paramref name="mergedBefore"/>. <see cref="ExpectedChecks.None"/> if the host cannot tell.
+    /// </summary>
+    Task<ExpectedChecks> GetExpectedChecksAsync(string branch, DateTimeOffset mergedBefore, CancellationToken cancellationToken);
+
     /// <summary>The end of a failed check's log, or null when the host does not give one.</summary>
     Task<string?> GetCheckLogAsync(CheckInfo check, CancellationToken cancellationToken);
 

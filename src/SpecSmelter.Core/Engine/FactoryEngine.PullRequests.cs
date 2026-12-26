@@ -38,7 +38,7 @@ public sealed partial class FactoryEngine
         run.PushedCommit = run.GatedCommit;
         run.PushedAt = _time.GetUtcNow();
         _store.Save(run);
-        _store.AddEvent(run.RunId, "push", $"Pushed {run.Branch} to {context.GitHost.PushUrl}.");
+        Record(run.RunId, "push", $"Pushed {run.Branch} to {context.GitHost.PushUrl}.");
     }
 
     private async Task CheckPullRequestAsync(RunRecord run, ProjectContext context, CancellationToken cancellationToken)
@@ -79,13 +79,7 @@ public sealed partial class FactoryEngine
             return;
         }
 
-        var ran = details.Checks.Where(c => c.State is CheckState.Passed or CheckState.Failed).Select(c => c.Name).Except(run.KnownChecks, StringComparer.Ordinal).ToList();
-        if (ran.Count > 0)
-        {
-            run.KnownChecks.AddRange(ran);
-            _store.Save(run);
-        }
-
+        NoteChecks(run, details);
         if (_config.Factory.PullRequestRounds > 0)
         {
             var (reasons, latest) = FindFollowUp(run, context, details);
@@ -172,7 +166,7 @@ public sealed partial class FactoryEngine
         // Taking in the base branch is no correction of the agent's own work.
         run.FixRounds += reasons.Failures.Count > 0 || reasons.Feedback.Count > 0 ? 1 : 0;
         await MoveAsync(run, context, FactoryState.Running, RunPhase.FollowingUp, $"Follow-up round {round} of {limit}: {reasons}.",
-            comment: $"The pull request goes back to the agent (follow-up round {round} of {limit}) because of {reasons}. Gates and review run again afterwards.",
+            comment: $"The pull request goes back to the agent (follow-up round {round} of {limit}) because of {reasons}. The checks and the review run again afterwards.",
             cancellationToken: cancellationToken);
     }
 
@@ -252,7 +246,7 @@ public sealed partial class FactoryEngine
 
         run.PullRequestNote = note;
         _store.Save(run);
-        _store.AddEvent(run.RunId, "pull-request", note);
+        Record(run.RunId, "pull-request", note);
         _bus.Publish("pull-request", string.Create(CultureInfo.InvariantCulture, $"{run.RunId}: {note}"), run.RunId);
     }
 }

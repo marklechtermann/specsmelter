@@ -27,7 +27,7 @@ public static partial class Briefs
         }
 
         b.AppendLine("- Work test-first at the seams the spec names. Tests must hit real behaviour, not only mocks.");
-        b.AppendLine("- Run the build and the tests before you finish. SpecSmelter runs its own gates afterwards and does not trust your report.");
+        AppendGates(b, project.Gates);
         b.AppendLine("- Work only inside this worktree. Do not push, do not open pull requests, do not change issues, work items, labels or tags. You need no tracker access.");
         b.AppendLine("- Stay inside the ticket's scope. Do not change these protected paths unless the ticket asks for it:");
         foreach (var path in project.ProtectedPaths)
@@ -61,7 +61,7 @@ public static partial class Briefs
         return b.ToString();
     }
 
-    public static string Review(RunRecord run, WorkItem item, ProjectOptions project, FactoryOptions factory, string baseRef, ReviewRun review)
+    public static string Review(RunRecord run, WorkItem item, ProjectOptions project, FactoryOptions factory, string baseRef, ReviewRun review, string? instructions = null)
     {
         var b = new StringBuilder();
         b.AppendLine($"# SpecSmelter review {run.RunId}: {Clean(item.Title)}{(review.IsGeneral ? "" : $" ({review.Name})")}");
@@ -72,8 +72,8 @@ public static partial class Briefs
         b.AppendLine();
         if (!review.IsGeneral)
         {
-            b.AppendLine($"- You are the reviewer for `{review.Name}`. Read this skill first and follow it: `git show \"{baseRef}:{review.Skill}\"`. That is the version of the base branch; files it refers to are next to it there. The rules here win over the skill.");
-            b.AppendLine("- Judge only what the skill is about. Another reviewer checks the ticket, the acceptance criteria and the tests.");
+            b.AppendLine($"- You are the reviewer `{review.Name}`. Your instructions are below, under \"Your role\". The rules here win over them. Read files they refer to from the base branch, for example `git show \"{baseRef}:AGENTS.md\"`.");
+            b.AppendLine("- Judge only what your role is about. Another reviewer checks the ticket, the acceptance criteria and the tests.");
         }
         else if (!string.IsNullOrWhiteSpace(factory.ReviewSkill))
         {
@@ -107,6 +107,14 @@ public static partial class Briefs
         b.AppendLine("  }");
         b.AppendLine("  ```");
         b.AppendLine();
+        if (instructions is not null)
+        {
+            b.AppendLine("## Your role");
+            b.AppendLine();
+            b.AppendLine(instructions);
+            b.AppendLine();
+        }
+
         AppendEarlierReviews(b, run, review.Name);
         if (review.IsGeneral)
         {
@@ -115,6 +123,29 @@ public static partial class Briefs
 
         AppendTicket(b, item);
         return b.ToString();
+    }
+
+    /// <summary>The agent finds a red gate itself, while it still knows what it did. SpecSmelter runs the gates again in any case.</summary>
+    private static void AppendGates(StringBuilder b, IReadOnlyList<GateOptions> gates)
+    {
+        if (gates.Count == 0)
+        {
+            b.AppendLine("- Run the build and the tests before you finish. CI tests the change afterwards, and red checks come back to you.");
+            return;
+        }
+
+        b.AppendLine("- Commit, then run these gates of the project in the root of the worktree, in this order. Repair what they find and run them again until all succeed. SpecSmelter runs the same commands afterwards and does not trust your report. If a gate cannot run here or fails for a reason outside your change, say so in the summary; never change the gate.");
+        foreach (var gate in gates)
+        {
+            b.AppendLine($"  - {Clean(gate.Name)}:");
+            b.AppendLine("    ```sh");
+            foreach (var line in gate.Run.TrimEnd().Split('\n'))
+            {
+                b.AppendLine($"    {line.TrimEnd('\r')}");
+            }
+
+            b.AppendLine("    ```");
+        }
     }
 
     public static string Repair(IReadOnlyList<GateResult> failed, int round, int maxRounds)
@@ -134,6 +165,27 @@ public static partial class Briefs
         return b.ToString();
     }
 
+    /// <summary>CI on the draft pull request is red, and no review asked for a change.</summary>
+    public static string RedChecks(IReadOnlyList<(string Name, string Log)> failures, int round, int maxRounds)
+    {
+        var b = new StringBuilder();
+        b.AppendLine($"CI is red on the draft pull request (repair round {round} of {maxRounds}).");
+        b.AppendLine();
+        AppendRed(b, failures);
+        b.AppendLine($"Fix the cause, keep the tests honest, commit on top of the existing commits, and write `{AgentResult.RelativePath}` again. If the cause is not in your change, do not work around it: report `blocked` and say what is wrong.");
+        return b.ToString();
+    }
+
+    private static void AppendRed(StringBuilder b, IReadOnlyList<(string Name, string Log)> failures)
+    {
+        foreach (var (name, log) in failures)
+        {
+            b.AppendLine($"**`{Clean(name)}` is red.** The end of its log:");
+            AppendLog(b, log);
+            b.AppendLine();
+        }
+    }
+
     public static string Scope(IReadOnlyList<string> problems)
     {
         var b = new StringBuilder();
@@ -149,7 +201,7 @@ public static partial class Briefs
         return b.ToString();
     }
 
-    public static string Fix(ReviewResult review, int round, int maxRounds)
+    public static string Fix(ReviewResult review, int round, int maxRounds, IReadOnlyList<(string Name, string Log)> red)
     {
         var b = new StringBuilder();
         b.AppendLine($"An independent review found problems (fix round {round} of {maxRounds}). Fix the blocking findings, keep the tests honest, commit, and write `{AgentResult.RelativePath}` again.");
@@ -163,6 +215,14 @@ public static partial class Briefs
         {
             b.AppendLine();
             b.AppendLine("The findings come from several reviewers, named in front of each one. Two of them may name the same problem. If two contradict each other, stop and ask.");
+        }
+
+        if (red.Count > 0)
+        {
+            b.AppendLine();
+            b.AppendLine("CI is red too. Fix that as well:");
+            b.AppendLine();
+            AppendRed(b, red);
         }
 
         return b.ToString();

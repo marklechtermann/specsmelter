@@ -29,6 +29,9 @@ public enum RunPhase
     Gating,
     Repairing,
     OpeningPullRequest,
+
+    /// <summary>CI tests the draft pull request; the review starts when it is green.</summary>
+    WaitingForChecks,
     Reviewing,
     Fixing,
     Publishing,

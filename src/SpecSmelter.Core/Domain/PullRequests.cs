@@ -85,6 +85,31 @@ public enum CheckState
 /// <param name="Id">How the host finds the log of the check again.</param>
 public sealed record CheckInfo(string Id, string Name, CheckState State, string? Url = null, string? Summary = null);
 
+/// <summary>
+/// Which checks a new commit should get. Only names: a name is in a list as often as checks with it run.
+/// Hosts show a check when it starts, not before, so this is how SpecSmelter knows that one is still to come.
+/// </summary>
+/// <param name="Required">Checks that the rules of the branch require.</param>
+/// <param name="PullRequest">Checks that ran on the pull requests merged last.</param>
+/// <param name="Base">Checks that ran on the base branch after those merges.</param>
+/// <param name="Merged">How many merged pull requests were looked at.</param>
+public sealed record ExpectedChecks(IReadOnlyList<string> Required, IReadOnlyList<string> PullRequest, IReadOnlyList<string> Base, int Merged)
+{
+    public static ExpectedChecks None { get; } = new([], [], [], 0);
+
+    /// <summary>All names of both lists, each as often as in the list that has it more often.</summary>
+    public static List<string> Union(IEnumerable<string> first, IEnumerable<string> second)
+    {
+        var all = first.ToList();
+        foreach (var group in second.GroupBy(n => n, StringComparer.Ordinal))
+        {
+            all.AddRange(Enumerable.Repeat(group.Key, Math.Max(0, group.Count() - all.Count(n => n == group.Key))));
+        }
+
+        return all;
+    }
+}
+
 /// <summary>What the host did with a merge request of SpecSmelter.</summary>
 /// <param name="Refusal">The host's reason when it did not merge.</param>
 public sealed record MergeOutcome(bool Merged, bool Accepted, string? Refusal = null);

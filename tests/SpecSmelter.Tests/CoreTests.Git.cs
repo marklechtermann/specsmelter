@@ -21,7 +21,7 @@ internal sealed class Sandbox : IDisposable
 
     public string Clone { get; }
 
-    public Git Git { get; } = new(ProcessRunner.Instance);
+    public Git Git { get; } = new(ProcessRunner.Instance) { FetchRetryAfter = TimeSpan.Zero };
 
     public static async Task<Sandbox> CreateAsync()
     {
@@ -183,7 +183,7 @@ public sealed class GitTests
         await File.WriteAllTextAsync(Path.Combine(s.Clone, ProjectFile.FileName), "notify: [alice]\n", Factory.Ct);
         var local = await files.ReadAsync(s.Clone, "origin", null, Factory.Ct);
         Assert.Contains("alice", local!.Yaml, StringComparison.Ordinal);
-        Assert.Contains("Commit and push", local.Warning, StringComparison.Ordinal);
+        Assert.Contains("commit and push", local.Warning, StringComparison.Ordinal);
 
         await s.CommitAsync(ProjectFile.FileName, "notify: [alice]\n");
         await s.RunAsync(s.Clone, "push", "-q", "origin", "main");
@@ -210,6 +210,19 @@ public sealed class GitTests
 
         await s.CommitAsync(ProjectFile.FileName, "notify: [carol]\n");
         Assert.NotNull((await new GitProjectFiles(s.Git).ReadAsync(s.Clone, "origin", null, Factory.Ct))!.Warning);
+    }
+
+    [Fact]
+    public async Task A_draft_that_was_never_committed_gives_no_warning_once_the_file_is_pushed()
+    {
+        using var s = await Sandbox.CreateAsync();
+        await s.RunAsync(s.Clone, "branch", "feature");
+        await s.MoveBaseAsync(ProjectFile.FileName, "notify: [bob]\n");
+        await File.WriteAllTextAsync(Path.Combine(s.Clone, ProjectFile.FileName), "notify: [draft]\n", Factory.Ct);
+
+        var found = await new GitProjectFiles(s.Git).ReadAsync(s.Clone, "origin", null, Factory.Ct);
+        Assert.Contains("bob", found!.Yaml, StringComparison.Ordinal);
+        Assert.Null(found.Warning);
     }
 
     [Fact]
@@ -247,6 +260,67 @@ public sealed class GitTests
         await s.MoveBaseAsync("new.txt", "from the base\n");
         await File.WriteAllTextAsync(Path.Combine(s.Clone, "new.txt"), "not committed\n", Factory.Ct);
         await Assert.ThrowsAsync<GitException>(() => s.Git.MergeBaseAsync(s.Clone, Base, Factory.Ct));
+    }
+
+    [Fact]
+    public async Task A_failed_fetch_names_the_error_once_and_never_the_token()
+    {
+        using var s = await Sandbox.CreateAsync();
+        await s.RunAsync(s.Clone, "remote", "set-url", "origin", "http://127.0.0.1:1/o/r.git");
+        var token = new AccessToken("s3cret", AccessTokenKind.GitHub, "test");
+
+        var error = await Assert.ThrowsAsync<GitException>(() => s.Git.FetchAsync(s.Clone, "origin", "http://127.0.0.1:1/o/r.git", token, Factory.Ct));
+
+        Assert.Contains("unable to access", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("s3cret", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("Without it", error.Message, StringComparison.Ordinal);
+    }
+
+    private const string NoLogin = "fatal: could not read Username for 'https://github.com': terminal prompts disabled";
+
+    [Fact]
+    public async Task A_fetch_that_the_host_refuses_once_is_tried_again()
+    {
+        var git = new RefusingGit(2, _ => NoLogin);
+        await git.FetchAsync();
+        Assert.Equal([true, false, true], git.WithToken);
+    }
+
+    [Fact]
+    public async Task A_refused_token_is_named_as_such_after_two_tries()
+    {
+        var git = new RefusingGit(99, _ => NoLogin);
+        var error = await Assert.ThrowsAsync<GitException>(git.FetchAsync);
+        Assert.Equal([true, false, true, false], git.WithToken);
+        Assert.EndsWith("the host did not accept SpecSmelter's token ($TOKEN).", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_failed_fetch_shows_both_errors_only_when_both_say_something()
+    {
+        var error = await Assert.ThrowsAsync<GitException>(new RefusingGit(99, token => token ? "error 502" : NoLogin).FetchAsync);
+        Assert.EndsWith(": error 502", error.Message, StringComparison.Ordinal);
+
+        error = await Assert.ThrowsAsync<GitException>(new RefusingGit(99, token => token ? "error 502" : "no route").FetchAsync);
+        Assert.EndsWith(": error 502\n(With SpecSmelter's token. Without it: no route)", error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A git whose first calls fail.</summary>
+    private sealed class RefusingGit(int failures, Func<bool, string> error) : IProcessRunner
+    {
+        public List<bool> WithToken { get; } = [];
+
+        public Task FetchAsync() => new Git(this) { FetchRetryAfter = TimeSpan.Zero }
+            .FetchAsync("/repo", "origin", "https://github.com/o/r.git", new AccessToken("s3cret", AccessTokenKind.GitHub, "$TOKEN"), Factory.Ct);
+
+        public Task<ProcessResult> RunAsync(ProcessSpec spec, CancellationToken cancellationToken)
+        {
+            var token = spec.Environment!.ContainsKey("GIT_CONFIG_COUNT");
+            WithToken.Add(token);
+            return Task.FromResult(WithToken.Count <= failures
+                ? new ProcessResult(128, "", error(token), false, TimeSpan.Zero)
+                : new ProcessResult(0, "", "", false, TimeSpan.Zero));
+        }
     }
 
     [Fact]
