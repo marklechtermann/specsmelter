@@ -92,7 +92,7 @@ git clone https://github.com/you/factory-test ~/git/factory-test
 dotnet run --project src/SpecSmelter.Cli -- init ~/git/factory-test    # or, if it is installed: specsmelter init ~/git/factory-test
 
 cd ~/git/factory-test
-# read factory.yaml, and add your build and test commands under "gates"
+# read factory.yaml; add build and test commands under "gates" only if the project has no CI
 git add factory.yaml && git commit -m "Add SpecSmelter settings" && git push -u origin HEAD
 ```
 

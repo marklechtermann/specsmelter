@@ -9,7 +9,12 @@ namespace SpecSmelter.Core.Setup;
 public static partial class SetupFiles
 {
     /// <summary>A commented <c>factory.yaml</c> with what was found about the project.</summary>
-    public static string FactoryYaml(IReadOnlyList<GateOptions> gates, string? user, bool azure, string? branch = null)
+    /// <param name="gates">The commands that were found.</param>
+    /// <param name="user">The person to name in the file, if known.</param>
+    /// <param name="azure">The tickets are in Azure Boards.</param>
+    /// <param name="branch">The base branch, if it is not the default one.</param>
+    /// <param name="hasCi">CI runs the commands already, so they are only a suggestion.</param>
+    public static string FactoryYaml(IReadOnlyList<GateOptions> gates, string? user, bool azure, string? branch = null, bool hasCi = false)
     {
         var b = new StringBuilder();
         b.AppendLine("# Settings of this repository for SpecSmelter (https://github.com/marklechtermann/specsmelter).");
@@ -26,13 +31,17 @@ public static partial class SetupFiles
         b.AppendLine("# on the spec; the factory waits until that is done.");
         b.AppendLine("requireSpecApproval: false");
         b.AppendLine();
-        b.AppendLine("# The script gate: these commands must succeed before a review starts. Each run works in");
-        b.AppendLine("# a fresh worktree, so install packages first. Put your strictest checks here.");
-        if (gates.Count == 0)
+        b.AppendLine("# CI checks the draft pull request while the reviews run; both must be green. Gates are optional:");
+        b.AppendLine("# commands that SpecSmelter runs itself before it pushes. Use them if there is no CI, or if CI");
+        b.AppendLine("# is slow. Each run works in a fresh worktree, so install packages first.");
+        if (gates.Count == 0 || hasCi)
         {
             b.AppendLine("gates: []");
-            b.AppendLine("#  - name: test");
-            b.AppendLine("#    run: make test");
+            foreach (var gate in gates.DefaultIfEmpty(new GateOptions { Name = "test", Run = "make test" }))
+            {
+                b.AppendLine($"#  - name: {Quote(gate.Name)}");
+                b.AppendLine($"#    run: {Quote(gate.Run)}");
+            }
         }
         else
         {
@@ -45,12 +54,15 @@ public static partial class SetupFiles
         }
 
         b.AppendLine();
+        b.AppendLine("# true: reviews start only when CI is green. Slower, but no review is wasted on red CI.");
+        b.AppendLine("ciBeforeReview: false");
+        b.AppendLine();
         b.AppendLine("# Reviews with a special focus, besides the general one against ticket and spec. Each runs as its");
         b.AppendLine("# own agent, all at the same time, and all must approve. Without paths a review runs for every change.");
-        b.AppendLine("# The skill files must be on the base branch. Every review costs tokens in every round.");
+        b.AppendLine("# The file .agents/agents/web-api.md on the base branch says what to look for, and with which model.");
+        b.AppendLine("# Every review costs tokens in every round.");
         b.AppendLine("# reviews:");
-        b.AppendLine("#   - name: web-api");
-        b.AppendLine("#     skill: .agents/skills/web-api-review/SKILL.md");
+        b.AppendLine("#   - agent: web-api");
         b.AppendLine("#     paths: [src/Api/]");
         b.AppendLine();
         b.AppendLine("# Merging without a person. off: people merge. shadow: SpecSmelter only reports what it would");

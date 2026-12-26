@@ -71,11 +71,14 @@ public sealed class InitCommand : AsyncCommand<InitCommand.Settings>
             // Who may start the factory is optional and can be added later, so nobody is asked.
             var user = settings.User ?? (loginProblem is null ? await CurrentUserAsync(await ProjectAsync(readFile: false), cancellationToken) : null);
             var gates = GateDetector.Detect(root);
+            var hasCi = GateDetector.HasCi(root);
             await File.WriteAllTextAsync(file,
-                SetupFiles.FactoryYaml(gates, user, repository.Remote.TrackerKind == TrackerKinds.AzureDevOps, settings.Branch), cancellationToken);
+                SetupFiles.FactoryYaml(gates, user, repository.Remote.TrackerKind == TrackerKinds.AzureDevOps, settings.Branch, hasCi), cancellationToken);
             AnsiConsole.MarkupLine($"  {Cli.Ok} Created {ProjectFile.FileName}");
-            AnsiConsole.MarkupLine(gates.Count == 0
-                ? $"  {Cli.Warn} No build or test commands found. Add them under [bold]gates[/], or only the review checks the agent."
+            AnsiConsole.MarkupLine(hasCi
+                ? $"  {Cli.Ok} CI found; it checks the pull requests of the agents, so [bold]gates[/] stays empty"
+                : gates.Count == 0
+                ? $"  {Cli.Warn} No CI and no build or test commands found. Add a CI workflow, or commands under [bold]gates[/]; until then only the review checks the agent."
                 : $"  {Cli.Ok} Gates: {Markup.Escape(string.Join(", ", gates.Select(g => g.Run)))}");
         }
         else

@@ -100,6 +100,9 @@ public sealed class HeadlessRunner(IProcessRunner processes, IGit git, IReadOnly
         return ProcessReference.Parse(handle.Process)?.Kill() ?? true;
     }
 
+    /// <summary>There is no list of agents: an agent that ended is gone.</summary>
+    public Task SettleAsync(RunnerHandle handle, CancellationToken cancellationToken) => Task.CompletedTask;
+
     public async Task CleanupAsync(RunnerHandle handle, string repositoryPath, CancellationToken cancellationToken)
     {
         _turns.TryRemove(handle.Id, out _);

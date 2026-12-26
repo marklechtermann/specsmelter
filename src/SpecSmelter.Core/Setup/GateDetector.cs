@@ -11,6 +11,14 @@ namespace SpecSmelter.Core.Setup;
 /// </summary>
 public static partial class GateDetector
 {
+    /// <summary>The repository has a workflow or pipeline file, so CI probably builds and tests it.</summary>
+    public static bool HasCi(string root)
+    {
+        var workflows = Path.Combine(root, ".github", "workflows");
+        return (Directory.Exists(workflows) && Directory.EnumerateFiles(workflows).Any(f => Path.GetExtension(f) is ".yml" or ".yaml"))
+            || Has(root, "azure-pipelines.yml") || Has(root, "azure-pipelines.yaml") || Has(root, ".azure-pipelines.yml");
+    }
+
     public static IReadOnlyList<GateOptions> Detect(string root)
     {
         var gates = new List<GateOptions>();

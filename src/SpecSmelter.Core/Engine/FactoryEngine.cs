@@ -584,7 +584,7 @@ public sealed partial class FactoryEngine
             return;
         }
 
-        if (run.State is FactoryState.Running or FactoryState.Review && (run.WorkingSince ?? run.StartedAt) is { } since
+        if (run.State is FactoryState.Running or FactoryState.Review && run.Phase != RunPhase.WaitingForChecks && (run.WorkingSince ?? run.StartedAt) is { } since
             && _time.GetUtcNow() - since > TimeSpan.FromMinutes(_config.Factory.RunTimeoutMinutes))
         {
             var stopped = await StopAgentsAsync(run, cancellationToken);
@@ -616,6 +616,17 @@ public sealed partial class FactoryEngine
                 break;
             case FactoryState.Review when run.PullRequestNumber is null || run.Phase == RunPhase.OpeningPullRequest:
                 await HandOverAsync(run, context, cancellationToken);
+                break;
+            case FactoryState.Review when run.Phase == RunPhase.WaitingForChecks:
+                if (pollDue && run.Verdict is not null)
+                {
+                    await ApplyVerdictAsync(run, context, run.Verdict, cancellationToken);
+                }
+                else if (pollDue)
+                {
+                    await CheckBeforeReviewAsync(run, context, cancellationToken);
+                }
+
                 break;
             case FactoryState.Review when run.Verdict is not null:
                 await ApplyVerdictAsync(run, context, run.Verdict, cancellationToken);
@@ -673,6 +684,7 @@ public sealed partial class FactoryEngine
 
             run.Runner = handle.Kind;
             run.ThreadId = handle.Id;
+            run.OpenThreads.Add(handle.Id);
             run.ThreadLink = handle.Link;
             run.WorktreePath = handle.WorktreePath;
             run.AgentProcess = handle.Process;
@@ -792,7 +804,7 @@ public sealed partial class FactoryEngine
     {
         run.Phase = RunPhase.Gating;
         _store.Save(run);
-        Announce("gate", $"{run.RunId}: checking the worktree and running the script gate.", run.RunId);
+        Announce("gate", $"{run.RunId}: checking the worktree{(context.Options.Gates.Count == 0 ? "" : " and running the script gate")}.", run.RunId);
 
         // Diff scope first: committed work, nothing left over, no protected paths.
         var problems = new List<string>();
@@ -837,8 +849,10 @@ public sealed partial class FactoryEngine
             return;
         }
 
-        await MoveAsync(run, context, FactoryState.Review, RunPhase.OpeningPullRequest, "Script gate green: " + run.GateSummary,
-            comment: $"Script gate green ({run.GateSummary}). SpecSmelter pushes the branch, opens a draft pull request and starts an independent review.",
+        await MoveAsync(run, context, FactoryState.Review, RunPhase.OpeningPullRequest, context.Options.Gates.Count == 0 ? "The work is committed and touches no protected path." : "Script gate green: " + run.GateSummary,
+            comment: (context.Options.Gates.Count == 0 ? "The agent is done." : $"Script gate green ({run.GateSummary}).")
+                + (run.PullRequestNumber is null ? " SpecSmelter pushes the branch and opens a draft pull request." : " SpecSmelter pushes the new commits.")
+                + (!WaitsForCi ? " An independent review starts now." : context.Options.CiBeforeReview ? " An independent review starts when CI is green." : " CI and an independent review check it at the same time."),
             cancellationToken: cancellationToken);
         await HandOverAsync(run, context, cancellationToken);
     }
@@ -851,7 +865,11 @@ public sealed partial class FactoryEngine
         run.GateSummary = results.Count == 0
             ? "no gates configured"
             : string.Join(", ", results.Select(r => $"{r.Name} {(r.Passed ? "passed" : r.TimedOut ? "timed out" : $"failed ({r.ExitCode})")}"));
-        Record(run.RunId, "gate", "Script gate: " + run.GateSummary);
+        if (results.Count > 0)
+        {
+            Record(run.RunId, "gate", "Script gate: " + run.GateSummary);
+        }
+
         var failed = results.Where(r => !r.Passed).ToList();
         run.GatedCommit = failed.Count == 0 ? commit : null;
         _store.Save(run);
@@ -893,7 +911,8 @@ public sealed partial class FactoryEngine
         run.PullRequestId = pr.Id;
         run.PullRequestUrl = pr.Url;
         run.FeedbackSince ??= _time.GetUtcNow();
-        run.Phase = RunPhase.Reviewing;
+        run.Phase = AfterPush(context);
+        run.ChecksNote = null;
         run.CurrentReviews = [];
         _store.Save(run);
         if (isNew)
@@ -901,6 +920,13 @@ public sealed partial class FactoryEngine
             Record(run.RunId, "pull-request", $"Draft pull request {pr.Url}");
             _bus.Publish("pull-request", $"{run.RunId}: draft pull request {pr.Url}", run.RunId);
             await SafeCommentAsync(run, context, $"Draft pull request opened: {pr.Url}", cancellationToken);
+        }
+
+        if (run.Phase == RunPhase.WaitingForChecks)
+        {
+            // A repository without CI does not have to wait for the next poll.
+            await CheckBeforeReviewAsync(run, context, cancellationToken);
+            return;
         }
 
         await AdvanceReviewsAsync(run, context, cancellationToken);
@@ -928,6 +954,27 @@ public sealed partial class FactoryEngine
 
         if (review.Approves && !moved)
         {
+            var ciNote = "";
+            if (WaitsForCi)
+            {
+                if (await AskCiAsync(run, context, cancellationToken) is not { } ci)
+                {
+                    return;
+                }
+
+                if (ci.Checks.Answer == ChecksAnswer.Red)
+                {
+                    await CleanupReviewsAsync(run, context, cancellationToken);
+                    run.Verdict = null;
+                    run.CurrentReviews = [];
+                    await RepairChecksAsync(run, context, ci.Details, ci.Checks, cancellationToken);
+                    return;
+                }
+
+                Record(run.RunId, "ci", ci.Checks.Text);
+                ciNote = ci.Checks.Answer == ChecksAnswer.Green ? " CI is green." : $" CI gave no result: {ci.Checks.Text}";
+            }
+
             run.ReviewedChangeId = await _git.ChangeIdAsync(run.WorktreePath!, context.BaseRef, cancellationToken);
             await context.GitHost.PublishPullRequestAsync(pr, cancellationToken);
             var again = run.PublishedAt is not null;
@@ -936,7 +983,7 @@ public sealed partial class FactoryEngine
             await CleanupReviewsAsync(run, context, cancellationToken);
             run.Verdict = null;
             await MoveAsync(run, context, FactoryState.Published, RunPhase.WaitingForMerge, $"Review approved in round {run.ReviewRound}; pull request {(again ? "updated" : "published")}.",
-                comment: $"{(run.CurrentReviews.Count > 1 ? $"All independent reviews approved ({Names(run)})." : "Independent review approved.")} The pull request is {(again ? "updated and " : "")}ready for people: {run.PullRequestUrl}\n\n{WhoMerges(context)}",
+                comment: $"{(run.CurrentReviews.Count > 1 ? $"All independent reviews approved ({Names(run)})." : "Independent review approved.")}{ciNote} The pull request is {(again ? "updated and " : "")}ready for people: {run.PullRequestUrl}\n\n{WhoMerges(context)}",
                 cancellationToken: cancellationToken);
             return;
         }
@@ -961,10 +1008,13 @@ public sealed partial class FactoryEngine
             return;
         }
 
-        await SendToImplementerAsync(run, context, Briefs.Fix(review, run.ReviewRound, _config.Factory.ReviewRounds), cancellationToken);
+        // The code changes in any case, so a slow CI is not waited for.
+        var red = await FailuresSoFarAsync(run, context, cancellationToken);
+        await SendToImplementerAsync(run, context, Briefs.Fix(review, run.ReviewRound, _config.Factory.ReviewRounds, red), cancellationToken);
         run.FixRounds++;
+        run.ChecksNote = red.Count == 0 ? null : $"CI is red too: {string.Join(", ", red.Select(f => f.Name))}.";
         await EndReviewAsync(run, context, cancellationToken);
-        await MoveAsync(run, context, FactoryState.Running, RunPhase.Fixing, $"Review found {review.BlockingFindings.Count} blocking finding(s); fix round {run.ReviewRound}.", cancellationToken: cancellationToken);
+        await MoveAsync(run, context, FactoryState.Running, RunPhase.Fixing, $"Review found {review.BlockingFindings.Count} blocking finding(s){(red.Count == 0 ? "" : $", and CI is red ({string.Join(", ", red.Select(f => f.Name))})")}; fix round {run.ReviewRound}.", cancellationToken: cancellationToken);
     }
 
     /// <summary>Forgets a verdict that led back to the implementer. The next move saves the record.</summary>
@@ -1112,6 +1162,11 @@ public sealed partial class FactoryEngine
         _store.Save(run);
         Record(run.RunId, "transition", message, from, to);
         _bus.Publish("transition", $"{run.Project} {run.WorkItemId}: {from} -> {to}. {message}", run.RunId, to == FactoryState.NeedsHuman || to == FactoryState.NeedsInfo ? "warn" : "info");
+
+        if (to.IsTerminal())
+        {
+            await SettleAllAsync(run, cancellationToken);
+        }
 
         if (context is null)
         {
@@ -1348,7 +1403,11 @@ public sealed partial class FactoryEngine
             b.AppendLine();
         }
 
-        b.AppendLine($"- Script gate: {run.GateSummary}");
+        if (context.Options.Gates.Count > 0)
+        {
+            b.AppendLine($"- Script gate: {run.GateSummary}");
+        }
+
         b.AppendLine($"- Agent: {run.Harness}{ModelSuffix(run.Model)}; review: {context.Agents.Review.Harness}{ModelSuffix(context.Agents.Review.Model)}");
         b.AppendLine($"- Run: `{run.RunId}`" + (run.ThreadLink is null ? "" : $" ([agent thread]({run.ThreadLink}))"));
         b.AppendLine();

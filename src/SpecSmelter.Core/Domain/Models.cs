@@ -175,6 +175,9 @@ public sealed class RunRecord : IJsonOnDeserialized
 
     public string? GateSummary { get; set; }
 
+    /// <summary>What CI does with the draft, or what was red when it went back to the agent.</summary>
+    public string? ChecksNote { get; set; }
+
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
@@ -202,6 +205,9 @@ public sealed class RunRecord : IJsonOnDeserialized
 
     /// <summary>How often an agent process was lost in a row (restart, crash) and started again.</summary>
     public int LostTurns { get; set; }
+
+    /// <summary>Threads of this run, of the implementer and of reviews, that the runner still lists as active work.</summary>
+    public List<string> OpenThreads { get; set; } = [];
 
     /// <summary>Threads that could not be stopped. The run keeps its slot until the last one ends.</summary>
     public List<string> LeftoverThreads { get; set; } = [];
@@ -333,8 +339,10 @@ public sealed class ReviewRun
 
     public required string Name { get; init; }
 
-    /// <summary>The skill file the review follows. The general review has none here.</summary>
-    public string? Skill { get; init; }
+    /// <summary>Who does this review. Null in records of older versions: then it is the run's review agent.</summary>
+    public string? Harness { get; init; }
+
+    public string? Model { get; init; }
 
     /// <summary>The round, counted over the whole run.</summary>
     public int Number { get; init; }

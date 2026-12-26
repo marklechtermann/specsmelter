@@ -36,11 +36,13 @@ public sealed record RunProgress(
     private const string Gates = "Gates";
     private const string Review = "Review";
     private const string Ci = "CI";
+    private const string Both = "CI + review";
     private const string Merge = "Merge";
 
     /// <summary>Reads the record only, so it can be asked at any time. Null when the run is over or a person has it.</summary>
+    /// <param name="waitsForCi">CI has to answer before the pull request is published, see <see cref="FactoryOptions.ChecksWaitMinutes"/>.</param>
     /// <param name="project">The settings of the project, or null when it is not in the factory any more.</param>
-    public static RunProgress? Of(RunRecord run, ProjectOptions? project, SignalOptions signals)
+    public static RunProgress? Of(RunRecord run, ProjectOptions? project, SignalOptions signals, bool waitsForCi = true)
     {
         if (run.State.IsTerminal() || run.State.WaitsForHuman())
         {
@@ -48,25 +50,40 @@ public sealed record RunProgress(
         }
 
         var automatic = project?.AutoMerge.Mode == AutoMergeModes.On;
-        string[] names = automatic ? [Implement, Gates, Review, Ci, Merge] : [Implement, Gates, Review, Merge];
-        return run.State == FactoryState.Published ? Published(run, project, signals, names) : Working(run, project, names);
+        string[] gates = project?.Gates.Count > 0 ? [Gates] : [];
+        var ciFirst = waitsForCi && project?.CiBeforeReview == true;
+        string[] names = waitsForCi && !ciFirst ? [Implement, .. gates, Both, Merge]
+            : ciFirst ? [Implement, .. gates, Ci, Review, Merge]
+            : automatic ? [Implement, .. gates, Review, Ci, Merge]
+            : [Implement, .. gates, Review, Merge];
+        return run.State == FactoryState.Published ? Published(run, project, signals, names, waitsForCi) : Working(run, project, names, waitsForCi, ciFirst);
     }
 
-    private static RunProgress Working(RunRecord run, ProjectOptions? project, string[] names)
+    private static RunProgress Working(RunRecord run, ProjectOptions? project, string[] names, bool waitsForCi, bool ciFirst)
     {
         var gates = project?.Gates.Count > 0;
-        var checkIt = gates ? "Run the gates, the project's own checks." : "An independent agent reviews the change.";
+        const string ReviewIt = "An independent agent reviews the change.";
+        var both = waitsForCi && !ciFirst;
+        var reviewStep = both ? Both : Review;
+        var ciStep = both ? Both : Ci;
+        var afterPush = ciFirst ? "CI tests the change." : both ? "CI tests the change, and an independent agent reviews it." : ReviewIt;
+        var checkIt = gates ? "Run the gates, the project's own checks." : afterPush;
+        var redCi = run.ChecksNote;
         return run.Phase switch
         {
-            RunPhase.WaitingForLimit => At(run.State == FactoryState.Review ? Review : Implement, "Waiting for the agent's usage limit",
+            RunPhase.WaitingForLimit => At(run.State == FactoryState.Review ? reviewStep : Implement, "Waiting for the agent's usage limit",
                 "The provider of the agent refuses more work for now. SpecSmelter tries again by itself.", "The agent goes on where it stopped.") with
             { Until = run.RetryAt },
-            RunPhase.Gating => At(Gates, "The gates are running", "They are the project's own checks. A red one goes back to the agent.", "An independent agent reviews the change."),
-            RunPhase.Repairing => At(Gates, "The agent repairs what the gates found", null, "Run the gates again."),
-            RunPhase.OpeningPullRequest => At(Review, "Opening the draft pull request", null, "An independent agent reviews the change."),
+            RunPhase.Gating when gates => At(Gates, "The gates are running", "They are the project's own checks. A red one goes back to the agent.", afterPush),
+            RunPhase.Gating => At(Implement, "Checking what the agent committed", null, afterPush),
+            RunPhase.Repairing when redCi is not null => At(ciStep, "The agent repairs what CI found", redCi, gates ? "Run the gates again." : afterPush),
+            RunPhase.Repairing => At(gates ? Gates : Implement, gates ? "The agent repairs what the gates found" : "The agent puts its worktree in order", null, checkIt),
+            RunPhase.OpeningPullRequest => At(ciFirst ? Ci : reviewStep, "Opening the draft pull request", null, afterPush),
+            RunPhase.WaitingForChecks when run.Verdict is not null => At(ciStep, "The review approved the change, CI is still testing it", redCi, "If CI is green, publish the pull request for the merge. If not, the agent repairs it.") with { AtNextPoll = true },
+            RunPhase.WaitingForChecks => At(Ci, "CI is testing the change", redCi, "If it is green, an independent agent reviews the change. If not, the agent repairs it.") with { AtNextPoll = true },
             RunPhase.Reviewing => Reviewing(),
-            RunPhase.Fixing => At(Review, "The agent fixes what the review found", null, gates ? "Run the gates and the review again." : "Review the change again."),
-            RunPhase.Publishing => At(Review, "Publishing the pull request", null, "Merge the pull request."),
+            RunPhase.Fixing => At(reviewStep, "The agent fixes what the review found", redCi, gates ? "Run the gates and the review again." : waitsForCi ? "CI and the review run again." : "Review the change again."),
+            RunPhase.Publishing => At(reviewStep, "Publishing the pull request", null, "Merge the pull request."),
             RunPhase.FollowingUp => At(Implement, "The agent works on the pull request again", "The reason is red CI, feedback by a person or a conflict; the history of the run says which.", checkIt),
             RunPhase.Implementing => At(Implement, "The agent implements the ticket", null, checkIt),
             _ => At(Implement, "Preparing the work", "SpecSmelter checked the ticket and starts an agent in its own worktree.", "The agent implements the ticket."),
@@ -76,14 +93,14 @@ public sealed record RunProgress(
         {
             var all = run.CurrentReviews.Count;
             var done = run.CurrentReviews.Count(r => r.Result is not null);
-            return At(Review, all > 1 ? string.Create(CultureInfo.InvariantCulture, $"Independent reviews: {done} of {all} are done") : "An independent agent reviews the change",
-                "Findings go back to the agent that implemented the ticket.", "If it is approved, publish the pull request for the merge.");
+            return At(reviewStep, all > 1 ? string.Create(CultureInfo.InvariantCulture, $"Independent reviews: {done} of {all} are done") : "An independent agent reviews the change",
+                both ? "CI tests the change at the same time. Findings and red checks go back to the agent together." : "Findings go back to the agent that implemented the ticket.", both ? "If it is approved and CI is green, publish the pull request for the merge." : "If it is approved, publish the pull request for the merge.");
         }
 
         RunProgress At(string step, string now, string? detail, string? next) => new(StepsAt(names, step), now, detail, next);
     }
 
-    private static RunProgress Published(RunRecord run, ProjectOptions? project, SignalOptions signals, string[] names)
+    private static RunProgress Published(RunRecord run, ProjectOptions? project, SignalOptions signals, string[] names, bool waitsForCi)
     {
         var main = project?.Repository.BaseBranch is { Length: > 0 } branch ? branch : "the base branch";
         var pr = $"pull request #{run.PullRequestNumber}";
@@ -92,6 +109,9 @@ public sealed record RunProgress(
         var catchUp = $"Bring this pull request up to date with {main}, run CI again, then merge.";
         var merge = run.AutoMerge;
 
+        // CI was green before the pull request was published, so its step is done. What CI does now belongs to the merge.
+        var ci = waitsForCi ? Merge : Ci;
+
         if (run.PullRequestNote is not null)
         {
             return ByPerson(run.PullRequestNote);
@@ -99,7 +119,7 @@ public sealed record RunProgress(
 
         if (project?.AutoMerge.Mode != AutoMergeModes.On)
         {
-            return ByPerson("The gates passed and the review approved it.");
+            return ByPerson("The checks passed and the review approved it.");
         }
 
         if (run.Phase == RunPhase.Gating)
@@ -109,13 +129,13 @@ public sealed record RunProgress(
 
         if (merge is null)
         {
-            return At(Ci, "Checking whether SpecSmelter may merge", "The review approved the pull request.", mergeIt) with { AtNextPoll = true };
+            return At(ci, "Checking whether SpecSmelter may merge", "The review approved the pull request.", mergeIt) with { AtNextPoll = true };
         }
 
         if (run.PushedCommit is not null && merge.Commit != run.PushedCommit && merge.RedCommit is null)
         {
             // The verdict is about an older commit.
-            return At(Ci, "Waiting for CI", "SpecSmelter just pushed a new commit to the pull request.", mergeIt) with { AtNextPoll = true };
+            return At(ci, "Waiting for CI", "SpecSmelter just pushed a new commit to the pull request.", mergeIt) with { AtNextPoll = true };
         }
 
         if (merge.RedCommit is not null)
@@ -145,13 +165,13 @@ public sealed record RunProgress(
         {
             _ when waits.Contains(MergeWait.BaseTested) => At(Merge, $"Waiting for the tests on {main}", $"Another pull request was just merged. Before the next merge, SpecSmelter waits until the tests on {main} have passed.", catchUp),
             _ when waits.Contains(MergeWait.Turn) => At(Merge, "Waiting for its turn to be merged", reasons, catchUp),
-            _ when waits.Contains(MergeWait.ChecksRunning) => At(Ci, "CI is testing the pull request", reasons, mergeIt),
-            _ when waits.Contains(MergeWait.ChecksMissing) => At(Ci, "Waiting for CI tests that have not started", reasons, mergeIt),
-            _ when waits.Contains(MergeWait.ChecksStarting) => At(Ci, "Waiting for CI to start its tests",
+            _ when waits.Contains(MergeWait.ChecksRunning) => At(ci, "CI is testing the pull request", reasons, mergeIt),
+            _ when waits.Contains(MergeWait.ChecksMissing) => At(ci, "Waiting for CI tests that have not started", reasons, mergeIt),
+            _ when waits.Contains(MergeWait.ChecksStarting) => At(ci, "Waiting for CI to start its tests",
                 merge.Reasons.ElementAtOrDefault(waits.IndexOf(MergeWait.ChecksStarting)), mergeIt) with
             { Until = run.PushedAt + AutoMergeRules.ChecksAppearWithin },
             _ when waits.Contains(MergeWait.Host) => At(Merge, "Checking for merge conflicts", "The answer for this pull request is not there yet.", mergeIt),
-            _ => merge.Verdict == AutoMergeVerdict.Passed ? At(Merge, "Every rule passed, the merge comes next", null, mergeIt) : At(Ci, "Waiting for the merge", reasons, mergeIt),
+            _ => merge.Verdict == AutoMergeVerdict.Passed ? At(Merge, "Every rule passed, the merge comes next", null, mergeIt) : At(ci, "Waiting for the merge", reasons, mergeIt),
         }) with
         { AtNextPoll = true };
 

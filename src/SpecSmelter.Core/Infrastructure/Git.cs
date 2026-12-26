@@ -16,6 +16,9 @@ public interface IGit
     /// <summary>Whether a revision has an ordinary file at exactly this path. A link does not count: its target could be changed unnoticed.</summary>
     Task<bool> HasFileAsync(string repository, string revision, string path, CancellationToken cancellationToken);
 
+    /// <summary>The content of a file on a branch, or null when the branch or the file does not exist.</summary>
+    Task<string?> ReadFileAsync(string repository, string revision, string path, CancellationToken cancellationToken);
+
     Task<int> CommitsAheadAsync(string worktree, string baseRef, CancellationToken cancellationToken);
 
     /// <summary>Fetches the remote. The token is only offered to the host of <paramref name="hostUrl"/>.</summary>
@@ -340,7 +343,6 @@ public sealed class Git(IProcessRunner processes) : IGit
             : throw new GitException($"git merge {baseRef} failed in {worktree}: {result.Combined}");
     }
 
-    /// <summary>The content of a file on a branch, or null when the branch or the file does not exist.</summary>
     public async Task<string?> ReadFileAsync(string repository, string revision, string path, CancellationToken cancellationToken)
     {
         var result = await RunAsync(repository, ["show", $"{revision}:{path}"], cancellationToken);

@@ -12,7 +12,7 @@ namespace SpecSmelter.Tests;
 public sealed partial class FactoryEngineTests
 {
     private static ReviewOptions Review(string name, params string[] paths) =>
-        new() { Name = name, Skill = $".agents/skills/{name}/SKILL.md", Paths = [.. paths] };
+        new() { Agent = name, Paths = [.. paths] };
 
     /// <summary>A factory whose ticket is implemented and waits for the reviews of the first round.</summary>
     private static async Task<Factory> InReviewAsync(Action<FactoryConfig>? configure = null, Action<Factory>? prepare = null, params ReviewOptions[] reviews)
@@ -43,13 +43,13 @@ public sealed partial class FactoryEngineTests
     }
 
     [Fact]
-    public async Task A_named_review_follows_its_skill_from_the_base_branch()
+    public async Task A_named_review_gets_the_instructions_of_its_agent_file()
     {
-        using var f = await InReviewAsync(reviews: Review("web-api"));
+        using var f = await InReviewAsync(prepare: x => x.Git.Files[".agents/agents/web-api.md"] = "---\nname: web-api\n---\nEvery endpoint checks permissions.\n", reviews: Review("web-api"));
 
         var general = f.Runner.Starts[^2].Request.Prompt;
         var named = f.Runner.Starts[^1].Request.Prompt;
-        Assert.Contains($"git show \"{f.Context.BaseRef}:.agents/skills/web-api/SKILL.md\"", named, StringComparison.Ordinal);
+        Assert.Contains("## Your role\n\nEvery endpoint checks permissions.\n", named.ReplaceLineEndings("\n"), StringComparison.Ordinal);
         Assert.DoesNotContain("names a proof for each criterion", named, StringComparison.Ordinal);
         Assert.Contains("names a proof for each criterion", general, StringComparison.Ordinal);
         Assert.DoesNotContain("web-api", general, StringComparison.Ordinal);
@@ -152,15 +152,69 @@ public sealed partial class FactoryEngineTests
     }
 
     [Fact]
-    public async Task A_missing_skill_stops_the_round_before_any_review_starts()
+    public async Task A_missing_agent_file_stops_the_round_before_any_review_starts()
     {
-        using var f = await InReviewAsync(null, x => x.Git.MissingFiles.Add(".agents/skills/web-api/SKILL.md"), Review("security"), Review("web-api"));
+        using var f = await InReviewAsync(null, x => x.Git.MissingFiles.Add(".agents/agents/web-api.md"), Review("security"), Review("web-api"));
 
         Assert.Empty(Started(f));
         var run = f.SingleRun();
         Assert.Equal(FactoryState.NeedsHuman, run.State);
         Assert.Contains("`web-api`", run.Question, StringComparison.Ordinal);
         Assert.False(f.Host.Published);
+    }
+
+    [Fact]
+    public async Task Each_review_runs_with_the_harness_and_model_of_its_agent_file()
+    {
+        using var f = new Factory(project: p => p.Reviews = [Review("deep"), Review("light"), Review("same")], agents: new AgentOptions { Review = new AgentRef { Harness = "opencode", Model = "big" } });
+        f.Git.Files[".agents/agents/deep.md"] = "---\nharness: claude\nmodel: strong\n---\nLook deep.";
+        f.Git.Files[".agents/agents/light.md"] = "---\nmodel: small\n---\nLook quickly.";
+        f.AddTicket("12");
+        await f.TickAsync();
+        f.Runner.FinishImplementation();
+        await f.TickAsync();
+
+        Assert.Equal([("opencode", "big"), ("claude", "strong"), ("opencode", "small"), ("opencode", "big")],
+            f.Runner.Starts.Skip(1).Select(s => (s.Request.HarnessName, s.Request.Model ?? "")));
+        foreach (var name in new[] { null, "deep", "light", "same" })
+        {
+            f.Runner.FinishReview(f.Runner.ReviewOf(name), "approve");
+        }
+
+        await f.TickAsync();
+        Assert.Contains("### deep: approve (claude", Assert.Single(f.Host.PullRequestComments), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_usage_limit_only_holds_back_reviews_with_the_same_harness()
+    {
+        using var f = new Factory(c => c.Factory.MaxParallelReviews = 1, p => p.Reviews = [Review("same"), Review("other")], agents: new AgentOptions { Review = new AgentRef { Harness = "opencode" } });
+        f.Git.Files[".agents/agents/other.md"] = "---\nharness: claude\n---\nLook.";
+        f.AddTicket("12");
+        await f.TickAsync();
+        f.Runner.FinishImplementation();
+        await f.TickAsync();
+        f.Time.Advance(TimeSpan.FromMinutes(3));
+        f.Runner.Set(f.Runner.ReviewOf(null), RunnerActivity.Failed, "usage limit reached");
+        await f.TickAsync();
+        Assert.Equal(["general", "other"], Started(f));
+
+        f.Runner.FinishReview(f.Runner.ReviewOf("other"), "approve");
+        await f.TickAsync();
+        Assert.Equal(RunPhase.WaitingForLimit, f.SingleRun().Phase);
+        await f.WorkAsync(TimeSpan.FromMinutes(31));
+        Assert.Equal(["general", "other", "general"], Started(f));
+    }
+
+    [Theory]
+    [InlineData("---\nharness: nobody\n---\nLook.", "Unknown harness 'nobody'")]
+    [InlineData("---\nharness: claude\nLook.", "does not end with it")]
+    public async Task A_broken_agent_file_asks_a_person(string text, string problem)
+    {
+        using var f = await InReviewAsync(prepare: x => x.Git.Files[".agents/agents/web-api.md"] = text, reviews: Review("web-api"));
+        Assert.Equal(FactoryState.NeedsHuman, f.SingleRun().State);
+        Assert.Contains(problem, f.SingleRun().Question, StringComparison.Ordinal);
+        Assert.Empty(Started(f));
     }
 
     [Fact]
@@ -340,25 +394,43 @@ public sealed class ReviewSettingsTests
     private static IReadOnlyList<string> Problems(string reviews) => ConfigLoader.ProblemsOf(new FactoryConfig(), Project(reviews), "project 'demo'");
 
     [Fact]
-    public void Skills_of_reviews_are_always_protected()
+    public void Agents_of_reviews_are_always_protected()
     {
-        var project = Project("    reviews:\n      - { name: web-api, skill: skills/api/SKILL.md, paths: [src/Api/] }\n      - { name: docs, skill: docs/review.md }\n");
-        Assert.Equal(["ci/", ProjectFile.FileName, "skills/api/", "docs/review.md"], project.ProtectedPaths);
+        var project = Project("    reviews:\n      - { agent: web-api, paths: [src/Api/] }\n      - { agent: docs }\n");
+        Assert.Equal(["ci/", ProjectFile.FileName, ".agents/agents/web-api.md", ".agents/agents/docs.md"], project.ProtectedPaths);
         Assert.Equal(["src/Api/"], project.Reviews[0].Paths);
         Assert.Empty(ConfigLoader.ProblemsOf(new FactoryConfig(), project, "x"));
     }
 
+    [Fact]
+    public void An_agent_file_has_an_optional_head()
+    {
+        var full = AgentFile.Parse("\uFEFF---\r\nname: api\r\ndescription: Checks the API.\r\nharness: claude\r\nmodel: small\r\ntools: [Read]\r\n---\r\n\r\nLook.\r\n\r\n---\r\nMore.\r\n", "api");
+        Assert.Equal(new AgentFile("Checks the API.", "claude", "small", "Look.\n\n---\nMore."), full);
+        Assert.Equal(new AgentFile(null, null, null, "Look."), AgentFile.Parse("Look.\n", "api"));
+
+        // The model of agents.review only fits its own harness.
+        var review = new AgentRef { Harness = "opencode", Model = "big" };
+        var other = new AgentFile(null, "claude", null, "x").Resolve(review);
+        Assert.Equal(("claude", null), (other.Harness, other.Model));
+        Assert.Equal("big", new AgentFile(null, "opencode", null, "x").Resolve(review).Model);
+    }
+
     [Theory]
-    [InlineData("{ skill: a.md }", "name is required")]
-    [InlineData("{ name: Web API, skill: a.md }", "lower-case")]
-    [InlineData("{ name: general, skill: a.md }", "always runs")]
-    [InlineData("{ name: a, skill: a.md }\n      - { name: a, skill: a.md }", "used twice")]
-    [InlineData("{ name: a }", "skill is required")]
-    [InlineData("{ name: a, skill: /etc/passwd }", "inside the repository")]
-    [InlineData("{ name: a, skill: skills/../../x.md }", "inside the repository")]
-    [InlineData("{ name: a, skill: 'a`b.md' }", "inside the repository")]
-    [InlineData("{ name: a, skill: '**/*.md' }", "inside the repository")]
-    [InlineData("", "name is required")]
+    [InlineData("---\nname: other\n---\nLook.", "is not the name of the file")]
+    [InlineData("---\nname: api\n---\n\n", "has no instructions")]
+    [InlineData("", "has no instructions")]
+    [InlineData("---\nmodel: [\n---\nLook.", ".agents/agents/api.md (line")]
+    public void A_broken_agent_file_says_what_is_wrong(string text, string problem) =>
+        Assert.Contains(problem, Assert.Throws<ConfigException>(() => AgentFile.Parse(text, "api")).Message, StringComparison.Ordinal);
+
+    [Theory]
+    [InlineData("{ paths: [a] }", "agent is required")]
+    [InlineData("{ agent: Web API }", "lower-case")]
+    [InlineData("{ agent: ../x }", "lower-case")]
+    [InlineData("{ agent: general }", "always runs")]
+    [InlineData("{ agent: a }\n      - { agent: a }", "used twice")]
+    [InlineData("", "agent is required")]
     public void Mistakes_name_the_project_and_the_entry(string entry, string problem)
     {
         var problems = Problems($"    reviews:\n      - {entry}\n");
@@ -370,13 +442,13 @@ public sealed class ReviewSettingsTests
     {
         var files = new FakeProjectFiles
         {
-            Settings = { ["shop"] = new RepositorySettings("reviews:\n  - { name: web-api, skill: a.md }\n", "factory.yaml", null, "https://github.com/o/shop.git", "main") },
+            Settings = { ["shop"] = new RepositorySettings("reviews:\n  - { agent: web-api }\n", "factory.yaml", null, "https://github.com/o/shop.git", "main") },
         };
         var paths = new AppPaths("/cfg", "/state");
         const string entry = "projects:\n  - repository:\n      localPath: /src/shop\n";
 
-        Assert.Equal("web-api", Assert.Single((await ConfigLoader.BuildAsync(entry, paths, files, Factory.Ct)).Projects[0].Reviews).Name);
-        Assert.Equal("security", Assert.Single((await ConfigLoader.BuildAsync(entry + "    reviews:\n      - { name: security, skill: b.md }\n", paths, files, Factory.Ct)).Projects[0].Reviews).Name);
+        Assert.Equal("web-api", Assert.Single((await ConfigLoader.BuildAsync(entry, paths, files, Factory.Ct)).Projects[0].Reviews).Agent);
+        Assert.Equal("security", Assert.Single((await ConfigLoader.BuildAsync(entry + "    reviews:\n      - { agent: security }\n", paths, files, Factory.Ct)).Projects[0].Reviews).Agent);
     }
 
     [Fact]
@@ -392,38 +464,44 @@ public sealed class ReviewSettingsTests
     {
         var lines = SetupFiles.FactoryYaml([], "alice", azure: false).Split('\n');
         var start = Array.IndexOf(lines, "# reviews:");
-        var example = string.Join('\n', lines[start..(start + 4)].Select(l => "    " + l[2..]));
+        var example = string.Join('\n', lines[start..(start + 3)].Select(l => "    " + l[2..]));
         var project = Project(example + "\n");
-        Assert.Equal(("web-api", ".agents/skills/web-api-review/SKILL.md"), (Assert.Single(project.Reviews).Name, project.Reviews[0].Skill));
+        Assert.Equal("web-api", Assert.Single(project.Reviews).Agent);
         Assert.Empty(ConfigLoader.ProblemsOf(new FactoryConfig(), project, "x"));
     }
 
     [Fact]
-    public async Task Check_finds_skills_that_are_not_on_the_base_branch()
+    public async Task Check_finds_agents_that_cannot_start()
     {
         using var s = await Sandbox.CreateAsync();
-        Directory.CreateDirectory(Path.Combine(s.Clone, "skills"));
-        await s.CommitAsync("skills/api.md", "Check the API.\n");
+        Directory.CreateDirectory(Path.Combine(s.Clone, ".agents", "agents"));
+        await s.CommitAsync(".agents/agents/web-api.md", "---\nharness: git-agent\nmodel: small\n---\nCheck the API.\n");
         var project = new ProjectOptions
         {
             Name = "demo",
             Repository = new RepositoryOptions { LocalPath = s.Clone, BaseBranch = "main" },
-            Reviews = [new ReviewOptions { Name = "web-api", Skill = "skills/api.md" }],
+            Reviews = [new ReviewOptions { Agent = "web-api" }],
         };
         var checker = new PrerequisiteChecker(ProcessRunner.Instance, new FakeCredentials());
 
+        var config = new FactoryConfig { Harnesses = { ["git-agent"] = new HarnessDefinition { T3Provider = "git", Command = "git" } } };
+
         // Committed, but not on the remote yet.
-        var result = await checker.ReviewSkillsAsync(project, Factory.Ct);
+        var result = await checker.ReviewAgentsAsync(project, config, Factory.Ct);
         Assert.Equal(CheckStatus.Fail, result.Status);
-        Assert.Contains("web-api (skills/api.md)", result.Detail, StringComparison.Ordinal);
+        Assert.Contains(".agents/agents/web-api.md is no file on the base branch", result.Detail, StringComparison.Ordinal);
 
         await s.RunAsync(s.Clone, "push", "-q", "origin", "main");
-        Assert.Equal(CheckStatus.Ok, (await checker.ReviewSkillsAsync(project, Factory.Ct)).Status);
+        var ok = await checker.ReviewAgentsAsync(project, config, Factory.Ct);
+        Assert.Equal((CheckStatus.Ok, "web-api (git-agent small)"), (ok.Status, ok.Detail));
+
+        config.Harnesses["git-agent"].Command = "no-such-agent";
+        Assert.Contains("not on the PATH", (await checker.ReviewAgentsAsync(project, config, Factory.Ct)).Detail, StringComparison.Ordinal);
 
         // A folder is no file, and a branch that does not exist is reported, not thrown.
-        Assert.False(await s.Git.HasFileAsync(s.Clone, "origin/main", "skills", Factory.Ct));
+        Assert.False(await s.Git.HasFileAsync(s.Clone, "origin/main", ".agents/agents", Factory.Ct));
         project.Repository.BaseBranch = "nowhere";
-        Assert.Equal(CheckStatus.Warn, (await checker.ReviewSkillsAsync(project, Factory.Ct)).Status);
+        Assert.Equal(CheckStatus.Warn, (await checker.ReviewAgentsAsync(project, config, Factory.Ct)).Status);
     }
 
     [Fact]

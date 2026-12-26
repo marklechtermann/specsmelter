@@ -116,7 +116,7 @@ public static class DtoMapper
         var progress = new Dictionary<string, RunProgress>(StringComparer.Ordinal);
         foreach (var run in open)
         {
-            if (RunProgress.Of(run, projects.FirstOrDefault(p => p.Name == run.Project)?.Options, engine.Config.Signals) is { } found)
+            if (RunProgress.Of(run, projects.FirstOrDefault(p => p.Name == run.Project)?.Options, engine.Config.Signals, engine.Config.Factory.ChecksWaitMinutes > 0) is { } found)
             {
                 progress[run.RunId] = found;
             }

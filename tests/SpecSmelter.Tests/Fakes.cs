@@ -326,6 +326,21 @@ internal sealed class FakeRunner(string root) : IRunner
         return Task.FromResult(CanStop);
     }
 
+    public List<string> Settled { get; } = [];
+
+    public bool SettleFails { get; set; }
+
+    public Task SettleAsync(RunnerHandle handle, CancellationToken cancellationToken)
+    {
+        if (SettleFails)
+        {
+            throw new RunnerException("t3 is not running");
+        }
+
+        Settled.Add(handle.Id);
+        return Task.CompletedTask;
+    }
+
     public Task CleanupAsync(RunnerHandle handle, string repositoryPath, CancellationToken cancellationToken)
     {
         Cleaned.Add(handle.Id);
@@ -428,6 +443,12 @@ internal sealed class FakeGit : IGit
     public HashSet<string> MissingFiles { get; } = [];
 
     public Task<bool> HasFileAsync(string repository, string revision, string path, CancellationToken cancellationToken) => Task.FromResult(!MissingFiles.Contains(path));
+
+    /// <summary>Files on the base branch. Every other one has a short text.</summary>
+    public Dictionary<string, string> Files { get; } = [];
+
+    public Task<string?> ReadFileAsync(string repository, string revision, string path, CancellationToken cancellationToken) =>
+        Task.FromResult(MissingFiles.Contains(path) ? null : Files.GetValueOrDefault(path, "Look closely."));
 
     public Task<int> CommitsAheadAsync(string worktree, string baseRef, CancellationToken cancellationToken) => Task.FromResult(CommitsAhead);
 
@@ -551,7 +572,9 @@ internal sealed class Factory : IDisposable
             OperatingSystemKind.Linux);
         Paths.EnsureDirectories();
 
+        // Most tests are about something else than CI before the review; those about it set a time.
         Config = new FactoryConfig();
+        Config.Factory.ChecksWaitMinutes = 0;
         configure?.Invoke(Config);
         Project = new ProjectOptions
         {

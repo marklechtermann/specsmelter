@@ -1,4 +1,5 @@
 using System.Globalization;
+using Microsoft.Extensions.Logging;
 using SpecSmelter.Core.Domain;
 using SpecSmelter.Core.Runners;
 using SpecSmelter.Core.Trackers;
@@ -150,6 +151,7 @@ public sealed partial class FactoryEngine
                 if (expired || status.Activity is not (RunnerActivity.Running or RunnerActivity.Unknown))
                 {
                     run.LeftoverThreads.Remove(thread);
+                    await SettleAsync(run, thread, cancellationToken);
                 }
             }
 
@@ -160,6 +162,44 @@ public sealed partial class FactoryEngine
             }
 
             _store.Save(run);
+        }
+    }
+
+    // ------------------------------------------------------------------ threads that are done
+
+    /// <summary>The run is over: none of its threads needs anybody any more, except one that still works.</summary>
+    private async Task SettleAllAsync(RunRecord run, CancellationToken cancellationToken)
+    {
+        foreach (var thread in run.OpenThreads.Except(run.LeftoverThreads, StringComparer.Ordinal).ToList())
+        {
+            await SettleAsync(run, thread, cancellationToken);
+        }
+    }
+
+    /// <summary>Keeps the runner's list of active work short. It is only tidiness, so a failure stops nothing.</summary>
+    private async Task SettleAsync(RunRecord run, string? thread, CancellationToken cancellationToken)
+    {
+        if (thread is null || !run.OpenThreads.Contains(thread))
+        {
+            return;
+        }
+
+        try
+        {
+            var handle = new RunnerHandle(run.Runner ?? _runner.Kind, thread, null, null);
+            if ((await _runner.GetStatusAsync(handle, cancellationToken)).Activity == RunnerActivity.Running)
+            {
+                // Somebody works with the agent, so the thread stays in sight.
+                return;
+            }
+
+            await _runner.SettleAsync(handle, cancellationToken);
+            run.OpenThreads.Remove(thread);
+            _store.Save(run);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "Settling the thread {Thread} of run {RunId} failed", thread, run.RunId);
         }
     }
 

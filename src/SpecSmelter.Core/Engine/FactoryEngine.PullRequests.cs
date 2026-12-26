@@ -79,24 +79,7 @@ public sealed partial class FactoryEngine
             return;
         }
 
-        var ran = details.Checks.Where(c => c.State is CheckState.Passed or CheckState.Failed).Select(c => c.Name).Except(run.KnownChecks, StringComparer.Ordinal).ToList();
-        if (ran.Count > 0)
-        {
-            run.KnownChecks.AddRange(ran);
-            _store.Save(run);
-        }
-
-        if (details.ChecksProblem is null && details.Checks.Count > 0 && details.Checks.All(c => c.State != CheckState.Pending)
-            && run.PushedAt is { } pushed && _time.GetUtcNow() - pushed >= AutoMergeRules.ChecksAppearWithin)
-        {
-            var settled = details.Checks.Where(c => c.State is CheckState.Passed or CheckState.Failed).Select(c => c.Name).Order(StringComparer.Ordinal).ToList();
-            if (!settled.SequenceEqual(run.SettledChecks, StringComparer.Ordinal))
-            {
-                run.SettledChecks = settled;
-                _store.Save(run);
-            }
-        }
-
+        NoteChecks(run, details);
         if (_config.Factory.PullRequestRounds > 0)
         {
             var (reasons, latest) = FindFollowUp(run, context, details);
@@ -183,7 +166,7 @@ public sealed partial class FactoryEngine
         // Taking in the base branch is no correction of the agent's own work.
         run.FixRounds += reasons.Failures.Count > 0 || reasons.Feedback.Count > 0 ? 1 : 0;
         await MoveAsync(run, context, FactoryState.Running, RunPhase.FollowingUp, $"Follow-up round {round} of {limit}: {reasons}.",
-            comment: $"The pull request goes back to the agent (follow-up round {round} of {limit}) because of {reasons}. Gates and review run again afterwards.",
+            comment: $"The pull request goes back to the agent (follow-up round {round} of {limit}) because of {reasons}. The checks and the review run again afterwards.",
             cancellationToken: cancellationToken);
     }
 

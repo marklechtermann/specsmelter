@@ -119,10 +119,68 @@ public sealed partial class FactoryEngineTests
         await f.TickWithPollAsync();
         Assert.Equal(1, f.Engine.BusySlots);
         Assert.Empty(f.Store.OpenRuns());
+        Assert.Empty(f.Runner.Settled);
 
         f.Runner.Set(f.Runner.LastImplement, RunnerActivity.Finished);
         await f.TickWithPollAsync();
         Assert.Equal("13", Assert.Single(f.Store.OpenRuns()).WorkItemId);
+        Assert.Equal(["thread-1"], f.Runner.Settled);
+    }
+
+    [Fact]
+    public async Task Threads_leave_the_active_list_when_nobody_needs_them_any_more()
+    {
+        using var f = new Factory();
+        f.AddTicket("12");
+        await f.TickAsync();
+        f.Runner.FinishImplementation();
+        await f.TickAsync();
+        await f.TickAsync();
+        f.Runner.FinishReview("changes", ("major", "Null input crashes the handler."));
+        await f.TickAsync();
+
+        // The verdict is there, so the review is over. The findings go to the thread of the implementer.
+        Assert.Equal(["thread-2"], f.Runner.Settled);
+        Assert.Equal("thread-1", f.Runner.Sent[^1].ThreadId);
+
+        f.Runner.FinishImplementation();
+        await f.TickAsync();
+        await f.TickAsync();
+        f.Runner.FinishReview("approve");
+        await f.TickAsync();
+        Assert.Equal(FactoryState.Published, f.SingleRun().State);
+        Assert.Equal(["thread-2", "thread-3"], f.Runner.Settled);
+
+        f.Host.Status = PullRequestStatus.Merged;
+        await f.TickWithPollAsync();
+        Assert.Equal(FactoryState.Done, f.SingleRun().State);
+        Assert.Equal(["thread-2", "thread-3", "thread-1"], f.Runner.Settled);
+        Assert.Empty(f.SingleRun().OpenThreads);
+    }
+
+    [Fact]
+    public async Task A_thread_that_cannot_be_settled_stops_nothing()
+    {
+        using var f = new Factory();
+        f.Runner.SettleFails = true;
+        await f.PublishAsync();
+        f.Host.Status = PullRequestStatus.Merged;
+        await f.TickWithPollAsync();
+        Assert.Equal(FactoryState.Done, f.SingleRun().State);
+    }
+
+    [Fact]
+    public async Task The_agent_gets_the_gates_of_the_project_to_run_them_itself()
+    {
+        using var f = new Factory(project: p => p.Gates = [new GateOptions { Name = "test", Run = "npm ci\nnpm test" }]);
+        f.AddTicket("12");
+        await f.TickAsync();
+        Assert.Contains("  - test:\n    ```sh\n    npm ci\n    npm test\n    ```", f.Runner.Starts[0].Request.Prompt.ReplaceLineEndings("\n"), StringComparison.Ordinal);
+
+        using var without = new Factory(project: p => p.Gates = []);
+        without.AddTicket("12");
+        await without.TickAsync();
+        Assert.Contains("Run the build and the tests before you finish.", without.Runner.Starts[0].Request.Prompt, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -5,8 +5,8 @@
 const STAGES = [
   { key: "ready", label: "Ready", sub: "waiting in trackers" },
   { key: "claimed", label: "Claimed", sub: "intake passed" },
-  { key: "running", label: "Running", sub: "agent + script gate" },
-  { key: "review", label: "Review", sub: "independent reviewer" },
+  { key: "running", label: "Running", sub: "agent at work" },
+  { key: "review", label: "Review", sub: "CI and reviews" },
   { key: "published", label: "Published", sub: "PR waits for merge" },
   { key: "done", label: "Done", sub: "merged" },
 ];
@@ -22,8 +22,9 @@ const PHASE_LABEL = {
   implementing: "Agent is implementing",
   awaitinganswer: "Waiting for an answer",
   gating: "Running the script gate",
-  repairing: "Repairing after a red gate",
+  repairing: "Repairing after a red check",
   openingpullrequest: "Opening the draft pull request",
+  waitingforchecks: "CI is testing the change",
   reviewing: "Independent review",
   fixing: "Fixing review findings",
   publishing: "Publishing the pull request",
@@ -34,7 +35,7 @@ const PHASE_LABEL = {
 
 const STEP_LABEL = { todo: "not started", active: "now", done: "done", person: "needs a person" };
 
-const BUSY_PHASES = new Set(["intake", "preparing", "implementing", "gating", "repairing", "openingpullrequest", "reviewing", "fixing", "publishing", "followingup"]);
+const BUSY_PHASES = new Set(["intake", "preparing", "implementing", "gating", "repairing", "openingpullrequest", "waitingforchecks", "reviewing", "fixing", "publishing", "followingup"]);
 const OPEN_STATES = new Set(["ready", "claimed", "running", "review", "published", "needsinfo", "needshuman"]);
 
 const state = { token: null, status: null, openRuns: [], history: [], drawerRun: null, drawerFile: null, online: false };
@@ -503,6 +504,7 @@ async function renderDrawer() {
   list("Acceptance criteria", (r.proofs || []).map((p) => [el("span", { text: p.criterion }), el("div", { class: "sub", text: p.proof || "no proof given" })]));
   list("Current round of reviews", (r.currentReviews || []).map((v) => [
     el("strong", { text: v.name + " " }), reviewState(v),
+    v.harness ? el("span", { class: "sub", text: " " + [v.harness, v.model].filter(Boolean).join(" ") }) : null,
     v.threadLink ? el("span", {}, " ", threadLink(v.threadLink, "thread")) : null]));
   list("Reviews", (r.reviews || []).map((v) => [
     el("strong", { text: `${v.number}. ${v.name}: ${v.verdict} ` }), v.summary,

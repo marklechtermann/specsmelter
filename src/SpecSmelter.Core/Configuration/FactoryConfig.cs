@@ -93,7 +93,14 @@ public sealed class FactoryOptions
 
     public int GateTimeoutMinutes { get; set; } = 20;
 
-    /// <summary>Script gate repair rounds before the run goes to needs-human.</summary>
+    /// <summary>
+    /// How long a run waits for CI on the draft pull request, before it is published or, with
+    /// <see cref="ProjectOptions.CiBeforeReview"/>, before the review. After that it goes on without a
+    /// result. 0 does not wait; red CI then goes back to the agent after publishing.
+    /// </summary>
+    public int ChecksWaitMinutes { get; set; } = 60;
+
+    /// <summary>Repair rounds after a red script gate or red CI, before the run goes to needs-human. Each review round starts the count again.</summary>
     public int RepairRounds { get; set; } = 2;
 
     /// <summary>Review and fix rounds before the run goes to needs-human.</summary>
@@ -323,6 +330,12 @@ public sealed class ProjectOptions
     /// </summary>
     public bool RequireSpecApproval { get; set; }
 
+    /// <summary>
+    /// Reviews start only when CI is green on the draft pull request. Off by default: CI and reviews run
+    /// at the same time, and both must be green before the pull request is published.
+    /// </summary>
+    public bool CiBeforeReview { get; set; }
+
     /// <summary>The ticket description must contain an "Acceptance criteria" section.</summary>
     public bool RequireAcceptanceCriteria { get; set; } = true;
 
@@ -395,11 +408,11 @@ public sealed class ProjectOptions
 /// <summary>A review with a special focus, run by an agent of its own.</summary>
 public sealed class ReviewOptions
 {
-    /// <summary>Lower-case letters, digits and '-'. Shown to people and part of branch and file names.</summary>
-    public string Name { get; set; } = "";
-
-    /// <summary>The skill file in the repository. Agents cannot change it.</summary>
-    public string Skill { get; set; } = "";
+    /// <summary>
+    /// The name of the review and of its <see cref="AgentFile"/> in the repository. Lower-case letters,
+    /// digits and '-'. Shown to people and part of branch and file names.
+    /// </summary>
+    public string Agent { get; set; } = "";
 
     /// <summary>Prefixes, file names or globs, like protectedPaths. Empty: the review runs for every change.</summary>
     public List<string> Paths { get; set; } = [];

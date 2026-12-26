@@ -153,6 +153,15 @@ public sealed partial class T3CodeRunner(T3Options options, IProcessRunner proce
     /// </summary>
     public Task<bool> StopAsync(RunnerHandle handle, CancellationToken cancellationToken) => Task.FromResult(false);
 
+    public async Task SettleAsync(RunnerHandle handle, CancellationToken cancellationToken)
+    {
+        var result = await T3Async(["thread", "settle", handle.Id], null, cancellationToken);
+        if (!result.Success)
+        {
+            throw new RunnerException($"t3 thread settle failed ({result.ExitCode}): {result.Combined}");
+        }
+    }
+
     public Task CleanupAsync(RunnerHandle handle, string repositoryPath, CancellationToken cancellationToken)
     {
         // T3 Code owns its threads and worktrees; the thread stays as the record of the run.

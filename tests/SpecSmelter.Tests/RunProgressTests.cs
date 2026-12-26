@@ -8,8 +8,8 @@ public sealed class RunProgressTests
 {
     private static readonly DateTimeOffset Pushed = new(2026, 12, 26, 12, 0, 0, TimeSpan.Zero);
 
-    private static ProjectOptions Project(string mode = "on") =>
-        new() { Name = "demo", Repository = new RepositoryOptions { BaseBranch = "trunk" }, AutoMerge = new AutoMergeOptions { Mode = mode } };
+    private static ProjectOptions Project(string mode = "on", bool gates = true, bool ciFirst = false) =>
+        new() { Name = "demo", Repository = new RepositoryOptions { BaseBranch = "trunk" }, CiBeforeReview = ciFirst, AutoMerge = new AutoMergeOptions { Mode = mode }, Gates = gates ? [new GateOptions { Name = "test", Run = "make test" }] : [] };
 
     private static RunRecord Run(FactoryState state, RunPhase phase, AutoMergeRecord? merge = null) => new()
     {
@@ -25,7 +25,7 @@ public sealed class RunProgressTests
     };
 
     private static RunProgress Waiting(MergeWait wait, string reason = "Because.") =>
-        RunProgress.Of(Run(FactoryState.Published, RunPhase.WaitingForMerge, new AutoMergeRecord { Commit = "c1", Waits = [wait], Reasons = [reason] }), Project(), new SignalOptions())!;
+        RunProgress.Of(Run(FactoryState.Published, RunPhase.WaitingForMerge, new AutoMergeRecord { Commit = "c1", Waits = [wait], Reasons = [reason] }), Project(), new SignalOptions(), waitsForCi: false)!;
 
     private static string Steps(RunProgress progress) => string.Join(" ", progress.Steps.Select(s => $"{s.Name}:{s.State}"));
 
@@ -36,7 +36,7 @@ public sealed class RunProgressTests
     [InlineData(FactoryState.Review, RunPhase.WaitingForLimit, "Implement:Done Gates:Done Review:Active CI:Todo Merge:Todo")]
     public void Shows_the_step_a_run_is_at(FactoryState state, RunPhase phase, string steps)
     {
-        var progress = RunProgress.Of(Run(state, phase), Project(), new SignalOptions())!;
+        var progress = RunProgress.Of(Run(state, phase), Project(), new SignalOptions(), waitsForCi: false)!;
         Assert.Equal(steps, Steps(progress));
         Assert.False(progress.NeedsPerson);
         Assert.NotNull(progress.Next);
@@ -57,17 +57,49 @@ public sealed class RunProgressTests
         Assert.Equal(wait == MergeWait.ChecksStarting ? Pushed.AddMinutes(2) : null, progress.Until);
     }
 
+    [Theory]
+    [InlineData(FactoryState.Running, RunPhase.Gating, true, "Implement:Done Gates:Active CI:Todo Review:Todo Merge:Todo")]
+    [InlineData(FactoryState.Running, RunPhase.Gating, false, "Implement:Active CI:Todo Review:Todo Merge:Todo")]
+    [InlineData(FactoryState.Review, RunPhase.WaitingForChecks, false, "Implement:Done CI:Active Review:Todo Merge:Todo")]
+    [InlineData(FactoryState.Review, RunPhase.Reviewing, false, "Implement:Done CI:Done Review:Active Merge:Todo")]
+    public void With_CI_first_the_review_comes_after_it(FactoryState state, RunPhase phase, bool gates, string steps) =>
+        Assert.Equal(steps, Steps(RunProgress.Of(Run(state, phase), Project(gates: gates, ciFirst: true), new SignalOptions())!));
+
+    [Fact]
+    public void CI_and_review_are_one_step_when_they_run_together()
+    {
+        var run = Run(FactoryState.Review, RunPhase.Reviewing);
+        Assert.Equal("Implement:Done CI + review:Active Merge:Todo", Steps(RunProgress.Of(run, Project(gates: false), new SignalOptions())!));
+
+        run.Phase = RunPhase.WaitingForChecks;
+        run.Verdict = new ReviewResult { Verdict = "approve" };
+        Assert.StartsWith("The review approved the change", RunProgress.Of(run, Project(gates: false), new SignalOptions())!.Now, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Shows_what_CI_found_and_that_the_merge_waits_for_CI_too()
+    {
+        var run = Run(FactoryState.Running, RunPhase.Repairing);
+        run.ChecksNote = "Red: test.";
+        var repair = RunProgress.Of(run, Project(), new SignalOptions())!;
+        Assert.Equal(("The agent repairs what CI found", "Red: test."), (repair.Now, repair.Detail));
+
+        var merge = new AutoMergeRecord { Commit = "c1", Waits = [MergeWait.ChecksRunning], Reasons = ["CI is still running: test."] };
+        var waiting = RunProgress.Of(Run(FactoryState.Published, RunPhase.WaitingForMerge, merge), Project(), new SignalOptions())!;
+        Assert.Contains("CI + review:Done Merge:Active", Steps(waiting), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Says_when_a_person_is_needed_and_why()
     {
         Assert.True(Waiting(MergeWait.BaseRed, "The base branch is red: ci.").NeedsPerson);
 
         var merge = new AutoMergeRecord { Commit = "c1", Verdict = AutoMergeVerdict.Person, Reasons = [AutoMergeRules.NotReleased] };
-        var released = RunProgress.Of(Run(FactoryState.Published, RunPhase.WaitingForMerge, merge), Project(), new SignalOptions())!;
+        var released = RunProgress.Of(Run(FactoryState.Published, RunPhase.WaitingForMerge, merge), Project(), new SignalOptions(), waitsForCi: false)!;
         Assert.Equal((true, "A person has to merge pull request #7"), (released.NeedsPerson, released.Now));
         Assert.Contains("set `auto-merge` on the ticket", released.Detail, StringComparison.Ordinal);
 
-        var people = RunProgress.Of(Run(FactoryState.Published, RunPhase.WaitingForMerge), Project("off"), new SignalOptions())!;
+        var people = RunProgress.Of(Run(FactoryState.Published, RunPhase.WaitingForMerge), Project("off"), new SignalOptions(), waitsForCi: false)!;
         Assert.Equal("Implement:Done Gates:Done Review:Done Merge:Person", Steps(people));
     }
 
@@ -75,12 +107,12 @@ public sealed class RunProgressTests
     public void A_verdict_about_an_older_commit_is_not_shown()
     {
         var merge = new AutoMergeRecord { Commit = "c0", Verdict = AutoMergeVerdict.Passed, BranchUpdates = 1 };
-        Assert.Equal("Waiting for CI", RunProgress.Of(Run(FactoryState.Published, RunPhase.WaitingForMerge, merge), Project(), new SignalOptions())!.Now);
+        Assert.Equal("Waiting for CI", RunProgress.Of(Run(FactoryState.Published, RunPhase.WaitingForMerge, merge), Project(), new SignalOptions(), waitsForCi: false)!.Now);
     }
 
     [Theory]
     [InlineData(FactoryState.Done)]
     [InlineData(FactoryState.NeedsHuman)]
     public void Runs_that_are_over_or_with_a_person_have_none(FactoryState state) =>
-        Assert.Null(RunProgress.Of(Run(state, RunPhase.Finished), null, new SignalOptions()));
+        Assert.Null(RunProgress.Of(Run(state, RunPhase.Finished), null, new SignalOptions(), waitsForCi: false));
 }

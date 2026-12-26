@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using Microsoft.Extensions.Logging;
+using SpecSmelter.Core.Configuration;
 using SpecSmelter.Core.Domain;
 using SpecSmelter.Core.Runners;
 using SpecSmelter.Core.Trackers;
@@ -53,24 +54,23 @@ public sealed partial class FactoryEngine
             named = [.. named.Where(r => r.Paths.Count == 0 || DiffScope.Violations(changed, r.Paths).Count > 0)];
         }
 
+        var agent = context.Agents.Review;
+        var number = Math.Max(run.ReviewsStarted, run.ReviewRound) + 1;
+        var round = new List<ReviewRun> { Create(ReviewRun.General, agent) };
         foreach (var review in named)
         {
-            if (!await _git.HasFileAsync(context.Options.Repository.LocalPath, context.BaseRef, review.Skill, cancellationToken))
+            try
             {
-                await ToNeedsHumanAsync(run, context,
-                    $"The review `{review.Name}` cannot run: `{review.Skill}` is no file on the base branch. Add the skill there, or correct `reviews` in the settings of the project.",
-                    RunPhase.Finished, cancellationToken);
+                round.Add(Create(review.Agent, (await ReadReviewerAsync(context, review.Agent, cancellationToken)).Resolve(agent)));
+            }
+            catch (ConfigException ex)
+            {
+                await ToNeedsHumanAsync(run, context, $"The review `{review.Agent}` cannot run: {ex.Message}", RunPhase.Finished, cancellationToken);
                 return;
             }
         }
 
-        var agent = context.Agents.Review;
-        var number = Math.Max(run.ReviewsStarted, run.ReviewRound) + 1;
-        run.CurrentReviews =
-        [
-            new ReviewRun { Name = ReviewRun.General, Number = number },
-            .. named.Select(r => new ReviewRun { Name = r.Name, Skill = r.Skill, Number = number }),
-        ];
+        run.CurrentReviews = round;
         run.ReviewsStarted = number;
         run.ReviewCommit = run.GatedCommit;
         run.ReviewHarness = agent.Harness;
@@ -79,32 +79,34 @@ public sealed partial class FactoryEngine
         _store.Save(run);
         if (context.Options.Reviews.Count > 0)
         {
-            var skipped = context.Options.Reviews.Select(r => r.Name).Except(named.Select(r => r.Name), StringComparer.Ordinal).ToList();
+            var skipped = context.Options.Reviews.Select(r => r.Agent).Except(named.Select(r => r.Agent), StringComparer.Ordinal).ToList();
             Record(run.RunId, "review", $"Round {number}: {Names(run)}." + (skipped.Count == 0 ? "" : $" The change touches no path of {string.Join(", ", skipped)}."));
         }
+
+        ReviewRun Create(string name, AgentRef who) => new()
+        {
+            Name = name,
+            Number = number,
+            Harness = who.Harness,
+            Model = who.Model ?? _config.ResolveHarness(who.Harness).DefaultModel,
+        };
     }
 
+    /// <summary>The version of the base branch counts, never the one of the agent's branch.</summary>
+    private Task<AgentFile> ReadReviewerAsync(ProjectContext context, string name, CancellationToken cancellationToken) =>
+        AgentFile.ReadAsync(_git, context.Options.Repository.LocalPath, context.BaseRef, name, cancellationToken);
+
     /// <summary>
-    /// Starts reviews up to the limit. While one of them waits for a usage limit, no other starts: all
-    /// use the same agent and would only run into the same limit.
+    /// Starts reviews up to the limit. While one of them waits for a usage limit, no other with the same
+    /// harness starts: it would only run into the same limit.
     /// </summary>
     private async Task StartWaitingReviewsAsync(RunRecord run, ProjectContext context, CancellationToken cancellationToken)
     {
         var now = _time.GetUtcNow();
-        var atWork = run.CurrentReviews.Count(r => r.IsAtWork);
-        if (run.CurrentReviews.Where(r => r.Result is null).Max(r => r.RetryAt) is { } retryAt && retryAt > now)
-        {
-            if (atWork == 0)
-            {
-                run.RetryAt = retryAt;
-                run.Phase = RunPhase.WaitingForLimit;
-                _store.Save(run);
-            }
-
-            return;
-        }
-
-        foreach (var review in run.CurrentReviews.Where(r => r.Result is null && !r.IsAtWork).ToList())
+        var open = run.CurrentReviews.Where(r => r.Result is null).ToList();
+        var limits = open.Where(r => r.RetryAt > now).GroupBy(r => HarnessOf(run, r), StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Max(r => r.RetryAt), StringComparer.Ordinal);
+        var atWork = open.Count(r => r.IsAtWork);
+        foreach (var review in open.Where(r => !r.IsAtWork && !limits.ContainsKey(HarnessOf(run, r))))
         {
             if (atWork >= _config.Factory.MaxParallelReviews)
             {
@@ -112,7 +114,19 @@ public sealed partial class FactoryEngine
             }
 
             await StartReviewAsync(run, context, review, cancellationToken);
+            if (run.State != FactoryState.Review)
+            {
+                return;
+            }
+
             atWork++;
+        }
+
+        if (atWork == 0 && limits.Count > 0)
+        {
+            run.RetryAt = limits.Values.Min();
+            run.Phase = RunPhase.WaitingForLimit;
+            _store.Save(run);
         }
     }
 
@@ -120,6 +134,7 @@ public sealed partial class FactoryEngine
     {
         // What an interrupted attempt left behind: a review has no state worth keeping.
         await CleanupReviewAsync(run, context, review, cancellationToken);
+        await SettleAsync(run, review.ThreadId, cancellationToken);
         var item = await context.Tracker.GetAsync(run.WorkItemId, cancellationToken);
         var attempt = review.Attempts + 1;
 
@@ -127,7 +142,22 @@ public sealed partial class FactoryEngine
         var label = string.Create(CultureInfo.InvariantCulture, $"{review.Number}{(review.IsGeneral ? "" : "-" + review.Name)}{(attempt > 1 ? $".{attempt}" : "")}");
 
         // The review judges against the text that passed the intake check, not against a later edit.
-        var brief = Briefs.Review(run, run.Ticket ?? item, context.Options, _config.Factory, context.BaseRef, review);
+        AgentFile? role = null;
+        try
+        {
+            role = review.IsGeneral ? null : await ReadReviewerAsync(context, review.Name, cancellationToken);
+        }
+        catch (ConfigException ex)
+        {
+            // Somebody changed the file since the round began.
+            var stopped = await StopOtherReviewsAsync(run, context, review, cancellationToken);
+            await ToNeedsHumanAsync(run, context, $"The review `{review.Name}` cannot run: {ex.Message}{stopped}", RunPhase.Finished, cancellationToken);
+            return;
+        }
+
+        var harness = HarnessOf(run, review);
+        var model = review.Harness is null ? run.ReviewModel : review.Model;
+        var brief = Briefs.Review(run, run.Ticket ?? item, context.Options, _config.Factory, context.BaseRef, review, role?.Instructions);
         var runDirectory = _paths.RunDirectory(run.RunId);
         await File.WriteAllTextAsync(Path.Combine(runDirectory, $"review-brief-{label}.md"), brief, cancellationToken);
 
@@ -143,9 +173,9 @@ public sealed partial class FactoryEngine
                 StartPoint = run.Branch!,
                 Branch = $"{run.Branch}-review-{label}",
                 WorktreePath = Path.Combine(_paths.WorktreeDirectory, run.RunId, $"review-{label}"),
-                HarnessName = run.ReviewHarness!,
-                Harness = _config.ResolveHarness(run.ReviewHarness!),
-                Model = run.ReviewModel,
+                HarnessName = harness,
+                Harness = _config.ResolveHarness(harness),
+                Model = model,
                 LogDirectory = runDirectory,
             },
             cancellationToken);
@@ -159,6 +189,7 @@ public sealed partial class FactoryEngine
 
         review.Attempts = attempt;
         review.ThreadId = handle.Id;
+        run.OpenThreads.Add(handle.Id);
         review.ThreadLink = handle.Link;
         review.WorktreePath = handle.WorktreePath;
         review.Process = handle.Process;
@@ -166,8 +197,8 @@ public sealed partial class FactoryEngine
         review.AwaitingTurnSince = now;
         run.Phase = RunPhase.Reviewing;
         _store.Save(run);
-        Record(run.RunId, "review", $"{Title(review)} started with {run.ReviewHarness}{ModelSuffix(run.ReviewModel)}.");
-        _bus.Publish("review", $"{run.RunId}: {Title(review).ToLowerInvariant()} started with {run.ReviewHarness}.", run.RunId);
+        Record(run.RunId, "review", $"{Title(review)} started with {harness}{ModelSuffix(model)}.");
+        _bus.Publish("review", $"{run.RunId}: {Title(review).ToLowerInvariant()} started with {harness}.", run.RunId);
     }
 
     /// <summary>Looks at one review at work. Its result is kept until the others are done too.</summary>
@@ -218,6 +249,7 @@ public sealed partial class FactoryEngine
         review.AwaitingTurnSince = null;
         _store.Save(run);
         Record(run.RunId, "review", $"{Title(review)}: {result.Verdict}, {result.Findings.Count} finding(s), {result.BlockingFindings.Count} blocking.");
+        await SettleAsync(run, review.ThreadId, cancellationToken);
 
         async Task GiveUpAsync(string reason) =>
             await ToNeedsHumanAsync(run, context, reason + await StopOtherReviewsAsync(run, context, review, cancellationToken), RunPhase.Finished, cancellationToken);
@@ -262,22 +294,23 @@ public sealed partial class FactoryEngine
             return false;
         }
 
+        var harness = HarnessOf(run, review);
         if (review.LimitRetries >= _config.Factory.UsageLimitRetries)
         {
             var stopped = await StopOtherReviewsAsync(run, context, review, cancellationToken);
-            await ToNeedsHumanAsync(run, context, $"The usage limit of {run.ReviewHarness} is still reached after {review.LimitRetries} tries.{stopped}", RunPhase.Finished, cancellationToken, countsAsFailure: false);
+            await ToNeedsHumanAsync(run, context, $"The usage limit of {harness} is still reached after {review.LimitRetries} tries.{stopped}", RunPhase.Finished, cancellationToken, countsAsFailure: false);
             return true;
         }
 
-        var first = run.CurrentReviews.All(r => r.LimitRetries == 0);
+        var first = run.CurrentReviews.Where(r => HarnessOf(run, r) == harness).All(r => r.LimitRetries == 0);
         review.LimitRetries++;
         review.RetryAt = _time.GetUtcNow().AddMinutes(_config.Factory.UsageLimitWaitMinutes);
         _store.Save(run);
-        Record(run.RunId, "limit", $"{Title(review)}: usage limit of {run.ReviewHarness} reached. Next try at {review.RetryAt:u} ({review.LimitRetries} of {_config.Factory.UsageLimitRetries}).");
-        _bus.Publish("limit", $"{run.RunId}: usage limit of {run.ReviewHarness} reached, next try at {review.RetryAt:u}.", run.RunId, "warn");
+        Record(run.RunId, "limit", $"{Title(review)}: usage limit of {harness} reached. Next try at {review.RetryAt:u} ({review.LimitRetries} of {_config.Factory.UsageLimitRetries}).");
+        _bus.Publish("limit", $"{run.RunId}: usage limit of {harness} reached, next try at {review.RetryAt:u}.", run.RunId, "warn");
         if (first)
         {
-            await SafeCommentAsync(run, context, LimitComment(run.ReviewHarness), cancellationToken);
+            await SafeCommentAsync(run, context, LimitComment(harness), cancellationToken);
         }
 
         return true;
@@ -338,6 +371,8 @@ public sealed partial class FactoryEngine
     private RunnerHandle ReviewHandle(RunRecord run, ReviewRun review) =>
         new(run.Runner ?? _runner.Kind, review.ThreadId!, review.WorktreePath, review.ThreadLink, review.Process);
 
+    private static string HarnessOf(RunRecord run, ReviewRun review) => review.Harness ?? run.ReviewHarness ?? "";
+
     private static string Title(ReviewRun review) => $"Review {review.Number}" + (review.IsGeneral ? "" : $" {review.Name}");
 
     private static string Names(RunRecord run) => string.Join(", ", run.CurrentReviews.Select(r => r.Name));
@@ -347,7 +382,7 @@ public sealed partial class FactoryEngine
     {
         var b = new StringBuilder();
         var several = run.CurrentReviews.Count > 1;
-        b.AppendLine($"{TrackerText.CommentPrefix} · independent review {run.ReviewsStarted}{(several ? $": {Names(run)}" : "")} ({run.ReviewHarness}{ModelSuffix(run.ReviewModel)})");
+        b.AppendLine($"{TrackerText.CommentPrefix} · independent review {run.ReviewsStarted}{(several ? $": {Names(run)}" : $" ({run.ReviewHarness}{ModelSuffix(run.ReviewModel)})")}");
         b.AppendLine();
         b.AppendLine($"**Verdict:** {verdict.Verdict}" + (run.ReviewCommit is null ? "" : $" for commit `{run.ReviewCommit}`"));
         if (several)
@@ -355,7 +390,7 @@ public sealed partial class FactoryEngine
             foreach (var review in run.CurrentReviews.Where(r => r.Result is not null))
             {
                 b.AppendLine();
-                b.AppendLine($"### {review.Name}: {OneLine(review.Result!.Verdict)}");
+                b.AppendLine($"### {review.Name}: {OneLine(review.Result!.Verdict)} ({HarnessOf(run, review)}{ModelSuffix(review.Harness is null ? run.ReviewModel : review.Model)})");
                 AppendResult(b, review.Result);
             }
         }
