@@ -566,8 +566,9 @@ public sealed partial class FactoryEngine
                 return;
             }
 
-            _store.AddEvent(run.RunId, "error", ex.Message);
-            _bus.Publish("error", $"{run.RunId}: {ex.Message}", run.RunId, "error");
+            var message = $"{ex.Message}\nThe run goes on: SpecSmelter tries again by itself.";
+            _store.AddEvent(run.RunId, "error", message);
+            _bus.Publish("error", $"{run.RunId}: {message}", run.RunId, "error");
         }
     }
 
@@ -1382,6 +1383,8 @@ public sealed partial class FactoryEngine
     private static string MergeWatchKey(string project) => $"auto-merge-watch:{project}";
 
     private static string MergeTurnKey(string project) => $"auto-merge-turn:{project}";
+
+    private static string ExpectedChecksKey(string project) => $"auto-merge-expected-checks:{project}";
 
     private static string BaseChecksKey(string project) => $"auto-merge-base-checks:{project}";
 

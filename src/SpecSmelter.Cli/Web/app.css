@@ -228,8 +228,8 @@ main { max-width: 1320px; margin: 0 auto; padding: 22px 28px 40px; display: grid
 .now-next { display: grid; grid-template-columns: auto 1fr; gap: 8px 12px; margin: 12px 0 0; font-size: 12.5px; line-height: 1.4; }
 .now-next dt { color: var(--muted); }
 .now-next dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-.now { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
-.now .spinner { --sc: var(--accent); flex: none; }
+.now { display: flex; align-items: flex-start; gap: 8px; }
+.now .spinner { --sc: var(--accent); flex: none; margin-top: 3px; }
 .countdown { font-variant-numeric: tabular-nums; }
 .needs-person .now strong { color: var(--needsinfo); }
 .problem { font-size: 12px; margin-top: 4px; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }

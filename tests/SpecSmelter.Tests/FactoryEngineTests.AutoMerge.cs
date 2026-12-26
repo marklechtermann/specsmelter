@@ -314,6 +314,46 @@ public sealed partial class FactoryEngineTests
     }
 
     [Fact]
+    public async Task Checks_of_merged_pull_requests_spare_the_wait_after_a_push_and_after_a_merge()
+    {
+        using var f = AutoMerging();
+        f.Host.Expected = new ExpectedChecks([], ["ci"], ["main-ci"], 3);
+        f.Host.BaseChecks["b1"] = [Check("main-ci", CheckState.Passed)];
+        f.Host.HeadOf = pr => f.Store.Recent().Single(r => r.PullRequestNumber == pr.Number).PushedCommit;
+        await f.PublishAsync("12", inSpec: false);
+        await f.PublishAsync("13", inSpec: false);
+        Release(f);
+        Release(f, "13");
+        foreach (var run in f.Store.OpenRuns())
+        {
+            run.PushedAt = f.Time.GetUtcNow();
+            f.Store.Save(run);
+        }
+
+        await f.TickWithPollAsync();
+        Assert.Single(f.Host.Merges);
+        await f.TickWithPollAsync();
+        Assert.Equal(2, f.Host.Merges.Count);
+    }
+
+    [Fact]
+    public async Task A_base_branch_that_never_had_ci_holds_the_next_merge_only_shortly()
+    {
+        using var f = AutoMerging();
+        f.Host.Expected = new ExpectedChecks([], ["ci"], [], 3);
+        f.Host.HeadOf = pr => f.Store.Recent().Single(r => r.PullRequestNumber == pr.Number).PushedCommit;
+        await f.PublishAsync("12", inSpec: false);
+        await f.PublishAsync("13", inSpec: false);
+        Release(f);
+        Release(f, "13");
+        await f.TickWithPollAsync();
+        await f.TickWithPollAsync();
+        Assert.Single(f.Host.Merges);
+        await f.WorkAsync(TimeSpan.FromMinutes(3));
+        Assert.Equal(2, f.Host.Merges.Count);
+    }
+
+    [Fact]
     public async Task An_error_at_a_published_pull_request_stays_visible_until_the_next_poll()
     {
         using var f = AutoMerging();
@@ -559,6 +599,47 @@ public sealed partial class FactoryEngineTests
         Assert.Equal(AutoMergeVerdict.Passed, AutoMergeRules.Decide(f).Verdict);
         f.Run.KnownChecks = ["ci", "e2e"];
         Assert.Equal(AutoMergeVerdict.Waiting, AutoMergeRules.Decide(f).Verdict);
+    }
+
+    [Fact]
+    public void Knows_from_merged_pull_requests_which_checks_are_still_to_come()
+    {
+        var f = Facts() with { Now = new DateTimeOffset(2026, 12, 14, 12, 0, 0, TimeSpan.Zero), Expected = new ExpectedChecks([], ["ci"], [], 3) };
+        f.Run.PushedAt = f.Now.AddSeconds(-20);
+        Assert.Equal(AutoMergeVerdict.Passed, AutoMergeRules.Decide(f).Verdict);
+
+        // Two checks with one name, for example a workflow for the push and for the pull request.
+        var twice = AutoMergeRules.Decide(f with { Expected = new ExpectedChecks([], ["ci", "ci"], [], 3) });
+        Assert.Equal([MergeWait.ChecksStarting], twice.Waits);
+        Assert.Contains("these checks to start: ci.", twice.Waiting[0], StringComparison.Ordinal);
+
+        // One that ran on an earlier commit of this pull request is named once, by the stricter rule.
+        f.Run.KnownChecks = ["ci", "e2e"];
+        Assert.Equal([MergeWait.ChecksMissing], AutoMergeRules.Decide(f with { Expected = new ExpectedChecks([], ["ci", "e2e"], [], 3) }).Waits);
+        Assert.Equal([MergeWait.ChecksMissing], AutoMergeRules.Decide(f with { PullRequest = f.PullRequest with { Checks = [] } }).Waits);
+        f.Run.KnownChecks = ["ci"];
+
+        // A check that is gone costs the two minutes, not the merge.
+        var gone = f with { Expected = new ExpectedChecks([], ["ci", "old"], [], 3) };
+        Assert.Contains("to start: old.", AutoMergeRules.Decide(gone).Waiting[0], StringComparison.Ordinal);
+        f.Run.PushedAt = f.Now.AddMinutes(-2);
+        Assert.Equal(AutoMergeVerdict.Passed, AutoMergeRules.Decide(gone).Verdict);
+    }
+
+    [Fact]
+    public void Checks_that_the_branch_rules_require_are_always_waited_for()
+    {
+        var f = Facts() with { Now = new DateTimeOffset(2026, 12, 14, 12, 0, 0, TimeSpan.Zero), Expected = new ExpectedChecks(["e2e"], [], [], 0) };
+        f.Run.SettledChecks = ["ci"];
+        f.Run.PushedAt = f.Now.AddSeconds(-20);
+        Assert.Equal([MergeWait.ChecksStarting], AutoMergeRules.Decide(f).Waits);
+        f.Run.PushedAt = f.Now.AddMinutes(-10);
+        Assert.Equal([MergeWait.ChecksMissing], AutoMergeRules.Decide(f).Waits);
+        f.Run.PushedAt = f.Now.AddMinutes(-31);
+        Assert.Contains("require did not start: e2e", AutoMergeRules.Decide(f).Person[0], StringComparison.Ordinal);
+
+        f.Run.PushedAt = f.Now.AddSeconds(-20);
+        Assert.Equal(AutoMergeVerdict.Passed, AutoMergeRules.Decide(f with { PullRequest = f.PullRequest with { Checks = [Check("ci", CheckState.Passed), Check("e2e", CheckState.Passed)] } }).Verdict);
     }
 
     [Fact]

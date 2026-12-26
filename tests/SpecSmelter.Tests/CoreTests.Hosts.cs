@@ -97,6 +97,46 @@ public sealed class GitHubHostTests
         Assert.Equal(("run:2", CheckState.Passed), (check.Id, check.State));
     }
 
+    private static StubHttp Merged() => new StubHttp()
+        .On("GET", "/pulls?state=closed&base=main", """
+            [{"number":9,"merged_at":"2026-12-14T11:59:30Z","head":{"sha":"new"},"merge_commit_sha":"mnew"},
+             {"number":8,"merged_at":null,"head":{"sha":"closed"},"merge_commit_sha":"x"},
+             {"number":7,"merged_at":"2026-12-14T11:00:00Z","head":{"sha":"h7"},"merge_commit_sha":"m7"},
+             {"number":6,"merged_at":"2026-12-14T10:00:00Z","head":{"sha":"h6"},"merge_commit_sha":"m6"}]
+            """)
+        .On("GET", "/rules/branches/main", """[{"type":"deletion"},{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"unit"},{"context":"license/cla"}]}}]""")
+        .On("GET", "/branches/main", """{"protection":{"enabled":true,"required_status_checks":{"checks":[{"context":"unit"},{"context":"build"}]}}}""")
+        .On("GET", "/status?per_page", """{"statuses":[]}""");
+
+    [Fact]
+    public async Task Reads_which_checks_to_expect_from_branch_rules_and_merged_pull_requests()
+    {
+        static string Runs(params string[] names) => $$"""{"check_runs":[{{string.Join(',', names.Select((n, i) => $$"""{"id":{{i}},"name":"{{n}}","status":"completed","conclusion":"success"}"""))}}]}""";
+        var http = Merged()
+            .On("GET", "/commits/h7/check-runs", Runs("unit", "build", "build"))
+            .On("GET", "/commits/h6/check-runs", Runs("unit", "docs", "build"))
+            .On("GET", "/commits/m7/check-runs", Runs("deploy"))
+            .On("GET", "/check-runs", Runs())
+            .On("GET", "/actions/runs", """{"workflow_runs":[]}""");
+        var expected = await Host(http).GetExpectedChecksAsync("main", new DateTimeOffset(2026, 12, 14, 11, 58, 0, TimeSpan.Zero), Factory.Ct);
+
+        Assert.Equal(["unit", "license/cla", "build"], expected.Required);
+        Assert.Equal(["unit", "build", "build", "docs"], expected.PullRequest);
+        Assert.Equal(["deploy"], expected.Base);
+        Assert.Equal(2, expected.Merged);
+    }
+
+    [Fact]
+    public async Task Required_checks_are_left_to_github_when_the_token_sees_only_workflows()
+    {
+        var http = Merged()
+            .On("GET", "/check-runs", "{}", HttpStatusCode.Forbidden)
+            .On("GET", "/actions/runs", """{"workflow_runs":[{"id":1,"workflow_id":5,"event":"push","name":"CI","status":"completed","conclusion":"success"}]}""");
+        var expected = await Host(http).GetExpectedChecksAsync("main", new DateTimeOffset(2026, 12, 14, 11, 58, 0, TimeSpan.Zero), Factory.Ct);
+        Assert.Empty(expected.Required);
+        Assert.Equal(["CI"], expected.PullRequest);
+    }
+
     [Fact]
     public async Task A_red_check_that_the_token_cannot_read_keeps_the_pull_request_waiting()
     {

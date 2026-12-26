@@ -89,7 +89,7 @@ public sealed partial class FactoryEngine
         if (details.ChecksProblem is null && details.Checks.Count > 0 && details.Checks.All(c => c.State != CheckState.Pending)
             && run.PushedAt is { } pushed && _time.GetUtcNow() - pushed >= AutoMergeRules.ChecksAppearWithin)
         {
-            var settled = details.Checks.Where(c => c.State is CheckState.Passed or CheckState.Failed).Select(c => c.Name).Distinct(StringComparer.Ordinal).ToList();
+            var settled = details.Checks.Where(c => c.State is CheckState.Passed or CheckState.Failed).Select(c => c.Name).Order(StringComparer.Ordinal).ToList();
             if (!settled.SequenceEqual(run.SettledChecks, StringComparer.Ordinal))
             {
                 run.SettledChecks = settled;

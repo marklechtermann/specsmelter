@@ -536,6 +536,9 @@ public sealed class AzureReposHost : IGitHost
             && (status.Int("iterationId") is > 0 and var iteration ? iteration == current.Int("id") : status.Time("creationDate") >= current.Time("createdDate"));
     }
 
+    /// <summary>Not read here: SpecSmelter waits as long as for a repository it does not know.</summary>
+    public Task<ExpectedChecks> GetExpectedChecksAsync(string branch, DateTimeOffset mergedBefore, CancellationToken cancellationToken) => Task.FromResult(ExpectedChecks.None);
+
     public async Task<IReadOnlyList<CheckInfo>> GetCommitChecksAsync(string branch, string commit, CancellationToken cancellationToken)
     {
         var repo = await _rest.SendAsync(HttpMethod.Get, $"{_repoApi}?api-version={ApiVersion}", null, cancellationToken);

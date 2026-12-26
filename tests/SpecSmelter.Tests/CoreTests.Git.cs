@@ -21,7 +21,7 @@ internal sealed class Sandbox : IDisposable
 
     public string Clone { get; }
 
-    public Git Git { get; } = new(ProcessRunner.Instance);
+    public Git Git { get; } = new(ProcessRunner.Instance) { FetchRetryAfter = TimeSpan.Zero };
 
     public static async Task<Sandbox> CreateAsync()
     {
@@ -263,7 +263,7 @@ public sealed class GitTests
     }
 
     [Fact]
-    public async Task A_failed_fetch_names_the_error_with_the_token_first_and_never_the_token()
+    public async Task A_failed_fetch_names_the_error_once_and_never_the_token()
     {
         using var s = await Sandbox.CreateAsync();
         await s.RunAsync(s.Clone, "remote", "set-url", "origin", "http://127.0.0.1:1/o/r.git");
@@ -271,9 +271,56 @@ public sealed class GitTests
 
         var error = await Assert.ThrowsAsync<GitException>(() => s.Git.FetchAsync(s.Clone, "origin", "http://127.0.0.1:1/o/r.git", token, Factory.Ct));
 
-        Assert.Contains("With SpecSmelter's token. Without it:", error.Message, StringComparison.Ordinal);
+        Assert.Contains("unable to access", error.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("s3cret", error.Message, StringComparison.Ordinal);
-        Assert.DoesNotContain("With SpecSmelter's token", (await Assert.ThrowsAsync<GitException>(() => s.Git.FetchAsync(s.Clone, "origin", null, null, Factory.Ct))).Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("Without it", error.Message, StringComparison.Ordinal);
+    }
+
+    private const string NoLogin = "fatal: could not read Username for 'https://github.com': terminal prompts disabled";
+
+    [Fact]
+    public async Task A_fetch_that_the_host_refuses_once_is_tried_again()
+    {
+        var git = new RefusingGit(2, _ => NoLogin);
+        await git.FetchAsync();
+        Assert.Equal([true, false, true], git.WithToken);
+    }
+
+    [Fact]
+    public async Task A_refused_token_is_named_as_such_after_two_tries()
+    {
+        var git = new RefusingGit(99, _ => NoLogin);
+        var error = await Assert.ThrowsAsync<GitException>(git.FetchAsync);
+        Assert.Equal([true, false, true, false], git.WithToken);
+        Assert.EndsWith("the host did not accept SpecSmelter's token ($TOKEN).", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_failed_fetch_shows_both_errors_only_when_both_say_something()
+    {
+        var error = await Assert.ThrowsAsync<GitException>(new RefusingGit(99, token => token ? "error 502" : NoLogin).FetchAsync);
+        Assert.EndsWith(": error 502", error.Message, StringComparison.Ordinal);
+
+        error = await Assert.ThrowsAsync<GitException>(new RefusingGit(99, token => token ? "error 502" : "no route").FetchAsync);
+        Assert.EndsWith(": error 502\n(With SpecSmelter's token. Without it: no route)", error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A git whose first calls fail.</summary>
+    private sealed class RefusingGit(int failures, Func<bool, string> error) : IProcessRunner
+    {
+        public List<bool> WithToken { get; } = [];
+
+        public Task FetchAsync() => new Git(this) { FetchRetryAfter = TimeSpan.Zero }
+            .FetchAsync("/repo", "origin", "https://github.com/o/r.git", new AccessToken("s3cret", AccessTokenKind.GitHub, "$TOKEN"), Factory.Ct);
+
+        public Task<ProcessResult> RunAsync(ProcessSpec spec, CancellationToken cancellationToken)
+        {
+            var token = spec.Environment!.ContainsKey("GIT_CONFIG_COUNT");
+            WithToken.Add(token);
+            return Task.FromResult(WithToken.Count <= failures
+                ? new ProcessResult(128, "", error(token), false, TimeSpan.Zero)
+                : new ProcessResult(0, "", "", false, TimeSpan.Zero));
+        }
     }
 
     [Fact]

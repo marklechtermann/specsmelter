@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using SpecSmelter.Core.Configuration;
 using SpecSmelter.Core.Domain;
 using SpecSmelter.Core.Storage;
@@ -22,6 +23,9 @@ public sealed partial class FactoryEngine
 
     /// <summary>A base branch without any check after this time has no CI.</summary>
     private static readonly TimeSpan BaseChecksAppearWithin = TimeSpan.FromMinutes(10);
+
+    /// <summary>How long the list of checks to expect is used before the host is asked again.</summary>
+    private static readonly TimeSpan ExpectedChecksLast = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan BaseChecksEndWithin = TimeSpan.FromHours(6);
 
     /// <summary>A pull request that is not merged by then lets the others go first.</summary>
@@ -29,6 +33,8 @@ public sealed partial class FactoryEngine
 
     /// <summary>The pull request that is brought up to date with the base branch, to be merged next.</summary>
     private sealed record MergeTurn(string RunId, DateTimeOffset Since);
+
+    private sealed record ExpectedChecksRead(ExpectedChecks Checks, DateTimeOffset At);
 
     /// <summary>The merge whose effect on the base branch is not known yet.</summary>
     private sealed record MergeWatch(string RunId, string Url, string? Commit, DateTimeOffset Since);
@@ -105,6 +111,7 @@ public sealed partial class FactoryEngine
             ChangeId = changeId,
             SwitchedOff = context.Health.AutoMergeOff,
             MergeInProgress = ReadWatch(context)?.Url,
+            Expected = await ExpectedChecksAsync(context, cancellationToken),
         };
         var decision = AutoMergeRules.Decide(facts);
         if (decision.Person.Count == 0)
@@ -127,7 +134,7 @@ public sealed partial class FactoryEngine
         if (!shadow && behind > 0 && decision.Verdict == AutoMergeVerdict.Passed && NextToMerge(context, run) is { } first)
         {
             // Only one can be merged next, and that makes the others outdated again.
-            decision = new AutoMergeDecision([], [$"Pull request #{first.PullRequestNumber} is merged first; after that this one takes in the new base branch."]) { Waits = [MergeWait.Turn] };
+            decision = new AutoMergeDecision([], [$"Pull request #{first.PullRequestNumber} is merged first. After that, this one is brought up to date and tested again."]) { Waits = [MergeWait.Turn] };
         }
 
         Decide(run, details, decision);
@@ -384,6 +391,42 @@ public sealed partial class FactoryEngine
     private MergeWatch? ReadWatch(ProjectContext context) =>
         _store.GetSetting(MergeWatchKey(context.Name)) is { } json ? JsonSerializer.Deserialize<MergeWatch>(json, RunStore.Json) : null;
 
+    /// <summary>
+    /// The checks a new commit should get. It only shortens a wait, so an answer that is missing is no
+    /// error: SpecSmelter then waits as long as for a repository it does not know.
+    /// </summary>
+    private async Task<ExpectedChecks> ExpectedChecksAsync(ProjectContext context, CancellationToken cancellationToken)
+    {
+        var key = ExpectedChecksKey(context.Name);
+        var last = _store.GetSetting(key) is { } json ? JsonSerializer.Deserialize<ExpectedChecksRead>(json, RunStore.Json) : null;
+        var now = _time.GetUtcNow();
+        if (last is not null && now - last.At < ExpectedChecksLast)
+        {
+            return last.Checks;
+        }
+
+        try
+        {
+            // The checks of a merge that just happened may not be complete.
+            var checks = await context.GitHost.GetExpectedChecksAsync(context.Options.Repository.BaseBranch, now - AutoMergeRules.ChecksAppearWithin, cancellationToken);
+            _store.SetSetting(key, JsonSerializer.Serialize(new ExpectedChecksRead(checks, now), RunStore.Json));
+            if (_logger.IsEnabled(LogLevel.Information))
+            {
+                _logger.LogInformation("{Project}: checks to expect, from {Merged} merged pull request(s): {PullRequest}; on {Base}: {OnBase}; required: {Required}",
+                    context.Name, checks.Merged, List(checks.PullRequest), context.BaseRef, List(checks.Base), List(checks.Required));
+            }
+
+            return checks;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "{Project}: cannot read which checks to expect", context.Name);
+            return last?.Checks ?? ExpectedChecks.None;
+        }
+
+        static string List(IReadOnlyList<string> names) => names.Count == 0 ? "none" : string.Join(", ", names);
+    }
+
     /// <summary>After an automatic merge: is the base branch still green?</summary>
     private async Task WatchBaseAfterMergeAsync(ProjectContext context, CancellationToken cancellationToken)
     {
@@ -418,13 +461,16 @@ public sealed partial class FactoryEngine
             }
 
             var known = _store.GetSetting(BaseChecksKey(context.Name)) is { } json ? JsonSerializer.Deserialize<List<string>>(json, RunStore.Json) ?? [] : [];
+            var expected = await ExpectedChecksAsync(context, cancellationToken);
+            var names = ExpectedChecks.Union(known, expected.Base);
+            var neverAny = names.Count == 0 && expected.Merged > 0;
             var ended = checks.Count == 0
-                ? age > BaseChecksAppearWithin
-                : AutoMergeRules.AllReportedBefore(known, checks) || (age > AutoMergeRules.ChecksAppearWithin && checks.All(c => c.State != CheckState.Pending));
+                ? age > (neverAny ? AutoMergeRules.ChecksAppearWithin : BaseChecksAppearWithin)
+                : checks.All(c => c.State != CheckState.Pending) && (AutoMergeRules.AllStarted(names, checks) || age > AutoMergeRules.ChecksAppearWithin);
             if (ended)
             {
                 // Keeps every name ever seen: a workflow that runs only for some changes is waited for once more, not missed.
-                var all = known.Union(checks.Select(c => c.Name), StringComparer.Ordinal).ToList();
+                var all = ExpectedChecks.Union(known, checks.Select(c => c.Name));
                 if (all.Count > known.Count)
                 {
                     _store.SetSetting(BaseChecksKey(context.Name), JsonSerializer.Serialize(all, RunStore.Json));

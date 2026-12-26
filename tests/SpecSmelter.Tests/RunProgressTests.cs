@@ -43,9 +43,9 @@ public sealed class RunProgressTests
     }
 
     [Theory]
-    [InlineData(MergeWait.ChecksStarting, "registered all its checks", "CI:Active", "Merge into trunk")]
-    [InlineData(MergeWait.ChecksRunning, "CI tests the pull request", "CI:Active", "Merge into trunk")]
-    [InlineData(MergeWait.BaseTested, "Waiting for CI on trunk", "CI:Done Merge:Active", "up to date with trunk")]
+    [InlineData(MergeWait.ChecksStarting, "CI to start its tests", "CI:Active", "Merge into trunk")]
+    [InlineData(MergeWait.ChecksRunning, "CI is testing the pull request", "CI:Active", "Merge into trunk")]
+    [InlineData(MergeWait.BaseTested, "Waiting for the tests on trunk", "CI:Done Merge:Active", "up to date with trunk")]
     [InlineData(MergeWait.Turn, "its turn", "CI:Done Merge:Active", "up to date with trunk")]
     public void Says_what_the_merge_waits_for_and_what_follows(MergeWait wait, string now, string steps, string next)
     {

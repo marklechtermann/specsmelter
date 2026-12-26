@@ -627,7 +627,12 @@ If a rule says no, the pull request waits for a person, and one comment names th
 
 SpecSmelter merges one pull request of a project at a time. When several are ready, one is brought up to date with the base branch, tested and merged; the others wait for their turn, so CI does not run for nothing. After a merge SpecSmelter watches CI on the base branch before it goes on.
 
-Hosts register the checks of a new commit one after the other. As long as SpecSmelter does not know which checks a repository has, it waits two minutes after a push before it believes that all are there. When every check that is known from an earlier commit is back, it goes on at once. A check that is completely new and registers late can be missed that way; let the branch rules of the host require it if it must never be.
+Hosts show a check only when it starts, so a pull request that looks green may still get more of them. SpecSmelter therefore collects which checks to expect. It merges as soon as all of these are there and everything is green:
+
+- the checks that ran on an earlier commit of the same pull request, or else those of the last three merged pull requests (GitHub),
+- the checks that the branch rules require (GitHub). They have to run in any case; after 30 minutes without them a person is asked. This needs a token that can read check runs; with a fine-grained token GitHub itself refuses a merge without them.
+
+When it knows none, or one of them does not start, it waits two minutes after the push. After a merge it does the same with the checks on the base branch. Only the names come from other pull requests; whether a change is good is decided by its own checks. A check that is completely new and starts late can be missed; let the branch rules require it if that must never happen. On Azure DevOps SpecSmelter knows only the earlier commits of the same pull request.
 
 If the base branch turns red, automatic merging switches itself off for the project and tells you on the ticket. Repair the branch, then switch it on again with `specsmelter resume --project <name>`.
 
@@ -1075,11 +1080,7 @@ CI builds and tests on Linux for every push and pull request, checks formatting 
 
 ## Limits of this version
 
-- The GitHub and Azure DevOps adapters are written against the documented REST APIs and covered by unit tests of their pure parts, but have not run against a live project yet.
 - Polling only; webhooks are not used.
 - One factory per repository, on one machine. Run records do not move between machines. The runner interface is ready for isolated backends (containers, pods), none is implemented.
 - The T3 provider id for GitHub Copilot is assumed to be `copilot`; set `harnesses.copilot.t3Provider` to the id in your T3 Code settings.
-- The .NET tool package is attached to releases, not published on nuget.org.
-- The board mirror is written against the documented GraphQL API and covered by tests of its pure parts, but has not run against a live board yet.
-- Linux is the system SpecSmelter is made for and tested on. The Windows and macOS binaries come from the same code, but no automatic test runs there.
 - No license has been chosen yet.

@@ -120,7 +120,7 @@ public sealed record RunProgress(
 
         if (merge.RedCommit is not null)
         {
-            return At(Merge, "Waiting for a free run slot", $"The gates are red together with the current {main}, so the agent has to repair it.", "The agent repairs it.") with { AtNextPoll = true };
+            return At(Merge, "Waiting for a free agent", $"The change does not pass the gates together with the current {main}. The agent repairs it as soon as another run makes room.", "Run the gates again.") with { AtNextPoll = true };
         }
 
         if (merge.Verdict == AutoMergeVerdict.Person)
@@ -131,7 +131,7 @@ public sealed record RunProgress(
 
         if (merge.RequestedCommit is not null && merge.RequestedCommit == run.PushedCommit)
         {
-            return At(Merge, "The merge is requested", "The host carries it out as soon as its own rules allow it.", done) with { AtNextPoll = true };
+            return At(Merge, "The merge is requested", "It happens as soon as the branch rules of the repository allow it.", done) with { AtNextPoll = true };
         }
 
         var reasons = string.Join(" ", merge.Reasons);
@@ -143,14 +143,14 @@ public sealed record RunProgress(
 
         return (waits switch
         {
-            _ when waits.Contains(MergeWait.BaseTested) => At(Merge, $"Waiting for CI on {main}", $"Another pull request was just merged. SpecSmelter checks that {main} is still green before the next merge.", catchUp),
+            _ when waits.Contains(MergeWait.BaseTested) => At(Merge, $"Waiting for the tests on {main}", $"Another pull request was just merged. Before the next merge, SpecSmelter waits until the tests on {main} have passed.", catchUp),
             _ when waits.Contains(MergeWait.Turn) => At(Merge, "Waiting for its turn to be merged", reasons, catchUp),
-            _ when waits.Contains(MergeWait.ChecksRunning) => At(Ci, "CI tests the pull request", reasons, mergeIt),
-            _ when waits.Contains(MergeWait.ChecksMissing) => At(Ci, "Waiting for CI checks that have not started", reasons, mergeIt),
-            _ when waits.Contains(MergeWait.ChecksStarting) => At(Ci, "Waiting until CI has registered all its checks",
-                "The host adds them one after the other, and SpecSmelter does not know yet how many there are.", mergeIt) with
+            _ when waits.Contains(MergeWait.ChecksRunning) => At(Ci, "CI is testing the pull request", reasons, mergeIt),
+            _ when waits.Contains(MergeWait.ChecksMissing) => At(Ci, "Waiting for CI tests that have not started", reasons, mergeIt),
+            _ when waits.Contains(MergeWait.ChecksStarting) => At(Ci, "Waiting for CI to start its tests",
+                merge.Reasons.ElementAtOrDefault(waits.IndexOf(MergeWait.ChecksStarting)), mergeIt) with
             { Until = run.PushedAt + AutoMergeRules.ChecksAppearWithin },
-            _ when waits.Contains(MergeWait.Host) => At(Merge, "The host checks whether the pull request can be merged", null, mergeIt),
+            _ when waits.Contains(MergeWait.Host) => At(Merge, "Checking for merge conflicts", "The answer for this pull request is not there yet.", mergeIt),
             _ => merge.Verdict == AutoMergeVerdict.Passed ? At(Merge, "Every rule passed, the merge comes next", null, mergeIt) : At(Ci, "Waiting for the merge", reasons, mergeIt),
         }) with
         { AtNextPoll = true };

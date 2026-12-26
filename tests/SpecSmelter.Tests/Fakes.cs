@@ -238,6 +238,10 @@ internal sealed class FakeGitHost : IGitHost
     public Task<IReadOnlyList<CheckInfo>> GetCommitChecksAsync(string branch, string commit, CancellationToken cancellationToken) =>
         Task.FromResult<IReadOnlyList<CheckInfo>>(BaseChecks.TryGetValue(commit, out var checks) ? checks : []);
 
+    public ExpectedChecks Expected { get; set; } = ExpectedChecks.None;
+
+    public Task<ExpectedChecks> GetExpectedChecksAsync(string branch, DateTimeOffset mergedBefore, CancellationToken cancellationToken) => Task.FromResult(Expected);
+
     public Task<string?> GetCheckLogAsync(CheckInfo check, CancellationToken cancellationToken) => Task.FromResult<string?>($"log of {check.Name}: expected 200 but was 500");
 
     public Task<MergeOutcome> MergePullRequestAsync(PullRequestInfo pullRequest, string commit, string method, CancellationToken cancellationToken)

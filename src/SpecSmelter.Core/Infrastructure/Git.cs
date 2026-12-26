@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -108,30 +109,62 @@ public sealed class Git(IProcessRunner processes) : IGit
         return int.TryParse(result.StdOut.Trim(), out var count) ? count : 0;
     }
 
+    /// <summary>How long a failed fetch waits before its only second try.</summary>
+    public TimeSpan FetchRetryAfter { get; init; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// Fetches with the token, and without it if that fails: SSH remotes and git's own credential helpers
+    /// need no token. A host refuses a single request now and then, so a quick failure gets one second try.
+    /// </summary>
     public async Task FetchAsync(string repository, string remote, string? hostUrl, AccessToken? token, CancellationToken cancellationToken)
     {
         string[] arguments = ["fetch", "--prune", remote];
-        string? withToken = null;
-        if (token is not null && hostUrl is not null)
+        var started = Stopwatch.GetTimestamp();
+        for (var again = false; ; again = true)
         {
-            var result = await RunAsync(repository, arguments, TokenEnvironment(hostUrl, token), cancellationToken, TimeSpan.FromMinutes(10));
-            if (result.Success)
+            string? withToken = null;
+            if (token is not null && hostUrl is not null)
+            {
+                var result = await RunAsync(repository, arguments, TokenEnvironment(hostUrl, token), cancellationToken, TimeSpan.FromMinutes(10));
+                if (result.Success)
+                {
+                    return;
+                }
+
+                withToken = Redact(result.Combined, token);
+            }
+
+            var plain = await RunAsync(repository, arguments, cancellationToken, TimeSpan.FromMinutes(10));
+            if (plain.Success)
             {
                 return;
             }
 
-            withToken = Redact(result.Combined, token);
-        }
+            if (again || Stopwatch.GetElapsedTime(started) > TimeSpan.FromMinutes(1))
+            {
+                throw new GitException($"git {string.Join(' ', arguments)} failed in {repository}: {FetchError(withToken, plain.Combined, token)}");
+            }
 
-        // SSH remotes and git's own credential helpers need no token.
-        var plain = await RunAsync(repository, arguments, cancellationToken, TimeSpan.FromMinutes(10));
-        if (!plain.Success)
-        {
-            // The first error is the one that counts: without the token, git only says that a login is missing.
-            throw new GitException($"git {string.Join(' ', arguments)} failed in {repository}: "
-                + (withToken is null ? plain.Combined : $"{withToken}\n(With SpecSmelter's token. Without it: {plain.Combined})"));
+            await Task.Delay(FetchRetryAfter, cancellationToken);
         }
     }
+
+    /// <summary>
+    /// The error with the token is the one that counts. Git asks for a user name when the host refuses the
+    /// token, which reads as if none was set. Without the token the same words say nothing at all.
+    /// </summary>
+    private static string FetchError(string? withToken, string plain, AccessToken? token)
+    {
+        if (withToken is null)
+        {
+            return plain;
+        }
+
+        var error = AsksForLogin(withToken) ? $"the host did not accept SpecSmelter's token ({token!.Source})." : withToken;
+        return AsksForLogin(plain) || plain == withToken ? error : $"{error}\n(With SpecSmelter's token. Without it: {plain})";
+    }
+
+    private static bool AsksForLogin(string error) => error.Contains("could not read Username", StringComparison.Ordinal);
 
     /// <summary>
     /// Passes the token to one git command through its environment: it is not in the process list,

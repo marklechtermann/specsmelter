@@ -42,6 +42,9 @@ public sealed record AutoMergeFacts
 
     /// <summary>A merge of this project whose result on the base branch is not known yet.</summary>
     public string? MergeInProgress { get; init; }
+
+    /// <summary>The checks a commit of this project should get.</summary>
+    public ExpectedChecks Expected { get; init; } = ExpectedChecks.None;
 }
 
 /// <summary>What the rules say.</summary>
@@ -123,23 +126,42 @@ public static class AutoMergeRules
         }
 
         var age = run.PushedAt is { } pushed ? facts.Now - pushed : TimeSpan.MaxValue;
-        if (age < ChecksAppearWithin && !AllReportedBefore(run.SettledChecks, pr.Checks))
+        // An earlier commit of the same pull request tells more than other pull requests.
+        var expected = ExpectedChecks.Union(run.SettledChecks.Count > 0 ? run.SettledChecks : facts.Expected.PullRequest, facts.Expected.Required);
+        var missing = run.KnownChecks.Except(pr.Checks.Select(c => c.Name), StringComparer.Ordinal).ToList();
+        var toCome = expected.Distinct(StringComparer.Ordinal).Where(name => !AllStarted([.. expected.Where(n => n == name)], pr.Checks)).Except(missing, StringComparer.Ordinal).ToList();
+        if (age < ChecksAppearWithin && (expected.Count == 0 || toCome.Count > 0))
         {
-            Wait(MergeWait.ChecksStarting, "The commit was pushed a moment ago; CI may not have started all checks yet.");
+            Wait(MergeWait.ChecksStarting, "The change was pushed a moment ago. " + (toCome.Count > 0
+                ? $"SpecSmelter waits up to two minutes for these checks to start: {Some(toCome)}."
+                : "SpecSmelter gives CI up to two minutes to start everything, so that it does not merge before all tests ran."));
         }
-        else if (pr.Checks.Count == 0)
+        else if (pr.Checks.Count == 0 && (missing.Count == 0 || age >= MissingChecksAfter))
         {
             person.Add("The pull request has no CI checks.");
         }
-        else if (pr.Checks.All(c => c.State == CheckState.Skipped))
+        else if (pr.Checks.Count > 0 && pr.Checks.All(c => c.State == CheckState.Skipped))
         {
             person.Add("CI skipped every check on this commit, so nothing was tested. If the workflows skip drafts, let them also run on `ready_for_review`.");
         }
 
-        var missing = run.KnownChecks.Except(pr.Checks.Select(c => c.Name), StringComparer.Ordinal).ToList();
         if (missing.Count > 0)
         {
             var text = $"Checks that ran on an earlier commit are missing on this one: {Some(missing)}.";
+            if (age < MissingChecksAfter)
+            {
+                Wait(MergeWait.ChecksMissing, text);
+            }
+            else
+            {
+                person.Add(text);
+            }
+        }
+
+        var required = facts.Expected.Required.Except(pr.Checks.Select(c => c.Name), StringComparer.Ordinal).Except(missing, StringComparer.Ordinal).ToList();
+        if (required.Count > 0 && age >= ChecksAppearWithin)
+        {
+            var text = $"Checks that the branch rules require did not start: {Some(required)}.";
             if (age < MissingChecksAfter)
             {
                 Wait(MergeWait.ChecksMissing, text);
@@ -236,12 +258,12 @@ public static class AutoMergeRules
     }
 
     /// <summary>
-    /// Hosts register checks one after the other, so a green one alone says little. When all checks are
-    /// back that are known from an earlier commit, there is nothing left to wait for.
+    /// Hosts register checks one after the other, so a green one alone says little. When every check that
+    /// is expected is there, as often as it is expected, no other one has to be waited for.
     /// </summary>
-    public static bool AllReportedBefore(IReadOnlyCollection<string> known, IReadOnlyList<CheckInfo> checks) =>
-        known.Count > 0 && checks.All(c => c.State != CheckState.Pending)
-        && known.All(name => checks.Any(c => string.Equals(c.Name, name, StringComparison.Ordinal)));
+    public static bool AllStarted(IReadOnlyCollection<string> expected, IReadOnlyList<CheckInfo> checks) =>
+        expected.Count > 0
+        && expected.GroupBy(n => n, StringComparer.Ordinal).All(g => checks.Count(c => string.Equals(c.Name, g.Key, StringComparison.Ordinal)) >= g.Count());
 
     private static string? ModelProblem(RunRecord run)
     {

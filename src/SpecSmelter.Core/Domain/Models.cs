@@ -235,7 +235,7 @@ public sealed class RunRecord : IJsonOnDeserialized
 
     /// <summary>
     /// The checks of the last commit that had time to register all of them. When they are back on a
-    /// newer commit, nobody has to wait for more.
+    /// newer commit, nobody has to wait for more. A name is in it as often as checks with it ran.
     /// </summary>
     public List<string> SettledChecks { get; set; } = [];
 
