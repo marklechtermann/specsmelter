@@ -81,4 +81,9 @@ public sealed class ProjectHealth
     public string? SettingsProblem { get; set; }
 
     public DateTimeOffset? SettingsReadAt { get; set; }
+
+    /// <summary>The labels of the signals exist on the tracker. Checked once per start.</summary>
+    public bool SignalsExist { get; set; }
+
+    public DateTimeOffset? SignalsCheckedAt { get; set; }
 }

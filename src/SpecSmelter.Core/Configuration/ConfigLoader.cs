@@ -40,6 +40,7 @@ public static partial class ConfigLoader
 
         var settings = new RepositorySettings?[projects.Children.Count];
         var errors = new string?[projects.Children.Count];
+        var bare = projects.Children.Select(p => p is YamlMappingNode entry && entry.Children.Keys.All(k => k is YamlScalarNode { Value: "name" or "enabled" or "repository" or "tracker" })).ToArray();
         for (var i = 0; i < projects.Children.Count; i++)
         {
             if (projects.Children[i] is not YamlMappingNode entry || string.IsNullOrWhiteSpace(machine.Projects[i].Repository.LocalPath))
@@ -101,6 +102,13 @@ public static partial class ConfigLoader
             config.Projects[i].SettingsSource = settings[i]?.Source;
             config.Projects[i].SettingsWarning = settings[i]?.Warning;
             config.Projects[i].SettingsError = errors[i];
+            if (bare[i] && settings[i] is { Yaml: null })
+            {
+                var repository = config.Projects[i].Repository;
+                config.Projects[i].SettingsMissing = true;
+                config.Projects[i].SettingsWarning = $"{ProjectFile.FileName} is not on {repository.Remote}/{repository.BaseBranch} yet, so the factory starts nothing here. Run 'specsmelter init' in your own clone of the repository, read the file, then commit and push it.";
+            }
+
             KeepsItsServer(machine.Projects[i], config.Projects[i], paths.ConfigFile);
         }
 
@@ -219,6 +227,7 @@ public static partial class ConfigLoader
     private static FactoryConfig Normalize(FactoryConfig config, string? repositoriesDirectory = null)
     {
         config.Projects ??= [];
+        config.Logging ??= new LoggingOptions();
         config.Harnesses ??= [];
         foreach (var project in config.Projects)
         {
@@ -315,6 +324,11 @@ public static partial class ConfigLoader
         if (config.Server.Port is < 1 or > 65535)
         {
             problems.Add($"server.port {config.Server.Port} is not a valid port.");
+        }
+
+        if (!LoggingOptions.IsKnown(config.Logging.Level))
+        {
+            problems.Add($"logging.level '{config.Logging.Level}' is unknown; use debug, info or warn.");
         }
 
         if (config.Factory.PollIntervalSeconds < 10)

@@ -118,7 +118,7 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
         var results = new List<CheckResult>();
         if (!File.Exists(paths.ConfigFile))
         {
-            results.Add(new CheckResult("Config", "config file", CheckStatus.Warn, $"{paths.ConfigFile} does not exist; defaults apply.", "Run 'specsmelter init' in your repository."));
+            results.Add(new CheckResult("Config", "config file", CheckStatus.Warn, $"{paths.ConfigFile} does not exist; defaults apply.", "Run 'specsmelter add' in your clone, or with the address of the repository."));
         }
         else
         {
@@ -132,7 +132,7 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
 
         if (config.Projects.Count == 0)
         {
-            results.Add(new CheckResult("Config", "projects", CheckStatus.Warn, "No projects configured; the factory has nothing to poll.", "Run 'specsmelter init' in your repository."));
+            results.Add(new CheckResult("Config", "projects", CheckStatus.Warn, "No projects configured; the factory has nothing to poll.", "Run 'specsmelter add' in your clone, or with the address of the repository."));
         }
 
         foreach (var project in config.Projects.Where(p => p.SettingsError is not null))
@@ -140,7 +140,7 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
             results.Add(new CheckResult("Config", $"{project.Name}: settings", CheckStatus.Fail, project.SettingsError!, $"The project waits until {ProjectFile.FileName} is repaired. Other projects go on."));
         }
 
-        foreach (var project in config.Projects.Where(p => HasSettings(p) && p.AuthorizedUsers.Count == 0))
+        foreach (var project in config.Projects.Where(p => HasSettings(p) && !p.SettingsMissing && p.AuthorizedUsers.Count == 0))
         {
             results.Add(new CheckResult("Config", $"{project.Name}: authorizedUsers", CheckStatus.Warn,
                 "Anyone who can label or tag tickets can start the factory.", "List the people allowed to set the ready signal under 'authorizedUsers'."));
@@ -173,7 +173,7 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
             }
         }
 
-        foreach (var project in config.Projects.Where(p => HasSettings(p) && p.Gates.Count == 0))
+        foreach (var project in config.Projects.Where(p => HasSettings(p) && !p.SettingsMissing && p.Gates.Count == 0))
         {
             results.Add(new CheckResult("Config", $"{project.Name}: gates", CheckStatus.Warn,
                 "No script gate configured; nothing checks the agent's work before the review.", "Add build and test commands under 'gates'."));
@@ -182,7 +182,7 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
         foreach (var project in config.Projects.Where(HasSettings))
         {
             results.Add(project.SettingsWarning is not null
-                ? new CheckResult("Config", $"{project.Name}: settings", CheckStatus.Warn, $"{project.SettingsSource}. {project.SettingsWarning}")
+                ? new CheckResult("Config", $"{project.Name}: settings", CheckStatus.Warn, project.SettingsSource is null ? project.SettingsWarning : $"{project.SettingsSource}. {project.SettingsWarning}")
                 : new CheckResult("Config", $"{project.Name}: settings", CheckStatus.Ok, project.SettingsSource ?? $"machine config only; {ProjectFile.FileName} in the repository would work on every machine"));
             if (project.AutoMerge.Enabled)
             {
@@ -326,7 +326,7 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
             var missing = await context.Tracker.MissingSignalsAsync(create: false, cancellationToken);
             return missing.Count == 0
                 ? new CheckResult("Projects", name, CheckStatus.Ok, detail)
-                : new CheckResult("Projects", name, CheckStatus.Warn, $"{detail}, but these labels are missing: {string.Join(", ", missing)}", "Run 'specsmelter init' in the repository; it creates them.");
+                : new CheckResult("Projects", name, CheckStatus.Warn, $"{detail}, but these labels are missing: {string.Join(", ", missing)}", "The factory creates them when it runs, or run 'specsmelter init' in the repository.");
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {

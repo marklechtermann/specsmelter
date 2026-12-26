@@ -43,14 +43,17 @@ curl -fsSL https://raw.githubusercontent.com/marklechtermann/specsmelter/main/in
 # 2. Log in to the tracker, if you are not (Azure DevOps: az login)
 gh auth login
 
-# 3. Set up your repository
+# 3. Prepare your repository: factory.yaml and labels
 cd ~/git/shop
 specsmelter init
 
 # 4. Read factory.yaml, then commit and push it
 git add factory.yaml && git commit -m "Add SpecSmelter settings" && git push
 
-# 5. Check and start
+# 5. Bring the repository into the factory on this machine
+specsmelter add
+
+# 6. Check and start
 specsmelter check
 specsmelter up
 ```
@@ -64,19 +67,23 @@ specsmelter up
 
 Later, let an agent write specs and tickets with you: see [Specs and tickets](#specs-and-tickets).
 
-### What `init` does
+### Prepare a repository, add it to a factory
 
-`specsmelter init` asks for almost nothing, because the repository already has the answers. You can run it again at any time; it keeps what is there.
+These are two steps, because they often happen on two machines. The order does not matter.
 
-| It | How |
-|---|---|
-| finds the project | from the git remote `origin`: GitHub or Azure DevOps, owner, name, base branch |
-| writes `factory.yaml` into the repository | with the build and test commands it finds (.NET, npm, pnpm, yarn, bun, Python, Cargo, Go, Maven, Gradle, Make) and your login as the person who may start work |
-| writes the machine config, if there is none | with the agents that are installed here; [T3 Code](#t3-code-and-the-agents) if you have it, else the agent CLIs directly |
-| adds the project to the machine config | address and folder of your clone |
-| creates the labels on GitHub | after asking, or at once with `--yes` |
+| Command | Where | What it does |
+|---|---|---|
+| `specsmelter init` | in your clone | writes `factory.yaml` and creates the labels |
+| `specsmelter add <URL>` | where the factory runs | brings the repository into the factory |
+| `specsmelter remove <NAME>` | where the factory runs | takes it out again |
 
-It does not commit, push or start anything. If the factory should work on another branch than the default one, name it with `--branch develop`.
+**`init`** finds the project from the git remote `origin` (GitHub or Azure DevOps). It writes `factory.yaml` with the build and test commands it finds (.NET, npm, pnpm, yarn, bun, Python, Cargo, Go, Maven, Gradle, Make). If you are logged in, it enters you under `authorizedUsers`, the people who may start work; you can change that later. Then it creates the labels on GitHub, after asking. Only the labels need a login; without one, `init` says so and goes on. You can run it again at any time: it asks before it overwrites a `factory.yaml`, and creates labels that are still missing. `--yes` creates the labels without asking and keeps the file. `init` does not commit or push, and does not touch the machine config.
+
+**`add`** checks that the factory can reach the repository, clones it and enters it in the machine config; the rest of that file stays as it is. Without a config it writes one with the agents that are installed here, and with [T3 Code](#t3-code-and-the-agents) if you have it. Inside your clone, `specsmelter add` without an address uses that clone. A running factory takes the repository over at once, without a restart, and creates missing labels, except in shadow mode. If `factory.yaml` is not on the base branch yet, the repository waits for it.
+
+**`remove`** refuses while the project has open runs. It keeps the clone, the run records and everything in the repository.
+
+If the factory should work on another branch than the default one, name it with `--branch develop`.
 
 ### Two files
 
@@ -85,7 +92,7 @@ It does not commit, push or start anything. If the factory should work on anothe
 | `factory.yaml` | everything about the **project**: gates, people, rules for merging | in the repository, on the base branch |
 | `config.yaml` | everything about the **machine**: which agents, how many at once, which repositories | in your user config folder (`specsmelter config path`) |
 
-Because the project settings live in the repository, every machine that runs the factory reads the same ones. SpecSmelter always reads `factory.yaml` from the base branch on the remote, never from an agent's branch, and agents cannot change it. When you merge a change to it, a running factory takes it over within a few minutes. If the file has a mistake, a running factory keeps the old settings and says so; after a restart that project waits until the file is repaired. Other projects go on in both cases.
+Because the project settings live in the repository, every machine that runs the factory reads the same ones. SpecSmelter always reads `factory.yaml` from the base branch on the remote, never from an agent's branch, and agents cannot change it. When you merge a change to it, a running factory takes it over within a few minutes. While the file is missing on the base branch, the dashboard says so, the factory looks for it at every poll, and nothing starts. There are two exceptions: a draft in the clone that the factory uses, and a project whose settings are in the machine config. If the file has a mistake, a running factory keeps the old settings and says so; after a restart that project waits until the file is repaired. Other projects go on in both cases.
 
 ### Try it without risk
 
@@ -120,7 +127,7 @@ echo 'SPECSMELTER_GITHUB_TOKEN=github_pat_...' >> ~/.config/specsmelter/env
 
 ```bash
 set -a; . ~/.config/specsmelter/env; set +a
-specsmelter init https://github.com/you/shop
+specsmelter add https://github.com/you/shop
 specsmelter check
 ```
 
@@ -137,7 +144,7 @@ systemctl --user enable --now specsmelter
 sudo loginctl enable-linger "$USER"      # keep it running after you log out
 ```
 
-A service does not read your shell profile. If the agent or a build tool lives in another folder, add it to `PATH` in the unit file. After a change of `config.yaml`, run `systemctl --user restart specsmelter`.
+A service does not read your shell profile. If the agent or a build tool lives in another folder, add it to `PATH` in the unit file. After a change of `config.yaml`, run `systemctl --user restart specsmelter`. Only the list of `projects` needs no restart.
 
 **5. Open the dashboard** through an SSH tunnel. It stays closed to the network:
 
@@ -647,7 +654,9 @@ What the factory needs on the machine (`specsmelter check` tests all of it):
 
 | Command | What it does |
 |---|---|
-| `specsmelter init [PATH or URL] [--user LOGIN] [--branch NAME] [--yes]` | Set up a repository: `factory.yaml`, machine config, labels. Safe to run again. |
+| `specsmelter init [PATH] [--user LOGIN] [--branch NAME] [--yes]` | Prepare a repository in your clone: `factory.yaml` and labels. Safe to run again. |
+| `specsmelter add [PATH or URL] [--branch NAME]` | Bring a repository into the factory on this machine. A running factory takes it over without a restart. |
+| `specsmelter remove <NAME>` | Take a repository out of the factory on this machine. Refuses while it has open runs. |
 | `specsmelter up [--port N] [--foreground]` | Start the factory in the background (or in this terminal with `--foreground`) and serve the dashboard. Clones projects that are missing on this machine and have a `repository.url`. |
 | `specsmelter down [--force] [--timeout S]` | Stop the factory. |
 | `specsmelter status [--json]` | Factory state, projects, open runs, questions waiting for people. |
@@ -660,11 +669,23 @@ What the factory needs on the machine (`specsmelter check` tests all of it):
 | `specsmelter pause` / `resume` | Stop or restart taking new tickets. Runs in flight continue. |
 | `specsmelter resume --project <name>` | Resume a project after the circuit breaker paused it, or after automatic merging switched itself off. |
 | `specsmelter cancel <run> [--reason TEXT]` | Cancel a run and remove its factory labels. |
-| `specsmelter logs [-n N] [-f]` | Show or follow the factory log. |
+| `specsmelter logs [-n N] [-f]` | Show or follow the factory log. See [The log](#the-log). |
 | `specsmelter config init\|path\|show\|edit\|validate` | Manage the config file. `path` lists every folder SpecSmelter uses. |
 | `specsmelter version` | Version, runtime and folders. |
 
 Every command takes `-c|--config <file>` to use another config file.
+
+### The log
+
+`specsmelter logs -f` shows what the factory does. With `up --foreground`, and in a container, the same lines are on the screen.
+
+| `logging.level` | In the log |
+|---|---|
+| `info` (default) | one line per project and poll (tickets that are ready, open runs, what waits and why), every step of a run, every change on the tracker and the git host, commands that take longer than 10 seconds |
+| `debug` | also every command with its exit code and every request with its status |
+| `warn` | only warnings and errors |
+
+`SPECSMELTER_LOG_LEVEL=debug specsmelter up` looks closer for one start, without a change of the config. The log never holds tokens, the environment of a command, its input or its output. The file is `logs/specsmelter.log` in the state folder; at 5 MB a new one begins, and five old ones are kept.
 
 ## Configuration
 
@@ -678,7 +699,7 @@ SpecSmelter keeps the machine config in the user config folder of your system an
 | Windows | `%APPDATA%\SpecSmelter\config.yaml` | `%LOCALAPPDATA%\SpecSmelter\` |
 | macOS | `~/Library/Application Support/SpecSmelter/config.yaml` | `~/Library/Application Support/SpecSmelter/state/` |
 
-Overrides: `SPECSMELTER_CONFIG` (config file), `SPECSMELTER_CONFIG_DIR`, `SPECSMELTER_STATE_DIR`, or `--config` on the command line. `specsmelter config show` prints the effective config: the machine config, the `factory.yaml` of each repository and all defaults.
+Overrides: `SPECSMELTER_CONFIG` (config file), `SPECSMELTER_CONFIG_DIR`, `SPECSMELTER_STATE_DIR`, `SPECSMELTER_LOG_LEVEL`, or `--config` on the command line. `specsmelter config show` prints the effective config: the machine config, the `factory.yaml` of each repository and all defaults.
 
 **How the two files work together.** An entry under `projects:` in the machine config needs only the repository:
 
@@ -795,7 +816,7 @@ harnesses:
 ## GitHub setup
 
 - **Spec and tickets:** an issue with sub-issues in the same repository; [Specs and tickets](#specs-and-tickets) describes what they need. An issue that only names its parent in the body, for example `Parent: #12` or `Part of #12`, needs `ready-for-agent` itself; the agent still gets the parent as its spec.
-- **Token:** a fine-grained token on the target repositories with *Issues: read and write*, *Pull requests: read and write*, *Contents: read and write*, *Actions: read* and *Commit statuses: read*, or the login of `gh`. `specsmelter init` creates the labels. The optional board mirror needs board access on top; see [below](#optional-a-github-projects-board).
+- **Token:** a fine-grained token on the target repositories with *Issues: read and write*, *Pull requests: read and write*, *Contents: read and write*, *Actions: read* and *Commit statuses: read*, or the login of `gh`. `specsmelter init` or the running factory creates the labels. The optional board mirror needs board access on top; see [below](#optional-a-github-projects-board).
 
 The pull request body says `Closes #<ticket>`, so the merge closes the ticket.
 
@@ -919,7 +940,7 @@ Tags are written read-merge-write with a revision check, so a parallel edit by a
 
 ## T3 Code and the agents
 
-`specsmelter init` chooses the runner by what is installed; change it under `runner.kind`. With the `t3` runner, every agent run is a T3 Code thread:
+`specsmelter add` chooses the runner by what is installed, when it writes the first config; change it under `runner.kind`. With the `t3` runner, every agent run is a T3 Code thread:
 
 ```text
 t3 thread start <repo> - --title "<project> #12 <title>" --worktree origin/main \
@@ -1004,13 +1025,15 @@ dotnet format SpecSmelter.slnx --verify-no-changes
 dotnet run --project src/SpecSmelter.Cli -- up --foreground
 ```
 
+To try a change together with T3 Code and Claude Code, start the [test environment in Docker](docker/README.md).
+
 Layout:
 
 ```text
 src/SpecSmelter.Core/        engine, state machine, trackers, runners, gates, run store (no UI)
   Domain/                    states, transitions, run record, result files
   Engine/                    FactoryEngine (the loop), intake check, briefs, script gate, merge rules, metrics
-  Setup/                     what `specsmelter init` finds and writes
+  Setup/                     what `specsmelter init` and `add` find and write
   Trackers/                  GitHub Issues + pull requests, Azure Boards + Azure Repos
   Runners/                   T3 Code runner, headless runner
   Checks/                    prerequisite checks behind `specsmelter check`

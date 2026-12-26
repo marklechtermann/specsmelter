@@ -1,0 +1,26 @@
+# Machine config of the test environment. The container copies it to
+# ~/.config/specsmelter/config.yaml on the first start; change it there.
+# Every key that is missing here has its default, see "Configuration" in the README.
+
+server:
+  # The container forwards the published port to this address. On a network bind
+  # the dashboard would be read-only.
+  bind: 127.0.0.1
+  port: 7878
+
+factory:
+  pollIntervalSeconds: 30
+  maxParallelRuns: 1
+
+runner:
+  kind: t3
+
+agents:
+  implement:
+    harness: claude
+    model: claude-sonnet-5-6
+  review:
+    harness: claude
+    model: claude-opus-5-6
+
+projects: []

@@ -183,7 +183,7 @@ public sealed class GitTests
         await File.WriteAllTextAsync(Path.Combine(s.Clone, ProjectFile.FileName), "notify: [alice]\n", Factory.Ct);
         var local = await files.ReadAsync(s.Clone, "origin", null, Factory.Ct);
         Assert.Contains("alice", local!.Yaml, StringComparison.Ordinal);
-        Assert.Contains("Commit and push", local.Warning, StringComparison.Ordinal);
+        Assert.Contains("commit and push", local.Warning, StringComparison.Ordinal);
 
         await s.CommitAsync(ProjectFile.FileName, "notify: [alice]\n");
         await s.RunAsync(s.Clone, "push", "-q", "origin", "main");
@@ -210,6 +210,19 @@ public sealed class GitTests
 
         await s.CommitAsync(ProjectFile.FileName, "notify: [carol]\n");
         Assert.NotNull((await new GitProjectFiles(s.Git).ReadAsync(s.Clone, "origin", null, Factory.Ct))!.Warning);
+    }
+
+    [Fact]
+    public async Task A_draft_that_was_never_committed_gives_no_warning_once_the_file_is_pushed()
+    {
+        using var s = await Sandbox.CreateAsync();
+        await s.RunAsync(s.Clone, "branch", "feature");
+        await s.MoveBaseAsync(ProjectFile.FileName, "notify: [bob]\n");
+        await File.WriteAllTextAsync(Path.Combine(s.Clone, ProjectFile.FileName), "notify: [draft]\n", Factory.Ct);
+
+        var found = await new GitProjectFiles(s.Git).ReadAsync(s.Clone, "origin", null, Factory.Ct);
+        Assert.Contains("bob", found!.Yaml, StringComparison.Ordinal);
+        Assert.Null(found.Warning);
     }
 
     [Fact]

@@ -261,6 +261,50 @@ public sealed class ProjectSettingsTests
     }
 
     [Fact]
+    public async Task Only_a_project_without_any_settings_waits_for_its_file()
+    {
+        var bare = Assert.Single((await BuildAsync("projects:\n  - repository:\n      localPath: /src/shop\n", Repository(null))).Projects);
+        Assert.True(bare.SettingsMissing);
+        Assert.Contains("origin/trunk", bare.SettingsWarning, StringComparison.Ordinal);
+
+        var here = Assert.Single((await BuildAsync("projects:\n  - repository:\n      localPath: /src/shop\n    gates: []\n", Repository(null))).Projects);
+        Assert.Equal((false, null), (here.SettingsMissing, here.SettingsWarning));
+        Assert.False(Assert.Single((await BuildAsync("projects:\n  - repository:\n      localPath: /src/shop\n", Repository("gates: []\n"))).Projects).SettingsMissing);
+    }
+
+    [Fact]
+    public async Task A_running_factory_reads_the_changed_list_of_projects_but_no_other_keys()
+    {
+        using var temp = new TempDirectory();
+        var paths = AppPaths.Resolve(name => name is AppPaths.ConfigDirVariable or AppPaths.StateDirVariable or "HOME" ? temp.Path : null, OperatingSystemKind.Linux);
+        const string machine = "projects:\n  - repository:\n      localPath: /src/shop\n";
+        var files = new FakeProjectFiles
+        {
+            Settings = { ["shop"] = Repository("gates:\n  - run: make\n"), ["blog"] = Repository("gates:\n  - run: make blog\n", "https://github.com/o/blog.git") },
+        };
+        using var http = new HttpClient();
+        var updates = new ProjectUpdates(machine, paths, files, http, new FakeCredentials());
+        await File.WriteAllTextAsync(paths.ConfigFile, machine, Factory.Ct);
+        Assert.Null(await updates.ReadListAsync(Factory.Ct));
+
+        await File.WriteAllTextAsync(paths.ConfigFile, "agents:\n  implement:\n    harness: codex\nprojects:\n  - repository:\n      localPath: /src/blog\n  - repository:\n      localPath: /src/shop\n", Factory.Ct);
+        var list = await updates.ReadListAsync(Factory.Ct);
+        Assert.Equal(["blog", "shop"], list!.Select(p => p.Name));
+        Assert.All(list!, p => Assert.Equal("claude", p.Agents.Implement.Harness));
+        Assert.Null(await updates.ReadListAsync(Factory.Ct));
+
+        // The places moved, and each project still finds its own entry.
+        Assert.Null(await updates.RefreshAsync(list![0], Factory.Ct));
+        Assert.Null(await updates.RefreshAsync(list[1], Factory.Ct));
+
+        // A broken file is reported at every look until it is repaired.
+        await File.WriteAllTextAsync(paths.ConfigFile, "projects: 3\n", Factory.Ct);
+        await Assert.ThrowsAsync<ConfigException>(() => updates.ReadListAsync(Factory.Ct));
+        await Assert.ThrowsAsync<ConfigException>(() => updates.ReadListAsync(Factory.Ct));
+        Assert.Null(await updates.RefreshAsync(list[1], Factory.Ct));
+    }
+
+    [Fact]
     public async Task A_running_factory_takes_over_changed_settings_but_no_new_name()
     {
         const string machine = "projects:\n  - repository:\n      localPath: /src/shop\n";

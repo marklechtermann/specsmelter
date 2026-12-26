@@ -136,6 +136,58 @@ public static partial class SetupFiles
         return IsOnlyAnAddition(text, added) ? added : null;
     }
 
+    /// <summary>
+    /// Takes the entry at <paramref name="position"/> out of the machine config without touching anything
+    /// else in the text. Returns null when that is not safe; then a person removes the entry.
+    /// </summary>
+    public static string? RemoveProject(string yaml, int position)
+    {
+        var text = yaml.ReplaceLineEndings("\n");
+        var root = ProjectFile.LoadMapping(text, "config");
+        var key = root.Children.Keys.OfType<YamlScalarNode>().FirstOrDefault(k => k.Value == "projects");
+        if (key is null || root.Children[key] is not YamlSequenceNode sequence || position < 0 || position >= sequence.Children.Count
+            || sequence.Style == YamlDotNet.Core.Events.SequenceStyle.Flow)
+        {
+            return null;
+        }
+
+        // The entry ends before the next one, before the next key, or with the file. Comments in front of what follows stay.
+        var lines = text.Split('\n').ToList();
+        var first = (int)sequence.Children[position].Start.Line - 1;
+        var after = position + 1 < sequence.Children.Count
+            ? (int)sequence.Children[position + 1].Start.Line - 1
+            : root.Children.Keys.Select(k => (int)k.Start.Line - 1).Where(l => l > first).DefaultIfEmpty(lines.Count).Min();
+        while (after - 1 > first && (lines[after - 1].Trim().Length == 0 || lines[after - 1].TrimStart().StartsWith('#')))
+        {
+            after--;
+        }
+
+        lines.RemoveRange(first, after - first);
+        if (sequence.Children.Count == 1)
+        {
+            var line = (int)key.Start.Line - 1;
+            var rest = EmptyListRegex().Replace(lines[line], "");
+            lines[line] = "projects: []" + (rest.StartsWith('#') ? "  " : "") + rest;
+        }
+
+        var removed = string.Join('\n', lines);
+        return IsOnlyARemoval(text, removed, position) ? removed : null;
+    }
+
+    private static bool IsOnlyARemoval(string before, string after, int position)
+    {
+        try
+        {
+            var old = ConfigLoader.Parse(before);
+            old.Projects.RemoveAt(position);
+            return ConfigLoader.Serialize(old) == ConfigLoader.Serialize(ConfigLoader.Parse(after));
+        }
+        catch (ConfigException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>The entry as text, also shown to people who have to add it by hand.</summary>
     /// <param name="localPath">The clone to use; without one SpecSmelter makes its own.</param>
     /// <param name="branch">The branch to work on, if it is not the default branch of the remote.</param>

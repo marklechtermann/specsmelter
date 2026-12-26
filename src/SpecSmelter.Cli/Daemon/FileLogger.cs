@@ -8,6 +8,9 @@ namespace SpecSmelter.Cli.Daemon;
 public sealed class FileLoggerProvider : ILoggerProvider
 {
     private const long MaxBytes = 5 * 1024 * 1024;
+
+    /// <summary>Older files next to the current one: <c>.1</c> is the newest of them.</summary>
+    private const int OldFiles = 5;
     private readonly string _path;
     private readonly object _gate = new();
     private StreamWriter? _writer;
@@ -45,6 +48,14 @@ public sealed class FileLoggerProvider : ILoggerProvider
                 {
                     _writer.Dispose();
                     _writer = null;
+                    for (var i = OldFiles - 1; i >= 1; i--)
+                    {
+                        if (File.Exists($"{_path}.{i}"))
+                        {
+                            File.Move($"{_path}.{i}", $"{_path}.{i + 1}", overwrite: true);
+                        }
+                    }
+
                     File.Move(_path, _path + ".1", overwrite: true);
                 }
             }

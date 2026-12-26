@@ -305,10 +305,13 @@ public sealed class Git(IProcessRunner processes) : IGit
         return result.Success ? result.StdOut : null;
     }
 
-    /// <summary>True when the file in the working copy has changes, committed or not, that the remote branch does not have.</summary>
+    /// <summary>
+    /// True when the file in the working copy has changes, committed or not, that the remote branch does not have.
+    /// A file that git does not track here is only a draft, for example from <c>init</c>, and does not count.
+    /// </summary>
     public async Task<bool> HasOwnChangesAsync(string repository, string remoteRef, string path, CancellationToken cancellationToken)
     {
-        var status = await RunAsync(repository, ["status", "--porcelain", "--", path], cancellationToken);
+        var status = await RunAsync(repository, ["status", "--porcelain", "--untracked-files=no", "--", path], cancellationToken);
         var commits = await RunAsync(repository, ["rev-list", "--max-count=1", $"{remoteRef}..HEAD", "--", path], cancellationToken);
         return (status.Success && status.StdOut.Trim().Length > 0) || (commits.Success && commits.StdOut.Trim().Length > 0);
     }

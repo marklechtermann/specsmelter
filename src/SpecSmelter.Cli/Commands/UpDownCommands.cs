@@ -101,7 +101,7 @@ public sealed class UpCommand : AsyncCommand<UpCommand.Settings>
             grid.AddRow("[grey]Dashboard[/]", $"[bold link]{client.Info.BrowserUrl}[/]");
             grid.AddRow("[grey]Process[/]", $"pid {client.Info.Pid}, version {Markup.Escape(client.Info.Version)}");
             grid.AddRow("[grey]Runner[/]", config.Runner.Kind == RunnerKinds.T3 ? "T3 Code threads" : "headless agent CLI");
-            grid.AddRow("[grey]Projects[/]", config.Projects.Count == 0 ? "[yellow]none yet: run[/] [bold]specsmelter init[/] [yellow]in your repository[/]" : string.Join(", ", config.Projects.Select(p => Markup.Escape(p.Name))));
+            grid.AddRow("[grey]Projects[/]", config.Projects.Count == 0 ? "[yellow]none yet: run[/] [bold]specsmelter add[/] [yellow]in your repository[/]" : string.Join(", ", config.Projects.Select(p => Markup.Escape(p.Name))));
             grid.AddRow("[grey]Config[/]", Markup.Escape(paths.ConfigFile));
             grid.AddRow("[grey]Logs[/]", Markup.Escape(paths.LogFile));
             AnsiConsole.Write(new Panel(grid)

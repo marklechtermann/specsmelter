@@ -120,13 +120,13 @@ public sealed partial class FactoryEngine
 
             if (await _runner.StopAsync(handle, cancellationToken))
             {
-                _store.AddEvent(run.RunId, "agent", "The agent was stopped.");
+                Record(run.RunId, "agent", "The agent was stopped.");
                 return StopOutcome.Stopped;
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            _store.AddEvent(run.RunId, "agent", "Stopping the agent failed: " + ex.Message);
+            Record(run.RunId, "agent", "Stopping the agent failed: " + ex.Message);
         }
 
         if (!run.LeftoverThreads.Contains(handle.Id))
@@ -156,7 +156,7 @@ public sealed partial class FactoryEngine
             if (run.LeftoverThreads.Count == 0)
             {
                 run.LeftoverSince = null;
-                _store.AddEvent(run.RunId, "agent", expired ? "Gave up waiting for the old agent thread; its run slot is free." : "The old agent thread ended; its run slot is free.");
+                Record(run.RunId, "agent", expired ? "Gave up waiting for the old agent thread; its run slot is free." : "The old agent thread ended; its run slot is free.");
             }
 
             _store.Save(run);
@@ -178,7 +178,7 @@ public sealed partial class FactoryEngine
         }
 
         run.WorkingSince = _time.GetUtcNow();
-        _store.AddEvent(run.RunId, "agent", $"{status.Error} It starts again in the same worktree ({run.LostTurns} of {MaxLostTurns}).");
+        Record(run.RunId, "agent", $"{status.Error} It starts again in the same worktree ({run.LostTurns} of {MaxLostTurns}).");
         _bus.Publish("agent", $"{run.RunId}: the agent was lost and starts again.", run.RunId, "warn");
         await RestartTurnAsync(run, context, "You were interrupted because SpecSmelter or the machine restarted.", cancellationToken);
     }
@@ -206,7 +206,7 @@ public sealed partial class FactoryEngine
         run.RetryAt = _time.GetUtcNow().AddMinutes(_config.Factory.UsageLimitWaitMinutes);
         run.Phase = RunPhase.WaitingForLimit;
         _store.Save(run);
-        _store.AddEvent(run.RunId, "limit", $"Usage limit of {harness} reached. Next try at {run.RetryAt:u} ({run.LimitRetries} of {_config.Factory.UsageLimitRetries}).");
+        Record(run.RunId, "limit", $"Usage limit of {harness} reached. Next try at {run.RetryAt:u} ({run.LimitRetries} of {_config.Factory.UsageLimitRetries}).");
         _bus.Publish("limit", $"{run.RunId}: usage limit of {harness} reached, next try at {run.RetryAt:u}.", run.RunId, "warn");
         if (first)
         {
@@ -223,7 +223,7 @@ public sealed partial class FactoryEngine
     {
         run.RetryAt = null;
         run.WorkingSince = _time.GetUtcNow();
-        _store.AddEvent(run.RunId, "limit", "Trying again after the usage limit.");
+        Record(run.RunId, "limit", "Trying again after the usage limit.");
         await RestartTurnAsync(run, context, "You were interrupted because your usage limit was reached.", cancellationToken);
     }
 
@@ -304,7 +304,7 @@ public sealed partial class FactoryEngine
 
         run.Discoveries.AddRange(fresh);
         _store.Save(run);
-        _store.AddEvent(run.RunId, "discovery", $"{fresh.Count} side finding(s) outside the ticket.");
+        Record(run.RunId, "discovery", $"{fresh.Count} side finding(s) outside the ticket.");
         await SafeCommentAsync(run, context,
             "The agent noticed something outside this ticket and left it alone:\n\n"
             + string.Join('\n', fresh.Select(d => $"- {d}"))

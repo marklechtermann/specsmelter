@@ -241,6 +241,16 @@ public sealed partial class FactoryEngineTests
     {
         public Func<ProjectContext, ProjectContext?> Next { get; set; } = _ => null;
 
+        public IReadOnlyList<ProjectContext>? List { get; set; }
+
+        /// <summary>Like the real one: a list is reported once, when the file changed.</summary>
+        public Task<IReadOnlyList<ProjectContext>?> ReadListAsync(CancellationToken cancellationToken)
+        {
+            var list = List;
+            List = null;
+            return Task.FromResult(list);
+        }
+
         public Task<ProjectContext?> RefreshAsync(ProjectContext current, CancellationToken cancellationToken) => Task.FromResult(Next(current));
     }
 
@@ -265,6 +275,118 @@ public sealed partial class FactoryEngineTests
         Assert.Null(f.Context.Health.SettingsProblem);
 
         f.AddTicket("12", readySetBy: "bob");
+        await f.TickWithPollAsync();
+        Assert.Equal(FactoryState.Running, f.SingleRun().State);
+    }
+
+    [Fact]
+    public async Task A_pushed_factory_yaml_is_found_at_the_next_poll()
+    {
+        var updates = new FakeUpdates();
+        using var f = new Factory(updates: updates, project: p => p.SettingsWarning = "factory.yaml is not on origin/main yet.");
+        var reads = 0;
+        updates.Next = _ => { reads++; return null; };
+        await f.TickAsync();
+        await f.TickWithPollAsync();
+        Assert.Equal(2, reads);
+
+        updates.Next = current =>
+        {
+            reads++;
+            (current.Options.SettingsSource, current.Options.SettingsWarning) = ("factory.yaml on origin/main", null);
+            return null;
+        };
+        using var events = f.Bus.Subscribe(backlog: 0);
+        await f.TickWithPollAsync();
+        Assert.Equal(3, reads);
+        Assert.True(events.Reader.TryRead(out var told));
+        Assert.Contains("factory.yaml on origin/main", told.Message, StringComparison.Ordinal);
+
+        // Nothing is left to fix, so the usual interval applies again.
+        await f.TickWithPollAsync();
+        Assert.Equal(3, reads);
+    }
+
+    [Fact]
+    public async Task Missing_labels_are_created_once_and_a_failure_is_tried_again_later()
+    {
+        using var f = new Factory();
+        f.Tracker.MissingSignals.Add("ready-for-agent");
+        f.Tracker.Down = true;
+        await f.TickAsync();
+        await f.TickWithPollAsync();
+        Assert.Equal((1, 1), (f.Tracker.SignalChecks, f.Tracker.MissingSignals.Count));
+
+        f.Tracker.Down = false;
+        await f.WorkAsync(TimeSpan.FromMinutes(6));
+        Assert.Empty(f.Tracker.MissingSignals);
+        await f.WorkAsync(TimeSpan.FromMinutes(12));
+        Assert.Equal(2, f.Tracker.SignalChecks);
+    }
+
+    [Fact]
+    public async Task Shadow_mode_creates_no_labels()
+    {
+        using var f = new Factory(c => c.Factory.ShadowMode = true);
+        f.Tracker.MissingSignals.Add("ready-for-agent");
+        await f.TickAsync();
+        Assert.Single(f.Tracker.MissingSignals);
+    }
+
+    [Fact]
+    public async Task An_added_project_works_without_a_restart()
+    {
+        var updates = new FakeUpdates();
+        using var f = new Factory(updates: updates);
+        await f.TickAsync();
+        var tracker = new FakeTracker { Signals = f.Config.Signals };
+        var blog = new ProjectContext(
+            new ProjectOptions { Name = "blog", Position = 0, Repository = f.Project.Repository, AuthorizedUsers = ["alice"], Gates = f.Project.Gates },
+            tracker, f.Host, new AgentOptions());
+        updates.List = [blog, new ProjectContext(new ProjectOptions { Name = "demo", Position = 1 }, f.Tracker, f.Host, new AgentOptions())];
+        await f.TickWithPollAsync();
+
+        Assert.Equal(["blog", "demo"], f.Config.Projects.Select(p => p.Name));
+        Assert.Equal(2, f.Engine.Projects.Count);
+        Assert.Contains(f.Context, f.Engine.Projects);
+        Assert.Equal(1, f.Project.Position);
+        Assert.Equal(1, tracker.SignalChecks);
+        Assert.NotNull(blog.Health.LastPollAt);
+    }
+
+    [Fact]
+    public async Task A_removed_project_finishes_its_open_run_and_takes_nothing_new()
+    {
+        var updates = new FakeUpdates();
+        using var f = new Factory(updates: updates);
+        f.AddTicket("12");
+        await f.TickAsync();
+        updates.List = [];
+        f.AddTicket("13");
+        f.Runner.FinishImplementation();
+        await f.TickWithPollAsync();
+
+        Assert.Single(f.Engine.Projects);
+        Assert.Equal(FactoryState.Review, f.SingleRun().State);
+
+        await f.Engine.CancelRunAsync(f.SingleRun().RunId, "test", Factory.Ct);
+        await f.TickWithPollAsync();
+        Assert.Empty(f.Engine.Projects);
+        Assert.Empty(f.Config.Projects);
+        Assert.Single(f.Store.Recent());
+    }
+
+    [Fact]
+    public async Task Without_a_factory_yaml_nothing_starts_until_it_is_there()
+    {
+        using var f = new Factory(project: p => p.SettingsMissing = true);
+        f.AddTicket("12");
+        await f.TickAsync();
+        Assert.Empty(f.Store.Recent());
+        Assert.Contains("factory.yaml", Assert.Single(f.Context.Health.Waiting), StringComparison.Ordinal);
+        Assert.Equal(1, f.Tracker.SignalChecks);
+
+        f.Project.SettingsMissing = false;
         await f.TickWithPollAsync();
         Assert.Equal(FactoryState.Running, f.SingleRun().State);
     }

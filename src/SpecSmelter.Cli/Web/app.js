@@ -258,7 +258,7 @@ function renderActive(runs, s) {
   $("active-hint").textContent = active.length ? `${active.length} run(s) in flight` : "";
   if (active.length === 0) {
     const reason = s.paused ? "The factory is paused. Resume it to take new tickets."
-      : s.projects.length === 0 ? "No projects yet. Run 'specsmelter init' in your repository."
+      : s.projects.length === 0 ? "No projects yet. Run 'specsmelter add' in your repository."
       : `Nothing in flight. Label a spec or a ticket "${s.signals.ready}" and it shows up here after the next poll.`;
     $("active").replaceChildren(el("div", { class: "empty", text: reason }));
     return;
@@ -300,9 +300,19 @@ function reviewState(v) {
   return v.threadId ? "at work" : "waits to start";
 }
 
+function renderNotices(s) {
+  const waiting = s.projects.filter((p) => p.enabled && p.settingsWarning);
+  $("notices").hidden = waiting.length === 0;
+  $("notices").replaceChildren(...waiting.map((p) =>
+    el("div", { class: "callout callout-warn" },
+      el("strong", { text: `${p.name}: the project settings need you` }),
+      el("div", { text: p.settingsWarning }),
+      el("div", { class: "sub", text: "The factory looks again at every poll. This note goes away by itself." }))));
+}
+
 function renderProjects(s) {
   if (s.projects.length === 0) {
-    $("projects").replaceChildren(el("div", { class: "empty" }, "No projects yet. Run ", el("code", { text: "specsmelter init" }), " in your repository."));
+    $("projects").replaceChildren(el("div", { class: "empty" }, "No projects yet. Run ", el("code", { text: "specsmelter add" }), " in your repository."));
     return;
   }
 
@@ -323,7 +333,7 @@ function renderProjects(s) {
 
     return el("tr", {},
       el("td", {}, el("strong", { text: p.name }), el("div", { class: "sub", text: p.localPath }),
-        el("div", { class: "sub", title: p.settingsWarning, text: "settings: " + (p.settingsSource || "machine config") + (p.settingsWarning ? " (!)" : "") })),
+        el("div", { class: p.settingsWarning ? "warn" : "sub", title: p.settingsWarning, text: "settings: " + (p.settingsSource || "machine config") + (p.settingsWarning ? ", see the note above" : "") })),
       el("td", {}, link(p.trackerUrl, p.trackerTarget), el("div", { class: "sub", text: (p.tracker === "azure-devops" ? "Azure Boards" : "GitHub Issues") + (p.board ? ` + board (${p.board})` : "") })),
       el("td", {}, el("span", { text: p.repository }), el("div", { class: "sub", text: `${p.repositoryKind} · ${p.baseBranch}` })),
       el("td", {}, el("span", { text: p.implement.harness }), el("span", { class: "sub", text: " → " + p.review.harness }),
@@ -573,6 +583,7 @@ async function refresh() {
     renderPipeline(status);
     renderAttention(open);
     renderActive(open, status);
+    renderNotices(status);
     renderProjects(status);
     renderMetrics(metrics);
     renderHistory(history);

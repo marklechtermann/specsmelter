@@ -87,6 +87,26 @@ public sealed class SetupTests
         }
     }
 
+    [Theory]
+    [InlineData(0, "# top\nprojects: # mine\n  # about b\n  - repository:\n      url: https://github.com/o/b.git\n\n# end\nserver:\n  port: 1\n")]
+    [InlineData(1, "# top\nprojects: # mine\n  - name: a\n    repository:\n      url: https://github.com/o/a.git\n  # about b\n\n# end\nserver:\n  port: 1\n")]
+    public void Takes_one_project_out_and_keeps_the_rest(int position, string expected) =>
+        Assert.Equal(expected, SetupFiles.RemoveProject(
+            "# top\nprojects: # mine\n  - name: a\n    repository:\n      url: https://github.com/o/a.git\n  # about b\n  - repository:\n      url: https://github.com/o/b.git\n\n# end\nserver:\n  port: 1\n", position));
+
+    [Theory]
+    [InlineData("projects:\n")]
+    [InlineData("projects: # mine\n")]
+    public void What_was_added_can_be_removed_again(string head)
+    {
+        var one = head + "  - repository:\n      url: https://github.com/o/a.git\n";
+        var none = SetupFiles.RemoveProject(one, 0);
+        Assert.StartsWith("projects: []", none, StringComparison.Ordinal);
+        Assert.Empty(ConfigLoader.Parse(none!).Projects);
+        Assert.Single(ConfigLoader.Parse(SetupFiles.AddProject(none!, "https://github.com/o/a.git", null)!).Projects);
+        Assert.Null(SetupFiles.RemoveProject("projects: [{ name: old }]\n", 0));
+    }
+
     [Fact]
     public void Another_branch_is_written_into_both_files()
     {

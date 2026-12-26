@@ -38,7 +38,7 @@ public sealed partial class FactoryEngine
         run.PushedCommit = run.GatedCommit;
         run.PushedAt = _time.GetUtcNow();
         _store.Save(run);
-        _store.AddEvent(run.RunId, "push", $"Pushed {run.Branch} to {context.GitHost.PushUrl}.");
+        Record(run.RunId, "push", $"Pushed {run.Branch} to {context.GitHost.PushUrl}.");
     }
 
     private async Task CheckPullRequestAsync(RunRecord run, ProjectContext context, CancellationToken cancellationToken)
@@ -252,7 +252,7 @@ public sealed partial class FactoryEngine
 
         run.PullRequestNote = note;
         _store.Save(run);
-        _store.AddEvent(run.RunId, "pull-request", note);
+        Record(run.RunId, "pull-request", note);
         _bus.Publish("pull-request", string.Create(CultureInfo.InvariantCulture, $"{run.RunId}: {note}"), run.RunId);
     }
 }

@@ -35,7 +35,7 @@ public sealed class ConfigInitCommand : Command<ConfigInitCommand.Settings>
 
         ConfigLoader.EnsureExists(paths);
         AnsiConsole.MarkupLine($"{Cli.Ok} Wrote [bold]{Markup.Escape(paths.ConfigFile)}[/]");
-        AnsiConsole.MarkupLine("   Add a project with [bold]specsmelter init[/] in its repository.");
+        AnsiConsole.MarkupLine("   Add a project with [bold]specsmelter add[/] in its repository.");
         return 0;
     }
 }
@@ -71,7 +71,7 @@ public sealed class ConfigShowCommand : AsyncCommand<ConfigSettings>
         var paths = settings.Paths();
         if (!File.Exists(paths.ConfigFile))
         {
-            AnsiConsole.MarkupLine($"{Cli.Warn} No config at {Markup.Escape(paths.ConfigFile)}. Create one with [bold]specsmelter init[/] in your repository.");
+            AnsiConsole.MarkupLine($"{Cli.Warn} No config at {Markup.Escape(paths.ConfigFile)}. Create one with [bold]specsmelter add[/] in your repository.");
             return 1;
         }
 

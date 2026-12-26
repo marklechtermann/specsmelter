@@ -224,7 +224,7 @@ public sealed partial class FactoryEngine
         }
 
         _store.Save(run);
-        _store.AddEvent(run.RunId, "auto-merge", decision.Verdict == AutoMergeVerdict.Passed ? "Every rule for automatic merging passed." : $"Not now: {string.Join(" ", reasons)}");
+        Record(run.RunId, "auto-merge", decision.Verdict == AutoMergeVerdict.Passed ? "Every rule for automatic merging passed." : $"Not now: {string.Join(" ", reasons)}");
     }
 
     /// <summary>Tells people on the pull request, once per result and not before CI has ended.</summary>
@@ -251,7 +251,7 @@ public sealed partial class FactoryEngine
         record.Comments++;
         _store.Save(run);
         await context.GitHost.CommentOnPullRequestAsync(PullRequestOf(run), $"{TrackerText.CommentPrefix} · automatic merge · commit `{details.HeadCommit}`\n\n{text}", cancellationToken);
-        _bus.Publish("auto-merge", $"{run.RunId}: {(decision.Verdict == AutoMergeVerdict.Passed ? "would merge" : "a person merges: " + string.Join(" ", decision.Person))}", run.RunId);
+        Announce("auto-merge", $"{run.RunId}: {(decision.Verdict == AutoMergeVerdict.Passed ? "would merge" : "a person merges: " + string.Join(" ", decision.Person))}", run.RunId);
     }
 
     private static string ShadowNote(string? releasedBy, string? releaseProblem, int behind, string signal)
@@ -275,7 +275,7 @@ public sealed partial class FactoryEngine
     /// <summary>The change has to be tested together with the current base branch before it is merged.</summary>
     private async Task UpdateBranchAsync(RunRecord run, ProjectContext context, PullRequestDetails details, string worktree, int behind, CancellationToken cancellationToken)
     {
-        _store.AddEvent(run.RunId, "auto-merge", string.Create(CultureInfo.InvariantCulture, $"The branch is {behind} commit(s) behind {context.BaseRef}; taking them in."));
+        Record(run.RunId, "auto-merge", string.Create(CultureInfo.InvariantCulture, $"The branch is {behind} commit(s) behind {context.BaseRef}; taking them in."));
         if (!await _git.MergeBaseAsync(worktree, context.BaseRef, cancellationToken))
         {
             await StartFollowUpAsync(run, context, new FollowUpReasons(Conflict: true, [], []), details, null, cancellationToken);
@@ -324,7 +324,7 @@ public sealed partial class FactoryEngine
         record.RequestedAt = _time.GetUtcNow();
         record.Refused = false;
         _store.Save(run);
-        _store.AddEvent(run.RunId, "auto-merge", $"Merging commit {details.HeadCommit}, released by {releasedBy}.");
+        Record(run.RunId, "auto-merge", $"Merging commit {details.HeadCommit}, released by {releasedBy}.");
 
         var outcome = await context.GitHost.MergePullRequestAsync(PullRequestOf(run), details.HeadCommit, context.Options.AutoMerge.Method, cancellationToken);
         if (outcome.Merged)
@@ -395,7 +395,7 @@ public sealed partial class FactoryEngine
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            _bus.Publish("auto-merge", $"{context.Name}: cannot check {context.BaseRef} after the merge: {ex.Message}", level: "warn");
+            Announce("auto-merge", $"{context.Name}: cannot check {context.BaseRef} after the merge: {ex.Message}", level: "warn");
         }
 
         if (age > BaseChecksEndWithin)
@@ -409,10 +409,10 @@ public sealed partial class FactoryEngine
         context.Health.AutoMergeOff = reason;
         _store.SetSetting(AutoMergeOffKey(context.Name), reason);
         _store.SetSetting(MergeWatchKey(context.Name), null);
-        _bus.Publish("auto-merge", $"{context.Name}: automatic merging is off. {reason}", watch.RunId, "error");
+        Announce("auto-merge", $"{context.Name}: automatic merging is off. {reason}", watch.RunId, "error");
         if (run is not null)
         {
-            _store.AddEvent(run.RunId, "auto-merge", $"Automatic merging switched off: {reason}");
+            Record(run.RunId, "auto-merge", $"Automatic merging switched off: {reason}");
             await SafeCommentAsync(run, context,
                 NeedsText("Automatic merging is switched off for this project.", [reason], context)
                 + $"\n\nRepair or revert the change, then switch it on again with `specsmelter resume --project {context.Name}`. Until then people merge.",

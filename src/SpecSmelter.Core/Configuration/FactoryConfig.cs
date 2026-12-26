@@ -10,6 +10,8 @@ public sealed class FactoryConfig
 {
     public ServerOptions Server { get; set; } = new();
 
+    public LoggingOptions Logging { get; set; } = new();
+
     public FactoryOptions Factory { get; set; } = new();
 
     public SignalOptions Signals { get; set; } = new();
@@ -56,6 +58,20 @@ public sealed class ServerOptions
     public string Bind { get; set; } = "127.0.0.1";
 
     public int Port { get; set; } = 7878;
+}
+
+public sealed class LoggingOptions
+{
+    public const string LevelVariable = "SPECSMELTER_LOG_LEVEL";
+
+    /// <summary><c>info</c> shows polls, runs and changes; <c>debug</c> also every command and request.</summary>
+    public string Level { get; set; } = "info";
+
+    /// <summary>The environment variable wins over the config, so a person can look closer without editing it.</summary>
+    public static string EffectiveLevel(LoggingOptions options, Func<string, string?> environment) =>
+        environment(LevelVariable) is { Length: > 0 } level ? level.Trim().ToLowerInvariant() : options.Level;
+
+    public static bool IsKnown(string level) => level is "debug" or "info" or "warn";
 }
 
 public sealed class FactoryOptions
@@ -347,7 +363,14 @@ public sealed class ProjectOptions
     [YamlIgnore]
     public string? SettingsError { get; set; }
 
-    /// <summary>The place of the project in the machine config.</summary>
+    /// <summary>
+    /// Neither the repository nor the machine config has settings for the project. It waits for its
+    /// <c>factory.yaml</c>, because an agent must not start without the rules of the project.
+    /// </summary>
+    [YamlIgnore]
+    public bool SettingsMissing { get; set; }
+
+    /// <summary>The place of the project in the machine config, or -1 when it is not in there any more.</summary>
     [YamlIgnore]
     public int Position { get; set; }
 }

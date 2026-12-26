@@ -1,0 +1,43 @@
+name: specsmelter-test
+
+services:
+  factory:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        CLAUDE_VERSION: ${CLAUDE_VERSION:-latest}
+        T3_VERSION: ${T3_VERSION:-latest}
+        HOST_UID: ${HOST_UID:-1000}
+    image: specsmelter-test
+    init: true
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      SPECSMELTER_PORT: ${SPECSMELTER_PORT:-7878}
+      T3_PORT: ${T3_PORT:-3773}
+    # Only this machine reaches the ports.
+    ports:
+      - 127.0.0.1:${SPECSMELTER_PORT:-7878}:7879
+      - 127.0.0.1:${T3_PORT:-3773}:3773
+    volumes:
+      - home:/home/factory
+      # Your Claude Code login, settings, skills and plugins, shared with this machine.
+      - type: bind
+        source: ${HOME}/.claude
+        target: /home/factory/.claude
+        bind:
+          create_host_path: false
+      # Claude Code replaces this file when it writes, which a mounted file does not allow.
+      # The container works on a copy.
+      - type: bind
+        source: ${HOME}/.claude.json
+        target: /opt/testenv/claude.json
+        read_only: true
+        bind:
+          create_host_path: false
+    stop_grace_period: 30s
+
+volumes:
+  home:

@@ -34,22 +34,27 @@ public static class DaemonHost
             EnvironmentName = "Production",
         });
         builder.WebHost.UseUrls(url);
+
+        // The .NET container images set ASPNETCORE_HTTP_PORTS. Only server.bind and server.port count here;
+        // without this, every start logs a warning that they win.
+        builder.WebHost.UseSetting(WebHostDefaults.HttpPortsKey, "");
+        builder.WebHost.UseSetting(WebHostDefaults.HttpsPortsKey, "");
         builder.WebHost.ConfigureKestrel(options => options.AddServerHeader = false);
 
         builder.Logging.ClearProviders();
-        builder.Logging.AddProvider(new FileLoggerProvider(paths.LogFile));
+        var fileLog = new FileLoggerProvider(paths.LogFile);
+        builder.Logging.AddProvider(fileLog);
         if (!detached)
         {
-            builder.Logging.AddSimpleConsole(o =>
-            {
-                o.SingleLine = true;
-                o.TimestampFormat = "HH:mm:ss ";
-            });
+            AddConsole(builder.Logging);
         }
 
-        builder.Logging.SetMinimumLevel(LogLevel.Information);
+        var level = LoggingOptions.EffectiveLevel(config.Logging, Environment.GetEnvironmentVariable);
+        var minimum = level switch { "debug" => LogLevel.Debug, "warn" => LogLevel.Warning, _ => LogLevel.Information };
+        builder.Logging.SetMinimumLevel(minimum);
         builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
         builder.Logging.AddFilter("Microsoft.Hosting", LogLevel.Warning);
+        builder.Logging.AddFilter("Microsoft.Extensions", LogLevel.Warning);
         builder.Logging.AddFilter("System.Net.Http", LogLevel.Warning);
 
         builder.Services.ConfigureHttpJsonOptions(o =>
@@ -59,12 +64,23 @@ public static class DaemonHost
             o.SerializerOptions.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
         });
 
-        var processes = ProcessRunner.Instance;
+        // The host builds its own loggers later; these write to the same places.
+        using var loggers = LoggerFactory.Create(logging =>
+        {
+            logging.SetMinimumLevel(minimum);
+            logging.AddProvider(fileLog);
+            if (!detached)
+            {
+                AddConsole(logging);
+            }
+        });
+        var log = loggers.CreateLogger("Factory");
+        IProcessRunner processes = new LoggingProcessRunner(ProcessRunner.Instance, loggers.CreateLogger("Command"));
         var git = new Git(processes);
         var store = new RunStore(paths.DatabaseFile);
         var bus = new EventBus();
         var time = TimeProvider.System;
-        var http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        var http = new HttpClient(new LoggingHttpHandler(new HttpClientHandler(), loggers.CreateLogger("Request"))) { Timeout = TimeSpan.FromSeconds(60) };
         var credentials = new CredentialProvider(config.Credentials, processes, time);
         IRunner runner = config.Runner.Kind == RunnerKinds.Headless
             ? new HeadlessRunner(processes, git, config.Credentials.SecretVariables)
@@ -79,10 +95,10 @@ public static class DaemonHost
         builder.Services.AddSingleton(store);
         builder.Services.AddSingleton(bus);
         builder.Services.AddSingleton(time);
-        builder.Services.AddSingleton<IProcessRunner>(processes);
+        builder.Services.AddSingleton(processes);
         builder.Services.AddSingleton<ICredentialProvider>(credentials);
         builder.Services.AddSingleton(new DaemonState(token, bind));
-        builder.Services.AddSingleton(sp => new FactoryEngine(
+        builder.Services.AddSingleton(new FactoryEngine(
             config,
             paths,
             store,
@@ -90,7 +106,7 @@ public static class DaemonHost
             new ScriptGate(processes, config.Factory, config.Credentials.SecretVariables),
             git,
             bus,
-            sp.GetRequiredService<ILoggerFactory>().CreateLogger("Factory"),
+            log,
             time,
             projects,
             updates));
@@ -114,6 +130,7 @@ public static class DaemonHost
             app.Logger.LogInformation("SpecSmelter stops.");
         });
 
+        LogSetup(log, paths, config, level);
         try
         {
             await app.RunAsync(cancellationToken);
@@ -130,6 +147,35 @@ public static class DaemonHost
         }
 
         return 0;
+    }
+
+    private static void AddConsole(ILoggingBuilder logging) => logging.AddSimpleConsole(o =>
+    {
+        o.SingleLine = true;
+        o.TimestampFormat = "HH:mm:ss ";
+    });
+
+    /// <summary>With what the factory started: the first question when something is not as expected.</summary>
+    private static void LogSetup(ILogger log, AppPaths paths, FactoryConfig config, string level)
+    {
+        log.LogInformation("Config {Config}, log {Log} (level {Level})", paths.ConfigFile, paths.LogFile, level);
+        if (!LoggingOptions.IsKnown(level))
+        {
+            log.LogWarning("{Variable} is '{Level}'; use debug, info or warn. Info applies.", LoggingOptions.LevelVariable, LogText.Line(level));
+        }
+
+        log.LogInformation("Runner {Runner}, {Implement} implements, {Review} reviews, up to {Runs} run(s) at once, poll every {Seconds} s{Shadow}",
+            config.Runner.Kind, config.Agents.Implement.Harness, config.Agents.Review.Harness, config.Factory.MaxParallelRuns, config.Factory.PollIntervalSeconds,
+            config.Factory.ShadowMode ? ", shadow mode" : "");
+        foreach (var project in config.Projects)
+        {
+            log.LogInformation("Project {Project}: {Repository}, branch {Branch}, clone {Clone}, {Gates} gate(s), settings from {Source}",
+                project.Name, project.Repository.Name, project.Repository.BaseBranch, project.Repository.LocalPath, project.Gates.Count, project.SettingsSource ?? "the machine config");
+            if ((project.SettingsError ?? project.SettingsWarning) is { } note)
+            {
+                log.LogWarning("Project {Project}: {Note}", project.Name, LogText.Line(note));
+            }
+        }
     }
 }
 

@@ -50,7 +50,7 @@ public sealed class GitProjectFiles(Git git) : IProjectFiles
         return local is null
             ? new RepositorySettings(null, null, null, url, branch)
             : new RepositorySettings(local, $"{ProjectFile.FileName} in the working copy",
-                $"{ProjectFile.FileName} is not on {reference} yet. Commit and push it, so that every factory reads the same settings.", url, branch);
+                $"{ProjectFile.FileName} is not on {reference} yet. Run 'specsmelter init' in your own clone of the repository, read the file, then commit and push it. Until then the factory uses the draft in {localPath}.", url, branch);
     }
 
     private static string? NamedBranch(string? yaml)

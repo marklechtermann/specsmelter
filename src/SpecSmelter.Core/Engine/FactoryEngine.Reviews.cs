@@ -80,7 +80,7 @@ public sealed partial class FactoryEngine
         if (context.Options.Reviews.Count > 0)
         {
             var skipped = context.Options.Reviews.Select(r => r.Name).Except(named.Select(r => r.Name), StringComparer.Ordinal).ToList();
-            _store.AddEvent(run.RunId, "review", $"Round {number}: {Names(run)}." + (skipped.Count == 0 ? "" : $" The change touches no path of {string.Join(", ", skipped)}."));
+            Record(run.RunId, "review", $"Round {number}: {Names(run)}." + (skipped.Count == 0 ? "" : $" The change touches no path of {string.Join(", ", skipped)}."));
         }
     }
 
@@ -166,7 +166,7 @@ public sealed partial class FactoryEngine
         review.AwaitingTurnSince = now;
         run.Phase = RunPhase.Reviewing;
         _store.Save(run);
-        _store.AddEvent(run.RunId, "review", $"{Title(review)} started with {run.ReviewHarness}{ModelSuffix(run.ReviewModel)}.");
+        Record(run.RunId, "review", $"{Title(review)} started with {run.ReviewHarness}{ModelSuffix(run.ReviewModel)}.");
         _bus.Publish("review", $"{run.RunId}: {Title(review).ToLowerInvariant()} started with {run.ReviewHarness}.", run.RunId);
     }
 
@@ -217,7 +217,7 @@ public sealed partial class FactoryEngine
         review.Result = result;
         review.AwaitingTurnSince = null;
         _store.Save(run);
-        _store.AddEvent(run.RunId, "review", $"{Title(review)}: {result.Verdict}, {result.Findings.Count} finding(s), {result.BlockingFindings.Count} blocking.");
+        Record(run.RunId, "review", $"{Title(review)}: {result.Verdict}, {result.Findings.Count} finding(s), {result.BlockingFindings.Count} blocking.");
 
         async Task GiveUpAsync(string reason) =>
             await ToNeedsHumanAsync(run, context, reason + await StopOtherReviewsAsync(run, context, review, cancellationToken), RunPhase.Finished, cancellationToken);
@@ -250,7 +250,7 @@ public sealed partial class FactoryEngine
         await CleanupReviewAsync(run, context, review, cancellationToken);
         review.ThreadId = null;
         _store.Save(run);
-        _store.AddEvent(run.RunId, "agent", $"{Title(review)}: {status.Error} It starts again ({review.LostTurns} of {MaxLostTurns}).");
+        Record(run.RunId, "agent", $"{Title(review)}: {status.Error} It starts again ({review.LostTurns} of {MaxLostTurns}).");
         _bus.Publish("agent", $"{run.RunId}: a review agent was lost and starts again.", run.RunId, "warn");
     }
 
@@ -273,7 +273,7 @@ public sealed partial class FactoryEngine
         review.LimitRetries++;
         review.RetryAt = _time.GetUtcNow().AddMinutes(_config.Factory.UsageLimitWaitMinutes);
         _store.Save(run);
-        _store.AddEvent(run.RunId, "limit", $"{Title(review)}: usage limit of {run.ReviewHarness} reached. Next try at {review.RetryAt:u} ({review.LimitRetries} of {_config.Factory.UsageLimitRetries}).");
+        Record(run.RunId, "limit", $"{Title(review)}: usage limit of {run.ReviewHarness} reached. Next try at {review.RetryAt:u} ({review.LimitRetries} of {_config.Factory.UsageLimitRetries}).");
         _bus.Publish("limit", $"{run.RunId}: usage limit of {run.ReviewHarness} reached, next try at {review.RetryAt:u}.", run.RunId, "warn");
         if (first)
         {

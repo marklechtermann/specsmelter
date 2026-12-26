@@ -13,7 +13,7 @@ The goal is a factory that a team can trust without watching it: every step is v
 These are design decisions, not preferences. A change that breaks one of them needs an explicit decision by the maintainer, not a refactoring.
 
 1. **The orchestrator is deterministic.** No language model decides anything inside SpecSmelter. `FactoryEngine` is a loop over a fixed state machine. Agents only act inside runs that SpecSmelter starts.
-2. **Only SpecSmelter writes factory state.** Labels and tags are set by the engine, through `ITracker.SetStateAsync`, after `StateMachine.EnsureCanMove`. Agents never get tracker or push credentials; briefs tell them so, and SpecSmelter pushes with its own token.
+2. **Only SpecSmelter writes factory state.** Labels and tags are set by the engine, through `ITracker.SetStateAsync`, after `StateMachine.EnsureCanMove`. At its start the engine also creates labels that the repository does not have yet (`EnsureSignalsExistAsync`); that defines them and sets none. Agents never get tracker or push credentials; briefs tell them so, and SpecSmelter pushes with its own token.
 3. **People own the signals in and receive two signals back.** In: `ready-for-agent`, on a spec for all its tickets or on a single ticket, and for merging `auto-merge` and `do-not-merge`. Back: `needs-info`, `needs-human`. `ready-for-agent` alone starts the work, and the skill a person works with may set it. `spec-approved` is a second switch that only a person sets, for projects that ask for it (`requireSpecApproval`, off by default); the work waits for it, and one comment on the spec says so. The engine never writes an inbound signal, and checks who set `ready-for-agent`, `spec-approved` and `auto-merge`. A release covers only the linked tickets the spec had at that time (`SpecRelease`), and only the text people saw: a later change by somebody else stops the start. Do not add states that need a person without a matching signal and comment.
 4. **Polling is the source of truth.** Anything event-driven may only shorten the wait, never replace the poll.
 5. **Read, merge, write.** Factory signals replace only factory signals; labels and tags that belong to people are kept (`TrackerText.MergeSignals`, revision checks on Azure Boards).
@@ -33,9 +33,9 @@ src/SpecSmelter.Core/
   Domain/          FactoryState, StateMachine (allowed transitions), RunRecord, pull request details, result files of agents
   Engine/          FactoryEngine (poll, intake, claim, run, gate, hand over, review, publish); its partial files:
                    .Specs (releasing a spec, starting its tickets), .Approval (the second switch), .Agents (turns, stopping, usage limits), .Reviews (a round of reviews), .PullRequests (follow-ups, merge by people),
-                   .AutoMerge, .Projects (changed settings). AutoMergeRules (the decision, pure), IntakeCheck,
+                   .AutoMerge, .Projects (changed settings, added and removed projects, labels), .Log (`Record` and `Announce`: what the dashboard shows is also in the log). AutoMergeRules (the decision, pure), IntakeCheck,
                    DiffScope, Briefs (agent prompts), ScriptGate, FactoryMetrics, ProjectContext
-  Setup/           what `specsmelter init` finds and writes: GateDetector, SetupFiles, MissingClones
+  Setup/           what `specsmelter init` and `specsmelter add` find and write: GateDetector, SetupFiles, MissingClones
   Trackers/        ITracker + IGitHost; GitHub (REST + GraphQL, optional Projects board mirror), Azure Boards and Azure Repos (REST)
   Runners/         IRunner; T3CodeRunner (t3 CLI), HeadlessRunner (agent CLIs directly)
   Infrastructure/  ProcessRunner (no shell), Git, credentials, EventBus (dashboard stream)
@@ -49,6 +49,7 @@ tests/SpecSmelter.Tests/
   FactoryEngineTests*.cs drive the real engine with fakes (Fakes.cs); CoreTests*.cs cover the pure parts,
   the adapters with recorded answers, and Git with real repositories.
 deploy/            systemd unit for a server
+docker/            test environment: this working tree with T3 Code and Claude Code in a container
 ```
 
 The engine talks to the outside world only through interfaces (`ITracker`, `IGitHost`, `IRunner`, `IScriptGate`, `IGit`, `TimeProvider`). Keep it that way: it is what makes the engine testable without network, git or agents.

@@ -24,9 +24,15 @@ public static class Program
             });
 
             config.AddCommand<InitCommand>("init")
-                .WithDescription("Set up a repository for the factory: settings file, config entry, labels.")
-                .WithExample("init")
-                .WithExample("init", "https://github.com/you/shop");
+                .WithDescription("Prepare a repository for a factory: factory.yaml and labels. Run it in your clone.")
+                .WithExample("init");
+            config.AddCommand<AddCommand>("add")
+                .WithDescription("Bring a repository into the factory on this machine.")
+                .WithExample("add")
+                .WithExample("add", "https://github.com/you/shop");
+            config.AddCommand<RemoveCommand>("remove")
+                .WithDescription("Take a repository out of the factory on this machine.")
+                .WithExample("remove", "shop");
             config.AddCommand<UpCommand>("up")
                 .WithDescription("Start the factory in the background and serve the dashboard.")
                 .WithExample("up")

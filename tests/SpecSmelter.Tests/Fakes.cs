@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using SpecSmelter.Core.Configuration;
 using SpecSmelter.Core.Domain;
@@ -58,8 +59,11 @@ internal sealed class FakeTracker : ITracker
 
     public string Kind => TrackerKinds.GitHub;
 
+    /// <summary>Only the search for ready tickets fails.</summary>
+    public bool SearchFails { get; set; }
+
     public Task<IReadOnlyList<WorkItem>> FindReadyAsync(CancellationToken cancellationToken) =>
-        Task.FromResult<IReadOnlyList<WorkItem>>(Items.Values.Where(i => i.HasTag(Signals.Ready)).OrderBy(i => i.Id, StringComparer.Ordinal).ToList());
+        SearchFails ? throw new TrackerException("503 Service Unavailable") : Task.FromResult<IReadOnlyList<WorkItem>>(Items.Values.Where(i => i.HasTag(Signals.Ready)).OrderBy(i => i.Id, StringComparer.Ordinal).ToList());
 
     public Task<WorkItem> GetAsync(string id, CancellationToken cancellationToken) =>
         Items.TryGetValue(id, out var item) ? Task.FromResult(item) : throw new TrackerException($"no item {id}");
@@ -110,7 +114,22 @@ internal sealed class FakeTracker : ITracker
         return Task.FromResult(by is null ? null : new SignalSetter(by, SetAt.TryGetValue($"{id}:{signal}", out var at) ? at : DateTimeOffset.UnixEpoch));
     }
 
-    public Task<IReadOnlyList<string>> MissingSignalsAsync(bool create, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<string>>([]);
+    public List<string> MissingSignals { get; } = [];
+
+    public int SignalChecks { get; private set; }
+
+    public Task<IReadOnlyList<string>> MissingSignalsAsync(bool create, CancellationToken cancellationToken)
+    {
+        SignalChecks++;
+        ThrowIfDown();
+        IReadOnlyList<string> missing = [.. MissingSignals];
+        if (create)
+        {
+            MissingSignals.Clear();
+        }
+
+        return Task.FromResult(missing);
+    }
 
     private void ThrowIfDown()
     {
@@ -475,6 +494,20 @@ internal sealed class FakeGit : IGit
     public Task EnsureLocalExcludeAsync(string repository, string pattern, CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
+/// <summary>Keeps the lines of the log.</summary>
+internal sealed class ListLogger : ILogger
+{
+    public List<string> Lines { get; } = [];
+
+    public IDisposable? BeginScope<TState>(TState state)
+        where TState : notnull => null;
+
+    public bool IsEnabled(LogLevel logLevel) => true;
+
+    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+        Lines.Add($"{logLevel}: {formatter(state, exception)}");
+}
+
 /// <summary>A complete factory with fakes around the real engine, store and state machine.</summary>
 internal sealed class Factory : IDisposable
 {
@@ -518,7 +551,7 @@ internal sealed class Factory : IDisposable
         Bus = new EventBus();
         Store = new RunStore(Paths.DatabaseFile);
         Context = new ProjectContext(Project, Tracker, Host, agents ?? new AgentOptions(), board);
-        Engine = new FactoryEngine(Config, Paths, Store, Runner, Gate, Git, Bus, NullLogger.Instance, Time, [Context], updates);
+        Engine = new FactoryEngine(Config, Paths, Store, Runner, Gate, Git, Bus, Log, Time, [Context], updates);
     }
 
     public ManualTime Time { get; } = new(new DateTimeOffset(2026, 12, 14, 9, 0, 0, TimeSpan.Zero));
@@ -540,6 +573,8 @@ internal sealed class Factory : IDisposable
     public FakeGit Git { get; }
 
     public EventBus Bus { get; }
+
+    public ListLogger Log { get; } = new();
 
     public RunStore Store { get; }
 

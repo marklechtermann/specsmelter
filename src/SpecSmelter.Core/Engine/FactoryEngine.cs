@@ -38,7 +38,9 @@ public sealed partial class FactoryEngine
     private readonly ILogger _logger;
     private readonly TimeProvider _time;
     private readonly IProjectUpdates? _updates;
-    private readonly Dictionary<string, ProjectContext> _projects;
+
+    /// <summary>Replaced as a whole when a project comes or goes, because the API reads it from other threads.</summary>
+    private Dictionary<string, ProjectContext> _projects;
     private readonly SemaphoreSlim _tickLock = new(1, 1);
     private readonly SemaphoreSlim _wake = new(0, 1);
     private readonly HashSet<string> _shadowSeen = [];
@@ -79,10 +81,15 @@ public sealed partial class FactoryEngine
 
         foreach (var project in _projects.Values)
         {
-            project.Health.LanePaused = _store.GetSetting(LaneKey(project.Name)) == "true";
-            project.Health.ConsecutiveFailures = int.TryParse(_store.GetSetting(FailureKey(project.Name)), CultureInfo.InvariantCulture, out var f) ? f : 0;
-            project.Health.AutoMergeOff = _store.GetSetting(AutoMergeOffKey(project.Name));
+            RestoreHealth(project);
         }
+    }
+
+    private void RestoreHealth(ProjectContext project)
+    {
+        project.Health.LanePaused = _store.GetSetting(LaneKey(project.Name)) == "true";
+        project.Health.ConsecutiveFailures = int.TryParse(_store.GetSetting(FailureKey(project.Name)), CultureInfo.InvariantCulture, out var f) ? f : 0;
+        project.Health.AutoMergeOff = _store.GetSetting(AutoMergeOffKey(project.Name));
     }
 
     public DateTimeOffset StartedAt { get; }
@@ -107,13 +114,13 @@ public sealed partial class FactoryEngine
     public void Pause()
     {
         _store.SetSetting(PausedSetting, "true");
-        _bus.Publish("factory", "Dispatching paused. Running runs continue.", level: "warn");
+        Announce("factory", "Dispatching paused. Running runs continue.", level: "warn");
     }
 
     public void Resume()
     {
         _store.SetSetting(PausedSetting, null);
-        _bus.Publish("factory", "Dispatching resumed.");
+        Announce("factory", "Dispatching resumed.");
         Wake(forcePoll: true);
     }
 
@@ -130,7 +137,7 @@ public sealed partial class FactoryEngine
         _store.SetSetting(LaneKey(project), null);
         _store.SetSetting(FailureKey(project), null);
         _store.SetSetting(AutoMergeOffKey(project), null);
-        _bus.Publish("lane", $"Lane of project {project} resumed.");
+        Announce("lane", $"Lane of project {project} resumed.");
         Wake(forcePoll: true);
         return true;
     }
@@ -157,11 +164,11 @@ public sealed partial class FactoryEngine
 
     public async Task RunLoopAsync(CancellationToken cancellationToken)
     {
-        _bus.Publish("factory", $"SpecSmelter started with {_projects.Count} project(s), runner '{_runner.Kind}'.");
+        Announce("factory", $"SpecSmelter started with {_projects.Count} project(s), runner '{_runner.Kind}'.");
         var resumed = _store.OpenRuns();
         if (resumed.Count > 0)
         {
-            _bus.Publish("factory", $"Resuming {resumed.Count} open run(s) from the run records.");
+            Announce("factory", $"Resuming {resumed.Count} open run(s) from the run records.");
         }
 
         while (!cancellationToken.IsCancellationRequested)
@@ -190,7 +197,7 @@ public sealed partial class FactoryEngine
             }
         }
 
-        _bus.Publish("factory", "SpecSmelter stopped.");
+        Announce("factory", "SpecSmelter stopped.");
     }
 
     /// <summary>One round: advance every open run, then poll the trackers when it is time.</summary>
@@ -266,19 +273,47 @@ public sealed partial class FactoryEngine
     private async Task PollAsync(CancellationToken cancellationToken)
     {
         var paused = Paused;
+        await ReadProjectListAsync(cancellationToken);
         foreach (var project in _projects.Values.Where(p => p.Options.Enabled).ToList())
         {
+            var started = _time.GetTimestamp();
             var context = await RefreshProjectAsync(project, cancellationToken);
             context.Health.Waiting.Clear();
-            if (context.Options.SettingsError is { } broken)
-            {
-                context.Health.LastError = broken;
-                continue;
-            }
-
-            await PollProjectAsync(context, paused, cancellationToken);
-            await UpdateSpecsAsync(context, cancellationToken);
+            await LookAtProjectAsync(context, paused, cancellationToken);
+            LogPoll(context, _time.GetElapsedTime(started));
         }
+
+        if (_projects.Count == 0)
+        {
+            _logger.LogInformation("Poll: there are no projects yet");
+        }
+    }
+
+    private async Task LookAtProjectAsync(ProjectContext context, bool paused, CancellationToken cancellationToken)
+    {
+        if (context.Options.SettingsError is { } broken)
+        {
+            context.Health.LastError = broken;
+            return;
+        }
+
+        if (context.Options.Position < 0)
+        {
+            context.Health.ReadyCount = 0;
+            context.Health.Waiting.Add("removed from the config, only its open runs go on");
+            return;
+        }
+
+        await EnsureSignalsExistAsync(context, cancellationToken);
+        if (context.Options.SettingsMissing)
+        {
+            context.Health.LastError = null;
+            context.Health.Waiting.Add($"waits for {ProjectFile.FileName}");
+            return;
+        }
+
+        await PollProjectAsync(context, paused, cancellationToken);
+        await UpdateSpecsAsync(context, cancellationToken);
     }
 
     private async Task PollProjectAsync(ProjectContext context, bool paused, CancellationToken cancellationToken)
@@ -293,6 +328,7 @@ public sealed partial class FactoryEngine
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             context.Health.LastError = ex.Message;
+            // LogPoll writes it to the log.
             _bus.Publish("poll", $"{context.Name}: polling failed: {ex.Message}", level: "error");
             return;
         }
@@ -449,7 +485,7 @@ public sealed partial class FactoryEngine
     {
         if (_shadowSeen.Add($"{context.Name}:{item.Id}"))
         {
-            _bus.Publish("shadow", $"{context.Name} {item.Id} \"{item.Title}\": {verdict}");
+            Announce("shadow", $"{context.Name} {item.Id} \"{item.Title}\": {verdict}");
         }
 
         context.Health.Waiting.Add($"{item.Id}: shadow mode");
@@ -471,7 +507,7 @@ public sealed partial class FactoryEngine
             CreatedAt = _time.GetUtcNow(),
         };
         _store.Save(run);
-        _store.AddEvent(run.RunId, "intake", $"Found {item.Id}: {item.Title}");
+        Record(run.RunId, "intake", $"Found {item.Id}: {item.Title}");
         _bus.Publish("intake", $"{context.Name} {item.Id} \"{item.Title}\" is ready.", run.RunId);
         return run;
     }
@@ -497,7 +533,7 @@ public sealed partial class FactoryEngine
             return;
         }
 
-        if (context.Options.SettingsError is not null)
+        if (context.Options.SettingsError is not null || context.Options.SettingsMissing)
         {
             // Without the settings there are no gates, and nobody knows whose word counts.
             if (run.LastError is null)
@@ -655,7 +691,7 @@ public sealed partial class FactoryEngine
             {
                 run.Phase = RunPhase.Implementing;
                 _store.Save(run);
-                _store.AddEvent(run.RunId, "agent", $"Agent started again on branch {run.Branch}.");
+                Record(run.RunId, "agent", $"Agent started again on branch {run.Branch}.");
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
@@ -754,7 +790,7 @@ public sealed partial class FactoryEngine
     {
         run.Phase = RunPhase.Gating;
         _store.Save(run);
-        _bus.Publish("gate", $"{run.RunId}: checking the worktree and running the script gate.", run.RunId);
+        Announce("gate", $"{run.RunId}: checking the worktree and running the script gate.", run.RunId);
 
         // Diff scope first: committed work, nothing left over, no protected paths.
         var problems = new List<string>();
@@ -813,7 +849,7 @@ public sealed partial class FactoryEngine
         run.GateSummary = results.Count == 0
             ? "no gates configured"
             : string.Join(", ", results.Select(r => $"{r.Name} {(r.Passed ? "passed" : r.TimedOut ? "timed out" : $"failed ({r.ExitCode})")}"));
-        _store.AddEvent(run.RunId, "gate", "Script gate: " + run.GateSummary);
+        Record(run.RunId, "gate", "Script gate: " + run.GateSummary);
         var failed = results.Where(r => !r.Passed).ToList();
         run.GatedCommit = failed.Count == 0 ? commit : null;
         _store.Save(run);
@@ -860,7 +896,7 @@ public sealed partial class FactoryEngine
         _store.Save(run);
         if (isNew)
         {
-            _store.AddEvent(run.RunId, "pull-request", $"Draft pull request {pr.Url}");
+            Record(run.RunId, "pull-request", $"Draft pull request {pr.Url}");
             _bus.Publish("pull-request", $"{run.RunId}: draft pull request {pr.Url}", run.RunId);
             await SafeCommentAsync(run, context, $"Draft pull request opened: {pr.Url}", cancellationToken);
         }
@@ -966,7 +1002,7 @@ public sealed partial class FactoryEngine
             .ToList();
         foreach (var ignored in written.Where(c => !context.Trusts(c.Author, c.AuthorHasAccess) && _ignoredComments.Add($"{run.RunId}:{c.Id}")))
         {
-            _bus.Publish("answer", $"{run.RunId}: the comment by {ignored.Author} was not forwarded; only people in authorizedUsers answer agents.", run.RunId, "warn");
+            Announce("answer", $"{run.RunId}: the comment by {ignored.Author} was not forwarded; only people in authorizedUsers answer agents.", run.RunId, "warn");
         }
 
         var comments = written.Where(c => context.Trusts(c.Author, c.AuthorHasAccess)).ToList();
@@ -1033,7 +1069,7 @@ public sealed partial class FactoryEngine
             {
                 context.Health.LanePaused = true;
                 _store.SetSetting(LaneKey(context.Name), "true");
-                _bus.Publish("lane", $"Circuit breaker: {context.Health.ConsecutiveFailures} failed runs in a row, the lane of {context.Name} is paused. Resume it with 'specsmelter resume --project {context.Name}'.", level: "warn");
+                Announce("lane", $"Circuit breaker: {context.Health.ConsecutiveFailures} failed runs in a row, the lane of {context.Name} is paused. Resume it with 'specsmelter resume --project {context.Name}'.", level: "warn");
             }
         }
     }
@@ -1072,9 +1108,8 @@ public sealed partial class FactoryEngine
         }
 
         _store.Save(run);
-        _store.AddEvent(run.RunId, "transition", message, from, to);
+        Record(run.RunId, "transition", message, from, to);
         _bus.Publish("transition", $"{run.Project} {run.WorkItemId}: {from} -> {to}. {message}", run.RunId, to == FactoryState.NeedsHuman || to == FactoryState.NeedsInfo ? "warn" : "info");
-        _logger.LogInformation("Run {RunId} {From} -> {To}: {Message}", run.RunId, from, to, message);
 
         if (context is null)
         {
@@ -1092,7 +1127,7 @@ public sealed partial class FactoryEngine
                 run.SignalUnsent = true;
                 run.LastError = "Could not update the ticket's signal: " + ex.Message;
                 _store.Save(run);
-                _bus.Publish("tracker", $"{run.RunId}: {run.LastError}", run.RunId, "error");
+                Announce("tracker", $"{run.RunId}: {run.LastError}", run.RunId, "error");
             }
         }
 
@@ -1106,7 +1141,7 @@ public sealed partial class FactoryEngine
             catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 _logger.LogWarning("Board {Board}: {Message}", board.Name, ex.Message);
-                _bus.Publish("board", $"{run.RunId}: could not move the card on {board.Name}: {ex.Message}", run.RunId, "warn");
+                Announce("board", $"{run.RunId}: could not move the card on {board.Name}: {ex.Message}", run.RunId, "warn");
             }
         }
 
@@ -1132,7 +1167,7 @@ public sealed partial class FactoryEngine
                 _store.Save(run);
             }
 
-            _bus.Publish("tracker", $"{run.RunId}: comment failed, SpecSmelter tries again: {ex.Message}", run.RunId, "error");
+            Announce("tracker", $"{run.RunId}: comment failed, SpecSmelter tries again: {ex.Message}", run.RunId, "error");
         }
     }
 
