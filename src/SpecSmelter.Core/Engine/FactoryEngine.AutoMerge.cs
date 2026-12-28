@@ -11,7 +11,8 @@ namespace SpecSmelter.Core.Engine;
 /// <summary>
 /// Merging without a person. A person releases the change, <see cref="AutoMergeRules"/> decide, and
 /// the host's branch rules have the last word. One merge at a time per project; when the base branch
-/// turns red after one, automatic merging switches itself off.
+/// turns red after one, automatic merging switches itself off. While the base branch is tested after a
+/// merge, the next pull request already takes it in, so that both test runs happen at the same time.
 /// </summary>
 public sealed partial class FactoryEngine
 {
@@ -35,6 +36,19 @@ public sealed partial class FactoryEngine
     private sealed record MergeTurn(string RunId, DateTimeOffset Since);
 
     private sealed record ExpectedChecksRead(ExpectedChecks Checks, DateTimeOffset At);
+
+    /// <summary>Whether red tests of a pull request may come from the base branch it took in.</summary>
+    private enum BaseBlame
+    {
+        /// <summary>The base branch is not the reason; the change is.</summary>
+        No,
+
+        /// <summary>The base branch is red, or its tests have not ended.</summary>
+        Possible,
+
+        /// <summary>The base branch is repaired and was taken in again; the tests start over.</summary>
+        Handled,
+    }
 
     /// <summary>The merge whose effect on the base branch is not known yet.</summary>
     private sealed record MergeWatch(string RunId, string Url, string? Commit, DateTimeOffset Since);
@@ -97,6 +111,8 @@ public sealed partial class FactoryEngine
             return;
         }
 
+        var watch = ReadWatch(context);
+        var merged = watch is null ? null : _store.Get(watch.RunId);
         var facts = new AutoMergeFacts
         {
             Run = run,
@@ -110,7 +126,7 @@ public sealed partial class FactoryEngine
             Changes = await _git.DiffAsync(worktree, context.BaseRef, cancellationToken),
             ChangeId = changeId,
             SwitchedOff = context.Health.AutoMergeOff,
-            MergeInProgress = ReadWatch(context)?.Url,
+            MergeInProgress = watch is null ? null : NameOf(watch, merged),
             Expected = await ExpectedChecksAsync(context, cancellationToken),
         };
         var decision = AutoMergeRules.Decide(facts);
@@ -121,20 +137,27 @@ public sealed partial class FactoryEngine
         }
 
         var behind = await _git.CommitsBehindAsync(worktree, context.BaseRef, cancellationToken);
-        if (!shadow && behind > 0 && record.BranchUpdates >= MaxBranchUpdates && decision.Verdict == AutoMergeVerdict.Passed)
+
+        // The base branch has the last merge, and only its tests are missing: they and those of this pull request can run at the same time.
+        var early = decision.Waits is [MergeWait.BaseTested] && decision.Person.Count == 0 && merged?.State != FactoryState.Published;
+        var update = !shadow && behind > 0 && (early || decision.Verdict == AutoMergeVerdict.Passed);
+        if (update && record.BranchUpdates >= MaxBranchUpdates)
         {
             decision = new AutoMergeDecision([$"The base branch moved on {MaxBranchUpdates} times while this pull request was tested."], []);
+            update = false;
         }
 
-        if (!shadow && behind > 0 && decision.Verdict == AutoMergeVerdict.Passed && await LeftoverFilesAsync(worktree, cancellationToken) is { } leftover)
+        if (update && await LeftoverFilesAsync(worktree, cancellationToken) is { } leftover)
         {
             decision = new AutoMergeDecision([leftover], []);
+            update = false;
         }
 
-        if (!shadow && behind > 0 && decision.Verdict == AutoMergeVerdict.Passed && NextToMerge(context, run) is { } first)
+        if (update && NextToMerge(context, run) is { } first)
         {
             // Only one can be merged next, and that makes the others outdated again.
             decision = new AutoMergeDecision([], [$"Pull request #{first.PullRequestNumber} is merged first. After that, this one is brought up to date and tested again."]) { Waits = [MergeWait.Turn] };
+            update = false;
         }
 
         Decide(run, details, decision);
@@ -144,15 +167,15 @@ public sealed partial class FactoryEngine
             return;
         }
 
-        if (decision.Verdict != AutoMergeVerdict.Passed)
+        if (update)
         {
-            await ReportAsync(run, context, details, decision, null, cancellationToken);
+            await UpdateBranchAsync(run, context, details, worktree, behind, early, cancellationToken);
             return;
         }
 
-        if (behind > 0)
+        if (decision.Verdict != AutoMergeVerdict.Passed)
         {
-            await UpdateBranchAsync(run, context, details, worktree, behind, cancellationToken);
+            await ReportAsync(run, context, details, decision, null, cancellationToken);
             return;
         }
 
@@ -253,7 +276,7 @@ public sealed partial class FactoryEngine
     private async Task ReportAsync(RunRecord run, ProjectContext context, PullRequestDetails details, AutoMergeDecision decision, string? note, CancellationToken cancellationToken)
     {
         var record = run.AutoMerge!;
-        if (decision.Verdict == AutoMergeVerdict.Waiting || details.Checks.Any(c => c.State == CheckState.Pending) || record.Comments >= MaxAutoMergeComments)
+        if (decision.Verdict == AutoMergeVerdict.Waiting || details.SummaryPending || details.Checks.Any(c => c.State == CheckState.Pending) || record.Comments >= MaxAutoMergeComments)
         {
             return;
         }
@@ -297,7 +320,8 @@ public sealed partial class FactoryEngine
     /// <summary>The other pull request that is on its way to the next merge, or null when this one may go.</summary>
     private RunRecord? NextToMerge(ProjectContext context, RunRecord run) =>
         ReadTurn(context) is { } turn && turn.RunId != run.RunId && _time.GetUtcNow() - turn.Since < MergeTurnLasts
-        && _store.Get(turn.RunId) is { State: FactoryState.Published, PullRequestNote: null, AutoMerge: { Verdict: not AutoMergeVerdict.Person, RedCommit: null } } first
+        && _store.Get(turn.RunId) is { State: FactoryState.Published, PullRequestNote: null, AutoMerge: { Verdict: not AutoMergeVerdict.Person } merge } first
+        && (merge.RedCommit is null || merge.UntestedBase is not null)
             ? first
             : null;
 
@@ -305,21 +329,23 @@ public sealed partial class FactoryEngine
         _store.GetSetting(MergeTurnKey(context.Name)) is { } json ? JsonSerializer.Deserialize<MergeTurn>(json, RunStore.Json) : null;
 
     /// <summary>The change has to be tested together with the current base branch before it is merged.</summary>
-    private async Task UpdateBranchAsync(RunRecord run, ProjectContext context, PullRequestDetails details, string worktree, int behind, CancellationToken cancellationToken)
+    /// <param name="untested">The tests on the base branch have not ended yet.</param>
+    private async Task UpdateBranchAsync(RunRecord run, ProjectContext context, PullRequestDetails details, string worktree, int behind, bool untested, CancellationToken cancellationToken)
     {
         if (ReadTurn(context)?.RunId != run.RunId)
         {
             _store.SetSetting(MergeTurnKey(context.Name), JsonSerializer.Serialize(new MergeTurn(run.RunId, _time.GetUtcNow()), RunStore.Json));
         }
 
-        Record(run.RunId, "auto-merge", string.Create(CultureInfo.InvariantCulture, $"The branch is {behind} commit(s) behind {context.BaseRef}; taking them in."));
+        Record(run.RunId, "auto-merge", string.Create(CultureInfo.InvariantCulture, $"The branch is {behind} commit(s) behind {context.BaseRef}; taking them in{(untested ? " while the tests there are still running" : "")}."));
+        run.AutoMerge!.UntestedBase = untested ? await _git.CommitAsync(worktree, context.BaseRef, cancellationToken) : null;
         if (!await _git.MergeBaseAsync(worktree, context.BaseRef, cancellationToken))
         {
             await StartFollowUpAsync(run, context, new FollowUpReasons(Conflict: true, [], []), details, null, cancellationToken);
             return;
         }
 
-        run.AutoMerge!.BranchUpdates++;
+        run.AutoMerge.BranchUpdates++;
         await TestAndPushAsync(run, context, worktree, await _git.CommitAsync(worktree, "HEAD", cancellationToken), cancellationToken);
     }
 
@@ -342,6 +368,11 @@ public sealed partial class FactoryEngine
             _store.Save(run);
         }
 
+        if (record.RedCommit == commit && await JudgeUntestedBaseAsync(run, context, new PullRequestDetails { Status = PullRequestStatus.Open }, cancellationToken) != BaseBlame.No)
+        {
+            return;
+        }
+
         if (record.RedCommit == commit)
         {
             var failures = record.RedGates.Select(g => (g.Name, g.Log)).ToList();
@@ -351,6 +382,61 @@ public sealed partial class FactoryEngine
 
         await PushAsync(run, context, cancellationToken);
     }
+
+    /// <summary>
+    /// A pull request that took in the base branch before the tests there had ended can be red without
+    /// being the reason. The agent has nothing to repair then: SpecSmelter waits for the result, and when
+    /// the base branch was red, it takes in the repaired one.
+    /// </summary>
+    private async Task<BaseBlame> JudgeUntestedBaseAsync(RunRecord run, ProjectContext context, PullRequestDetails details, CancellationToken cancellationToken)
+    {
+        if (run.AutoMerge is not { UntestedBase: { } taken } record)
+        {
+            return BaseBlame.No;
+        }
+
+        if (ReadWatch(context) is not null)
+        {
+            // Ends at the latest after BaseChecksEndWithin.
+            return BaseBlame.Possible;
+        }
+
+        var branch = context.Options.Repository.BaseBranch;
+        if (!(await context.GitHost.GetCommitChecksAsync(branch, taken, cancellationToken)).Any(c => c.State == CheckState.Failed))
+        {
+            record.UntestedBase = null;
+            _store.Save(run);
+            return BaseBlame.No;
+        }
+
+        if (run.WorktreePath is not { } worktree || !Directory.Exists(worktree))
+        {
+            return BaseBlame.Possible;
+        }
+
+        await FetchAsync(context, cancellationToken);
+        var tip = await _git.CommitAsync(worktree, context.BaseRef, cancellationToken);
+        if (tip == taken || record.BranchUpdates >= MaxBranchUpdates)
+        {
+            return BaseBlame.Possible;
+        }
+
+        var checks = await context.GitHost.GetCommitChecksAsync(branch, tip, cancellationToken);
+        if (checks.Count == 0 || checks.Any(c => c.State is CheckState.Failed or CheckState.Pending) || await LeftoverFilesAsync(worktree, cancellationToken) is not null)
+        {
+            return BaseBlame.Possible;
+        }
+
+        await UpdateBranchAsync(run, context, details, worktree, await _git.CommitsBehindAsync(worktree, context.BaseRef, cancellationToken), untested: false, cancellationToken);
+        return BaseBlame.Handled;
+    }
+
+    private void WaitForBase(RunRecord run, ProjectContext context, PullRequestDetails details, MergeWatch watch) =>
+        Decide(run, details, new AutoMergeDecision([],
+            [$"CI is red, but this pull request already contains {context.Options.Repository.BaseBranch} with {NameOf(watch, _store.Get(watch.RunId))}, and the tests there have not ended yet. SpecSmelter waits for them to see where the failure comes from."])
+        { Waits = [MergeWait.BaseTested] });
+
+    private static string NameOf(MergeWatch watch, RunRecord? run) => run?.PullRequestNumber is > 0 and var number ? $"pull request #{number}" : watch.Url;
 
     // ------------------------------------------------------------------ the merge and what follows
 

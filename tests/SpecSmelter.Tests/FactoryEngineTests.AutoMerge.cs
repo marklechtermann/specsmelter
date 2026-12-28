@@ -305,12 +305,139 @@ public sealed partial class FactoryEngineTests
         await f.WorkAsync(TimeSpan.FromMinutes(1));
         Assert.Single(f.Host.Merges);
 
+        // The next one takes in the base branch while that is still tested, and only the next one.
+        Assert.Equal(2, Updates().Sum());
+
         // What CI runs on the base branch is not known yet after the first merge, but it is after the second.
         await f.WorkAsync(TimeSpan.FromMinutes(4));
-        Assert.Equal(2, f.Host.Merges.Count);
-        await f.WorkAsync(TimeSpan.FromMinutes(2));
-        Assert.Equal(3, f.Host.Merges.Count);
         Assert.Equal([1, 1, 1], Updates());
+
+        // Each one was tested together with the merge before it.
+        Assert.Equal(["c1+b1", "c1+b2", "c1+b3"], f.Host.Merges.Select(m => m.Commit));
+    }
+
+    /// <summary>Ticket 12 is merged, the tests on the base branch (b2) are running, and 13 has taken it in already.</summary>
+    private static async Task<Factory> MergedWithTheNextOneUpdatedAsync(bool gates = true)
+    {
+        var f = AutoMerging();
+        f.Host.Expected = new ExpectedChecks([], ["ci"], ["main-ci"], 3);
+        f.Host.HeadOf = pr => f.Store.Recent().Single(r => r.PullRequestNumber == pr.Number).PushedCommit;
+        await f.PublishAsync("12", inSpec: false);
+        await f.PublishAsync("13", inSpec: false);
+        f.Host.BaseChecks["b2"] = [Check("main-ci", CheckState.Pending)];
+        f.Host.OnMerge = () =>
+        {
+            f.Git.BaseTip = "b2";
+            f.Git.UpToDate = [];
+            return new MergeOutcome(Merged: true, Accepted: true);
+        };
+        Release(f);
+        await f.TickWithPollAsync();
+        Assert.Single(f.Host.Merges);
+
+        f.Gate.Outcomes.Enqueue(gates);
+        Release(f, "13");
+        await f.TickWithPollAsync();
+        Assert.Equal((1, "b2"), (Next(f).AutoMerge!.BranchUpdates, Next(f).AutoMerge!.UntestedBase));
+        return f;
+    }
+
+    private static RunRecord Next(Factory f) => f.Store.LastRunFor("demo", "13")!;
+
+    private static void Ci(Factory f, CheckState state) => f.Host.Details = f.Host.Details with { Checks = [Check("ci", state)] };
+
+    [Fact]
+    public async Task The_next_pull_request_is_tested_while_the_base_branch_is_but_merged_only_after_both()
+    {
+        using var f = await MergedWithTheNextOneUpdatedAsync();
+        await f.TickWithPollAsync();
+        Assert.Single(f.Host.Merges);
+        var merge = Next(f).AutoMerge!;
+        Assert.Equal([MergeWait.BaseTested], merge.Waits);
+        Assert.Contains("have not ended yet after the merge of pull request #7.", merge.Reasons.Single(), StringComparison.Ordinal);
+
+        f.Host.BaseChecks["b2"] = [Check("main-ci", CheckState.Passed)];
+        await f.TickWithPollAsync();
+        Assert.Equal([("c1", "squash"), ("c1+b2", "squash")], f.Host.Merges);
+        Assert.Equal((1, null), (Next(f).AutoMerge!.BranchUpdates, Next(f).AutoMerge!.UntestedBase));
+    }
+
+    [Fact]
+    public async Task A_merge_that_the_host_still_works_on_does_not_update_the_next_pull_request()
+    {
+        using var f = AutoMerging();
+        f.Host.HeadOf = pr => f.Store.Recent().Single(r => r.PullRequestNumber == pr.Number).PushedCommit;
+        await f.PublishAsync("12", inSpec: false);
+        await f.PublishAsync("13", inSpec: false);
+        f.Host.OnMerge = () => new MergeOutcome(Merged: false, Accepted: true);
+        Release(f);
+        await f.TickWithPollAsync();
+        f.Git.UpToDate = [];
+        Release(f, "13");
+        await f.TickWithPollAsync();
+        Assert.Equal([MergeWait.BaseTested], Next(f).AutoMerge!.Waits);
+        Assert.Equal(0, Next(f).AutoMerge!.BranchUpdates);
+    }
+
+    [Fact]
+    public async Task Red_ci_goes_to_the_agent_only_when_the_base_branch_is_not_the_reason()
+    {
+        using var f = await MergedWithTheNextOneUpdatedAsync();
+        var sent = f.Runner.Sent.Count;
+        Ci(f, CheckState.Failed);
+        await f.TickWithPollAsync();
+        await f.TickWithPollAsync();
+        Assert.Equal((FactoryState.Published, sent), (Next(f).State, f.Runner.Sent.Count));
+        Assert.Contains("see where the failure comes from", Next(f).AutoMerge!.Reasons.Single(), StringComparison.Ordinal);
+
+        f.Host.BaseChecks["b2"] = [Check("main-ci", CheckState.Passed)];
+        await f.TickWithPollAsync();
+        Assert.Equal((RunPhase.FollowingUp, sent + 1), (Next(f).Phase, f.Runner.Sent.Count));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_red_base_branch_is_no_work_for_the_agent_and_is_taken_in_again_when_it_is_repaired(bool gates)
+    {
+        using var f = await MergedWithTheNextOneUpdatedAsync(gates);
+        var sent = f.Runner.Sent.Count;
+        Ci(f, gates ? CheckState.Failed : CheckState.Passed);
+        Assert.Equal(gates, Next(f).AutoMerge!.RedCommit is null);
+        f.Host.BaseChecks["b2"] = [Check("main-ci", CheckState.Failed)];
+        await f.TickWithPollAsync();
+        await f.TickWithPollAsync();
+        Assert.Contains("main-ci", f.Context.Health.AutoMergeOff, StringComparison.Ordinal);
+        Assert.Equal((FactoryState.Published, 1), (Next(f).State, Next(f).AutoMerge!.BranchUpdates));
+
+        // Somebody repairs it. Its tests have to end first.
+        f.Git.BaseTip = "b3";
+        f.Git.UpToDate = [];
+        f.Host.BaseChecks["b3"] = [Check("main-ci", CheckState.Pending)];
+        await f.TickWithPollAsync();
+        Assert.Equal(1, Next(f).AutoMerge!.BranchUpdates);
+        f.Host.BaseChecks["b3"] = [Check("main-ci", CheckState.Passed)];
+        await f.TickWithPollAsync();
+        Assert.Equal((2, null), (Next(f).AutoMerge!.BranchUpdates, Next(f).AutoMerge!.UntestedBase));
+
+        Ci(f, CheckState.Passed);
+        Assert.True(f.Engine.ResumeLane("demo"));
+        await f.TickWithPollAsync();
+        Assert.Equal((2, "c1+b2+b3"), (f.Host.Merges.Count, f.Host.Merges[^1].Commit));
+        Assert.Equal(sent, f.Runner.Sent.Count);
+    }
+
+    [Fact]
+    public async Task Red_gates_on_an_untested_base_branch_wait_for_its_tests()
+    {
+        using var f = await MergedWithTheNextOneUpdatedAsync(gates: false);
+        var (sent, gates) = (f.Runner.Sent.Count, f.Gate.Calls);
+        await f.TickWithPollAsync();
+        Assert.Equal((FactoryState.Published, sent, gates), (Next(f).State, f.Runner.Sent.Count, f.Gate.Calls));
+
+        f.Host.BaseChecks["b2"] = [Check("main-ci", CheckState.Passed)];
+        await f.TickWithPollAsync();
+        Assert.Equal((RunPhase.FollowingUp, sent + 1, gates), (Next(f).Phase, f.Runner.Sent.Count, f.Gate.Calls));
     }
 
     [Fact]
@@ -649,6 +776,11 @@ public sealed partial class FactoryEngineTests
         Assert.Equal(AutoMergeVerdict.Waiting, AutoMergeRules.Decide(f with { PullRequest = f.PullRequest with { Checks = [Check("ci", CheckState.Pending)] } }).Verdict);
         Assert.Equal(AutoMergeVerdict.Waiting, AutoMergeRules.Decide(f with { PullRequest = f.PullRequest with { HasConflicts = null } }).Verdict);
         Assert.Equal(AutoMergeVerdict.Waiting, AutoMergeRules.Decide(f with { BaseChecks = [Check("ci", CheckState.Failed)] }).Verdict);
-        Assert.Equal(AutoMergeVerdict.Waiting, AutoMergeRules.Decide(f with { MergeInProgress = "https://example.test/o/r/pull/6" }).Verdict);
+        Assert.Equal([MergeWait.Host], AutoMergeRules.Decide(f with { PullRequest = f.PullRequest with { SummaryPending = true } }).Waits);
+
+        // Right after a merge the host works out every pull request again. The reason to wait is the merge.
+        var merged = AutoMergeRules.Decide(f with { MergeInProgress = "pull request #6", PullRequest = f.PullRequest with { HasConflicts = null, SummaryPending = true } });
+        Assert.Equal(AutoMergeVerdict.Waiting, merged.Verdict);
+        Assert.Contains("after the merge of pull request #6", Assert.Single(merged.Waiting), StringComparison.Ordinal);
     }
 }

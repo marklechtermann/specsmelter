@@ -80,14 +80,27 @@ public sealed partial class FactoryEngine
         }
 
         NoteChecks(run, details);
+        var blame = await JudgeUntestedBaseAsync(run, context, details, cancellationToken);
+        if (blame == BaseBlame.Handled)
+        {
+            return;
+        }
+
+        var blamesBase = blame == BaseBlame.Possible && details.Checks.Any(c => c.State == CheckState.Failed);
         if (_config.Factory.PullRequestRounds > 0)
         {
-            var (reasons, latest) = FindFollowUp(run, context, details);
+            var (reasons, latest) = FindFollowUp(run, context, details, blamesBase);
             if (reasons is not null)
             {
                 await StartFollowUpAsync(run, context, reasons, details, latest, cancellationToken);
                 return;
             }
+        }
+
+        if (blamesBase && ReadWatch(context) is { } watch)
+        {
+            WaitForBase(run, context, details, watch);
+            return;
         }
 
         if (context.Options.AutoMerge.Enabled && details.Status == PullRequestStatus.Open)
@@ -97,10 +110,11 @@ public sealed partial class FactoryEngine
     }
 
     /// <summary>What the agent has to do about the pull request, or null. Pure over the details, so it is cheap at every poll.</summary>
-    private (FollowUpReasons? Reasons, DateTimeOffset? Latest) FindFollowUp(RunRecord run, ProjectContext context, PullRequestDetails details)
+    /// <param name="blamesBase">Red checks may be the fault of the base branch, so they are no work for the agent.</param>
+    private (FollowUpReasons? Reasons, DateTimeOffset? Latest) FindFollowUp(RunRecord run, ProjectContext context, PullRequestDetails details, bool blamesBase)
     {
         // Wait for all checks, so the agent sees every failure at once.
-        var failures = details.Checks.Any(c => c.State == CheckState.Pending)
+        var failures = blamesBase || details.Checks.Any(c => c.State == CheckState.Pending)
             ? []
             : details.Checks.Where(c => c.State == CheckState.Failed).Select(c => (c.Name, Log: "")).ToList();
 

@@ -104,6 +104,18 @@ public sealed class RunProgressTests
     }
 
     [Fact]
+    public void A_pull_request_that_has_the_base_branch_already_only_waits_for_its_tests()
+    {
+        var merge = new AutoMergeRecord { Commit = "c1", Waits = [MergeWait.BaseTested], Reasons = ["Because."], UntestedBase = "b1" };
+        var progress = RunProgress.Of(Run(FactoryState.Published, RunPhase.WaitingForMerge, merge), Project(), new SignalOptions(), waitsForCi: false)!;
+        Assert.Equal(("Waiting for the tests on trunk", "Because.", "Merge into trunk."), (progress.Now, progress.Detail, progress.Next));
+
+        merge.RedCommit = "c2";
+        progress = RunProgress.Of(Run(FactoryState.Published, RunPhase.WaitingForMerge, merge), Project(), new SignalOptions(), waitsForCi: false)!;
+        Assert.Contains("If trunk is green, the agent repairs the change", progress.Next, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void A_verdict_about_an_older_commit_is_not_shown()
     {
         var merge = new AutoMergeRecord { Commit = "c0", Verdict = AutoMergeVerdict.Passed, BranchUpdates = 1 };

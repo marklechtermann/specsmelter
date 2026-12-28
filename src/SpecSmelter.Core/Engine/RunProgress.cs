@@ -138,6 +138,13 @@ public sealed record RunProgress(
             return At(ci, "Waiting for CI", "SpecSmelter just pushed a new commit to the pull request.", mergeIt) with { AtNextPoll = true };
         }
 
+        if (merge.RedCommit is not null && merge.UntestedBase is not null)
+        {
+            return At(Merge, $"Waiting for the tests on {main}", $"The change does not pass the gates together with the current {main}, whose own tests have not passed yet. SpecSmelter waits to see where the failure comes from.",
+                $"If {main} is green, the agent repairs the change. If not, SpecSmelter takes in {main} again when it is repaired.") with
+            { AtNextPoll = true };
+        }
+
         if (merge.RedCommit is not null)
         {
             return At(Merge, "Waiting for a free agent", $"The change does not pass the gates together with the current {main}. The agent repairs it as soon as another run makes room.", "Run the gates again.") with { AtNextPoll = true };
@@ -163,6 +170,7 @@ public sealed record RunProgress(
 
         return (waits switch
         {
+            _ when waits.Contains(MergeWait.BaseTested) && merge.UntestedBase is not null => At(Merge, $"Waiting for the tests on {main}", reasons, mergeIt),
             _ when waits.Contains(MergeWait.BaseTested) => At(Merge, $"Waiting for the tests on {main}", $"Another pull request was just merged. Before the next merge, SpecSmelter waits until the tests on {main} have passed.", catchUp),
             _ when waits.Contains(MergeWait.Turn) => At(Merge, "Waiting for its turn to be merged", reasons, catchUp),
             _ when waits.Contains(MergeWait.ChecksRunning) => At(ci, "CI is testing the pull request", reasons, mergeIt),

@@ -40,7 +40,7 @@ public sealed record AutoMergeFacts
     /// <summary>Why automatic merging is switched off for the project right now.</summary>
     public string? SwitchedOff { get; init; }
 
-    /// <summary>A merge of this project whose result on the base branch is not known yet.</summary>
+    /// <summary>A merge of this project whose result on the base branch is not known yet, for example "pull request #7".</summary>
     public string? MergeInProgress { get; init; }
 
     /// <summary>The checks a commit of this project should get.</summary>
@@ -190,7 +190,8 @@ public static class AutoMergeRules
 
         if (facts.MergeInProgress is not null)
         {
-            Wait(MergeWait.BaseTested, $"The base branch is still being tested after the merge of {facts.MergeInProgress}.");
+            var main = facts.Project.Repository.BaseBranch is { Length: > 0 } branch ? branch : "the base branch";
+            Wait(MergeWait.BaseTested, $"The tests on {main} have not ended yet after the merge of {facts.MergeInProgress}. The next merge follows when they are green.");
         }
 
         // 5. Nobody asked for something.
@@ -214,8 +215,9 @@ public static class AutoMergeRules
         {
             person.Add("The pull request conflicts with the base branch.");
         }
-        else if (pr.HasConflicts is null)
+        else if ((pr.HasConflicts is null || pr.SummaryPending) && waiting.Count == 0)
         {
+            // Hosts work this out again for every open pull request after each merge. Next to another reason it only confuses.
             Wait(MergeWait.Host, "The host still checks whether the pull request can be merged.");
         }
 

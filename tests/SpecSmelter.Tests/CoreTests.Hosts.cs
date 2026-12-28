@@ -148,6 +148,12 @@ public sealed class GitHubHostTests
 
         Assert.Equal([CheckState.Passed], (await Host(Http("CLEAN")).GetPullRequestAsync(Pr, Factory.Ct)).Checks.Select(c => c.State));
         Assert.Equal([CheckState.Passed, CheckState.Pending], (await Host(Http("UNSTABLE")).GetPullRequestAsync(Pr, Factory.Ct)).Checks.Select(c => c.State));
+
+        // After every merge GitHub works out its summary again. That is no sign of another check.
+        var unknown = await Host(Http("UNKNOWN")).GetPullRequestAsync(Pr, Factory.Ct);
+        Assert.Equal([CheckState.Passed], unknown.Checks.Select(c => c.State));
+        Assert.True(unknown.SummaryPending);
+        Assert.False((await Host(Http("CLEAN")).GetPullRequestAsync(Pr, Factory.Ct)).SummaryPending);
     }
 
     [Fact]

@@ -105,7 +105,7 @@ specsmelter demo
 1. It checks that the base branch allows an automatic merge. If something is missing, it asks and then writes it into your clone: `autoMerge.mode: on` in `factory.yaml`, and a tiny CI workflow, because SpecSmelter never merges without a CI check. Commit and push both, then run the command again.
 2. After asking you, it creates three tickets and sets `auto-merge` and `ready-for-agent` on each of them with your login. The tickets are independent: there is no spec above them, each one contains its own specification. Each lets an agent write the current time into one file: `test1.txt`, `test2.txt` and `test3.txt`. If a file exists already, its content is replaced, so you can repeat the demo.
 3. The factory works on the tickets at the same time, as far as `factory.maxParallelRuns` in the machine config allows (default 2; set it to 3 to see all of them at once).
-4. It merges the pull requests one after the other. After each merge it waits for CI on the base branch, takes the new base branch into the next pull request and tests that again.
+4. It merges the pull requests one after the other. After each merge it takes the new base branch into the next pull request and tests that again. The next merge follows when CI is green on both.
 
 The merge also needs two different models for implementing and reviewing, see [the rules](#automatic-merging). With `--no-auto-merge` the demo leaves the settings alone, and you merge the pull requests yourself. The runs cost tokens like any other run. Afterwards delete the files and the workflow if you do not want them. Set `autoMerge.mode` back if the repository should not keep it.
 
@@ -659,7 +659,7 @@ These are yours to set:
 
 If a rule says no, the pull request waits for a person, and one comment names the reasons. Without `auto-merge` on the ticket or spec there is no comment; that is the normal case.
 
-SpecSmelter merges one pull request of a project at a time. When several are ready, one is brought up to date with the base branch, tested and merged; the others wait for their turn, so CI does not run for nothing. After a merge SpecSmelter watches CI on the base branch before it goes on.
+SpecSmelter merges one pull request of a project at a time. When several are ready, one is brought up to date with the base branch, tested and merged; the others wait for their turn, so CI does not run for nothing. After a merge SpecSmelter watches CI on the base branch. Meanwhile the next pull request already takes in the new base branch, so both are tested at the same time; it is merged only when both are green. If it turns red before the result of the base branch is known, the agent does not start yet, because the failure may come from there. If the base branch is the reason, SpecSmelter takes in the repaired one and tests again.
 
 Hosts show a check only when it starts, so a pull request that looks green may still get more of them. SpecSmelter therefore collects which checks to expect. It merges as soon as all of these are there and everything is green:
 

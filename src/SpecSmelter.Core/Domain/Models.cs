@@ -423,6 +423,12 @@ public sealed class AutoMergeRecord
     /// <summary>How often SpecSmelter merged the base branch into this pull request.</summary>
     public int BranchUpdates { get; set; }
 
+    /// <summary>
+    /// The commit of the base branch that was taken in before its own tests had ended. As long as it is
+    /// set, red tests of this pull request may be the fault of the base branch.
+    /// </summary>
+    public string? UntestedBase { get; set; }
+
     /// <summary>A commit in the worktree whose gates are red. It goes to the agent as soon as a run slot is free.</summary>
     public string? RedCommit { get; set; }
 

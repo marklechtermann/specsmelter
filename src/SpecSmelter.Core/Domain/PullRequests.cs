@@ -30,6 +30,12 @@ public sealed record PullRequestDetails
     /// <summary>Set when the checks could not be read completely, for example because the token lacks a permission.</summary>
     public string? ChecksProblem { get; init; }
 
+    /// <summary>
+    /// The host has not summed up the pull request yet, for example right after a merge into the base
+    /// branch. Until then a check that the token cannot read may be running or red.
+    /// </summary>
+    public bool SummaryPending { get; init; }
+
     public IReadOnlyList<string> Labels { get; init; } = [];
 
     /// <summary>What people wrote on the pull request, oldest first. Comments of SpecSmelter are not in it.</summary>

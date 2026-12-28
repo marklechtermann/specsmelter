@@ -46,6 +46,20 @@ public sealed partial class FactoryEngineTests
     }
 
     [Fact]
+    public async Task Green_checks_count_only_when_the_host_has_summed_them_up()
+    {
+        using var f = await DraftAsync([Check(CheckState.Pending)]);
+        f.Host.Details = f.Host.Details with { Checks = [Check(CheckState.Passed)], SummaryPending = true };
+        await f.TickWithPollAsync();
+        Assert.Equal("The host has not summed up the checks of the pull request yet.", f.SingleRun().ChecksNote);
+        Assert.Equal(0, ReviewsStarted(f));
+
+        f.Host.Details = f.Host.Details with { SummaryPending = false };
+        await f.TickWithPollAsync();
+        Assert.Equal(1, ReviewsStarted(f));
+    }
+
+    [Fact]
     public async Task Red_CI_goes_back_to_the_agent_without_a_review()
     {
         using var f = await DraftAsync([Check(CheckState.Failed)]);

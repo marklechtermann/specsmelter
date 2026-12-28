@@ -391,16 +391,18 @@ public sealed class GitHubHost : IGitHost
         }
 
         var (checks, problem, _) = await ChecksAsync(details.HeadCommit, cancellationToken);
-        return details with { Checks = WithUnseen(checks, (result?["data"]?["repository"]?["pullRequest"]).Str("mergeStateStatus")), ChecksProblem = problem };
+        var mergeState = (result?["data"]?["repository"]?["pullRequest"]).Str("mergeStateStatus");
+        return details with { Checks = WithUnseen(checks, mergeState), ChecksProblem = problem, SummaryPending = mergeState is "UNKNOWN" or "" };
     }
 
     /// <summary>
     /// Fine-grained tokens cannot read the checks of other apps, but GitHub's own summary of the pull
     /// request covers them. When everything SpecSmelter sees is green and the summary is not, a check is
-    /// running or red that it cannot see. Public for tests.
+    /// running or red that it cannot see. A summary that is not there yet says nothing about checks, see
+    /// <see cref="PullRequestDetails.SummaryPending"/>. Public for tests.
     /// </summary>
     public static IReadOnlyList<CheckInfo> WithUnseen(IReadOnlyList<CheckInfo> checks, string mergeState) =>
-        mergeState is not ("UNSTABLE" or "UNKNOWN" or "") || checks.Any(c => c.State is not (CheckState.Passed or CheckState.Skipped))
+        mergeState != "UNSTABLE" || checks.Any(c => c.State is not (CheckState.Passed or CheckState.Skipped))
             ? checks
             : [.. checks, new CheckInfo("unseen", UnseenCheck, CheckState.Pending)];
 
