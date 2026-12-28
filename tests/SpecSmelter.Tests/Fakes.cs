@@ -62,8 +62,14 @@ internal sealed class FakeTracker : ITracker
     /// <summary>Only the search for ready tickets fails.</summary>
     public bool SearchFails { get; set; }
 
-    public Task<IReadOnlyList<WorkItem>> FindReadyAsync(CancellationToken cancellationToken) =>
-        SearchFails ? throw new TrackerException("503 Service Unavailable") : Task.FromResult<IReadOnlyList<WorkItem>>(Items.Values.Where(i => i.HasTag(Signals.Ready)).OrderBy(i => i.Id, StringComparer.Ordinal).ToList());
+    /// <summary>Happens before the search for ready tickets answers.</summary>
+    public Action Searching { get; set; } = () => { };
+
+    public Task<IReadOnlyList<WorkItem>> FindReadyAsync(CancellationToken cancellationToken)
+    {
+        Searching();
+        return SearchFails ? throw new TrackerException("503 Service Unavailable") : Task.FromResult<IReadOnlyList<WorkItem>>(Items.Values.Where(i => i.HasTag(Signals.Ready)).OrderBy(i => i.Id, StringComparer.Ordinal).ToList());
+    }
 
     public Task<WorkItem> GetAsync(string id, CancellationToken cancellationToken) =>
         Items.TryGetValue(id, out var item) ? Task.FromResult(item) : throw new TrackerException($"no item {id}");
@@ -230,10 +236,19 @@ internal sealed class FakeGitHost : IGitHost
 
     public Func<MergeOutcome>? OnMerge { get; set; }
 
-    public Task<PullRequestDetails> GetPullRequestAsync(PullRequestInfo pullRequest, CancellationToken cancellationToken) =>
-        Task.FromResult(HeadOf is not null
+    /// <summary>The connection breaks after the host did what it was asked for.</summary>
+    public bool MergeAnswerLost { get; set; }
+
+    /// <summary>What has to happen before the host answers a question about a pull request, by its number.</summary>
+    public Func<int, CancellationToken, Task> BeforeAnswer { get; set; } = (_, _) => Task.CompletedTask;
+
+    public async Task<PullRequestDetails> GetPullRequestAsync(PullRequestInfo pullRequest, CancellationToken cancellationToken)
+    {
+        await BeforeAnswer(pullRequest.Number, cancellationToken);
+        return HeadOf is not null
             ? Details with { Status = _merged.Contains(pullRequest.Url) ? PullRequestStatus.Merged : PullRequestStatus.Open, HeadCommit = HeadOf(pullRequest) ?? "" }
-            : Details with { Status = Status, HeadCommit = Details.HeadCommit.Length > 0 ? Details.HeadCommit : Head() });
+            : Details with { Status = Status, HeadCommit = Details.HeadCommit.Length > 0 ? Details.HeadCommit : Head() };
+    }
 
     public Task<IReadOnlyList<CheckInfo>> GetCommitChecksAsync(string branch, string commit, CancellationToken cancellationToken) =>
         Task.FromResult<IReadOnlyList<CheckInfo>>(BaseChecks.TryGetValue(commit, out var checks) ? checks : []);
@@ -254,7 +269,7 @@ internal sealed class FakeGitHost : IGitHost
             _merged.Add(pullRequest.Url);
         }
 
-        return Task.FromResult(outcome);
+        return MergeAnswerLost ? throw new HttpRequestException("The connection broke.") : Task.FromResult(outcome);
     }
 
     public Task<string> VerifyAsync(CancellationToken cancellationToken) => Task.FromResult("ok");
@@ -356,6 +371,14 @@ internal sealed class FakeRunner(string root) : IRunner
 
     public string? NeedsPerson { get; set; }
 
+    /// <summary>The implementer of one ticket ends its turn.</summary>
+    public void FinishImplementationOf(string ticket)
+    {
+        var handle = Starts.Last(s => s.Request.Role == AgentRole.Implement && s.Request.Title.Contains($"#{ticket} ", StringComparison.Ordinal)).Handle;
+        WriteJson(handle, AgentResult.RelativePath, new { status = "done", summary = "Implemented it." });
+        Set(handle, RunnerActivity.Finished);
+    }
+
     /// <summary>The implementer ends its turn and leaves a result file.</summary>
     public void FinishImplementation(string status = "done", string summary = "Implemented it.", string? blockedReason = null, params string[] questions)
     {
@@ -405,8 +428,12 @@ internal sealed class FakeGate : IScriptGate
 
     public int Calls { get; private set; }
 
-    public Task<IReadOnlyList<GateResult>> RunAsync(string worktree, ProjectOptions project, string logDirectory, int round, CancellationToken cancellationToken)
+    /// <summary>What has to happen before the gates end.</summary>
+    public Func<CancellationToken, Task> BeforeEnd { get; set; } = _ => Task.CompletedTask;
+
+    public async Task<IReadOnlyList<GateResult>> RunAsync(string worktree, ProjectOptions project, string logDirectory, int round, CancellationToken cancellationToken)
     {
+        await BeforeEnd(cancellationToken);
         Calls++;
         var passed = Outcomes.Count == 0 || Outcomes.Dequeue();
         IReadOnlyList<GateResult> results =
@@ -414,7 +441,7 @@ internal sealed class FakeGate : IScriptGate
             new GateResult("build", "dotnet build", 0, false, TimeSpan.FromSeconds(3), "Build succeeded.", Path.Combine(logDirectory, "build.log")),
             new GateResult("test", "dotnet test", passed ? 0 : 1, false, TimeSpan.FromSeconds(5), passed ? "Passed: 12" : "Failed HelloTests.Greets", Path.Combine(logDirectory, "test.log")),
         ];
-        return Task.FromResult(results);
+        return results;
     }
 }
 
@@ -505,10 +532,12 @@ internal sealed class FakeGit : IGit
         return Task.FromResult(!MergeConflicts);
     }
 
+    public bool FetchFails { get; set; }
+
     public Task FetchAsync(string repository, string remote, string? hostUrl, AccessToken? token, CancellationToken cancellationToken)
     {
         Fetches++;
-        return Task.CompletedTask;
+        return FetchFails ? throw new GitException("the remote end hung up unexpectedly") : Task.CompletedTask;
     }
 
     public Task<string?> RemoteUrlAsync(string repository, string remote, CancellationToken cancellationToken) => Task.FromResult<string?>("https://example.test/o/r.git");
@@ -541,6 +570,8 @@ internal sealed class FakeGit : IGit
 /// <summary>Keeps the lines of the log.</summary>
 internal sealed class ListLogger : ILogger
 {
+    private readonly Lock _sync = new();
+
     public List<string> Lines { get; } = [];
 
     public IDisposable? BeginScope<TState>(TState state)
@@ -548,8 +579,13 @@ internal sealed class ListLogger : ILogger
 
     public bool IsEnabled(LogLevel logLevel) => true;
 
-    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
-        Lines.Add($"{logLevel}: {formatter(state, exception)}");
+    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+    {
+        lock (_sync)
+        {
+            Lines.Add($"{logLevel}: {formatter(state, exception)}");
+        }
+    }
 }
 
 /// <summary>A complete factory with fakes around the real engine, store and state machine.</summary>

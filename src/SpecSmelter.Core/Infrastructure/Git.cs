@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace SpecSmelter.Core.Infrastructure;
 
@@ -62,7 +63,7 @@ public interface IGit
 /// <summary>One changed file. Binary files count no lines.</summary>
 public sealed record DiffEntry(string Path, int Added, int Deleted, bool IsDeleted = false);
 
-public sealed class Git(IProcessRunner processes) : IGit
+public sealed partial class Git(IProcessRunner processes) : IGit
 {
     public Task<ProcessResult> RunAsync(string workingDirectory, IReadOnlyList<string> arguments, CancellationToken cancellationToken, TimeSpan? timeout = null) =>
         RunAsync(workingDirectory, arguments, null, cancellationToken, timeout);
@@ -164,8 +165,14 @@ public sealed class Git(IProcessRunner processes) : IGit
         }
 
         var error = AsksForLogin(withToken) ? $"the host did not accept SpecSmelter's token ({token!.Source})." : withToken;
-        return AsksForLogin(plain) || plain == withToken ? error : $"{error}\n(With SpecSmelter's token. Without it: {plain})";
+        return AsksForLogin(plain) || Same(plain, withToken) ? error : $"{error}\n(With SpecSmelter's token. Without it: {plain})";
     }
+
+    /// <summary>Git names the time that a connection took, which differs from try to try.</summary>
+    private static bool Same(string one, string other) => DurationRegex().Replace(one, "") == DurationRegex().Replace(other, "");
+
+    [GeneratedRegex(@" after \d+ ms")]
+    private static partial Regex DurationRegex();
 
     private static bool AsksForLogin(string error) => error.Contains("could not read Username", StringComparison.Ordinal);
 

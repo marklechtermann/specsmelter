@@ -107,10 +107,17 @@ public sealed class FactoryOptions
     public int ReviewRounds { get; set; } = 3;
 
     /// <summary>
-    /// Follow-up rounds after the pull request is published: red CI, change requests and conflicts go
-    /// back to the agent, at most this often. 0 leaves a published pull request to people.
+    /// Follow-up rounds after the pull request is published: red CI and change requests go back to the
+    /// agent, at most this often. 0 leaves a published pull request to people, also with a conflict.
     /// </summary>
     public int PullRequestRounds { get; set; } = 3;
+
+    /// <summary>
+    /// How often the agent resolves a conflict of one pull request with the base branch. Counted on its
+    /// own: with several open pull requests every merge can cause the next conflict, and that is no
+    /// mistake of the agent.
+    /// </summary>
+    public int ConflictRounds { get; set; } = 5;
 
     /// <summary>How long a run waits when the agent's usage limit is reached, before it tries again.</summary>
     public int UsageLimitWaitMinutes { get; set; } = 30;

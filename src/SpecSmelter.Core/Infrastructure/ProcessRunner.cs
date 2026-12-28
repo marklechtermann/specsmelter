@@ -100,10 +100,19 @@ public interface IProcessRunner
     Task<ProcessResult> RunAsync(ProcessSpec spec, CancellationToken cancellationToken = default);
 }
 
-/// <summary>Runs external commands without a shell, with a timeout and captured output.</summary>
+/// <summary>
+/// Runs external commands without a shell, with a timeout and captured output. The command counts, not
+/// what it leaves behind: a build server that it started in the background may keep the output open for hours.
+/// </summary>
 public sealed class ProcessRunner : IProcessRunner
 {
     public static readonly ProcessRunner Instance = new();
+
+    /// <summary>How long the rest of the output may take after the command ended.</summary>
+    private static readonly TimeSpan OutputEndsWithin = TimeSpan.FromSeconds(5);
+
+    /// <summary>How long a killed command may take to disappear.</summary>
+    private static readonly TimeSpan KillEndsWithin = TimeSpan.FromSeconds(10);
 
     public async Task<ProcessResult> RunAsync(ProcessSpec spec, CancellationToken cancellationToken = default)
     {
@@ -153,8 +162,11 @@ public sealed class ProcessRunner : IProcessRunner
         }
 
         var logLock = new object();
+        var closed = false;
         var stopwatch = Stopwatch.StartNew();
         using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
+        var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        process.Exited += (_, _) => exited.TrySetResult();
         process.OutputDataReceived += (_, e) => Append(stdout, e.Data);
         process.ErrorDataReceived += (_, e) => Append(stderr, e.Data);
 
@@ -176,46 +188,33 @@ public sealed class ProcessRunner : IProcessRunner
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
 
-        try
-        {
-            if (spec.StandardInput is not null)
-            {
-                await process.StandardInput.WriteAsync(spec.StandardInput.AsMemory(), cancellationToken);
-            }
-
-            process.StandardInput.Close();
-        }
-        catch (IOException)
-        {
-            // The process exited before reading its input.
-        }
-
         var timedOut = false;
         using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
             timeout.CancelAfter(spec.Timeout);
             try
             {
-                await process.WaitForExitAsync(timeout.Token);
+                await WriteInputAsync(process, spec.StandardInput).WaitAsync(timeout.Token);
+                await exited.Task.WaitAsync(timeout.Token);
             }
             catch (OperationCanceledException)
             {
                 timedOut = !cancellationToken.IsCancellationRequested;
                 TryKill(process);
-                await process.WaitForExitAsync(CancellationToken.None);
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    log?.Dispose();
-                    throw;
-                }
+                await Task.WhenAny(exited.Task, Task.Delay(KillEndsWithin, CancellationToken.None));
             }
         }
 
-        // Flush the async readers.
-        process.WaitForExit();
-        log?.Dispose();
+        // Also waits for the end of the output, which comes only when nobody has it open any more.
+        await Task.WhenAny(process.WaitForExitAsync(CancellationToken.None), Task.Delay(OutputEndsWithin, CancellationToken.None));
+        lock (logLock)
+        {
+            closed = true;
+            log?.Dispose();
+        }
 
-        return new ProcessResult(timedOut ? -1 : process.ExitCode, stdout.ToString().TrimEnd(), stderr.ToString().TrimEnd(), timedOut, stopwatch.Elapsed);
+        cancellationToken.ThrowIfCancellationRequested();
+        return new ProcessResult(timedOut || !exited.Task.IsCompleted ? -1 : process.ExitCode, stdout.ToString().TrimEnd(), stderr.ToString().TrimEnd(), timedOut, stopwatch.Elapsed);
 
         void Append(StringBuilder target, string? line)
         {
@@ -226,9 +225,32 @@ public sealed class ProcessRunner : IProcessRunner
 
             lock (logLock)
             {
+                if (closed)
+                {
+                    return;
+                }
+
                 target.AppendLine(line);
                 log?.WriteLine(line);
             }
+        }
+    }
+
+    /// <summary>A command that does not read a long input blocks this, so the caller limits it.</summary>
+    private static async Task WriteInputAsync(Process process, string? input)
+    {
+        try
+        {
+            if (input is not null)
+            {
+                await process.StandardInput.WriteAsync(input);
+            }
+
+            process.StandardInput.Close();
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            // The process exited before reading its input.
         }
     }
 

@@ -511,6 +511,10 @@ One poll cycle (every 60 seconds by default):
 9. **Publish.** After an approving review and green CI, the pull request leaves draft (`pr-published`). SpecSmelter keeps an eye on it; see [below](#after-the-pull-request-is-published). Your branch policies and reviewers have the last word on the merge.
 10. **Done.** When the pull request is merged, the run ends and the factory labels are removed. The headless runner deletes its worktrees; T3 Code keeps its threads as the record of the run. A closed pull request goes to `needs-human`.
 
+**One round.** Between two polls SpecSmelter looks at its runs every 10 seconds. A round takes one step with every run, with all of them at the same time, and ends when the last step has ended. So a run never has two steps at once, and a slow ticket does not add its time to the others; but the next round waits for it. While a pull request only waits for CI or for the host, SpecSmelter asks about it in every round, for up to ten minutes after a push or a merge. After that it asks at every poll. `specsmelter poll`, or "Poll now" in the dashboard, polls at once, or right after the round that is at work.
+
+These things still go one by one: git commands that write to the same clone, and the decision which pull request of a project is merged next. A step that fails changes nothing for the other runs. The next round tries it again from the run record, and a step that hangs is stopped after 30 minutes plus the time limits of the gates.
+
 Agents often notice things outside their ticket. They leave them alone and name them; SpecSmelter posts them as a comment on the ticket, and you decide whether they become a ticket.
 
 Guard rails: a run that exceeds `runTimeoutMinutes` is stopped and goes to `needs-human`. When an agent reaches its usage limit, the run waits and tries again every `usageLimitWaitMinutes`; that is not counted as a failure. When SpecSmelter or the machine restarts during a run, the agent continues in the same worktree. After `failuresBeforePause` failed runs in a row, the project's lane pauses until you resume it (circuit breaker). Setting `ready-for-agent` again on a ticket in `needs-human` or `needs-info` starts a fresh run.
@@ -530,7 +534,7 @@ Put the checks of your project into CI. It is the place that people and agents s
 - **The wait has a limit.** If no check starts within two minutes, if CI skips every check, or if it does not end within `factory.checksWaitMinutes` (default 60), the run goes on without a result, and the ticket says so. An automatic merge still needs green CI. When SpecSmelter sees that earlier pull requests of the repository had no checks, it does not wait.
 - **`ciBeforeReview: true`** in `factory.yaml` starts the reviews only when CI is green. That takes longer, but saves tokens if your CI is quick and often red, or if the project has many reviews.
 
-`gates` in `factory.yaml` are optional: commands that SpecSmelter runs on its own machine before it pushes. Use them if the project has no CI, or for a quick check in front of a slow one. The agent gets the commands too and runs them before it reports that it is done. When CI keeps finding the same kind of mistake, describe the rule in `AGENTS.md`, so that agents know it from the start.
+`gates` in `factory.yaml` are optional: commands that SpecSmelter runs on its own machine before it pushes. Use them if the project has no CI, or for a quick check in front of a slow one. The agent gets the commands too and runs them before it reports that it is done. The gates of different tickets can run at the same time, each in its own worktree, just like the tests that the agents run themselves. So they must not share a port or a database. When CI keeps finding the same kind of mistake, describe the rule in `AGENTS.md`, so that agents know it from the start.
 
 ### Several reviews
 
@@ -620,10 +624,10 @@ A published pull request is often not finished yet: CI fails, a reviewer asks fo
 | A CI check fails | Waits until all checks have ended, then sends the names and logs of the failed ones. |
 | A person requests changes or comments on the code | Waits until there is no new comment for three minutes, then sends them all at once. |
 | A comment in the conversation starts with `/agent` | Sends it. Other comments in the conversation stay between people. |
-| The pull request conflicts with the base branch | Lets the agent merge the base branch and resolve the conflict. |
+| The pull request conflicts with the base branch | Lets the agent merge the base branch and resolve the conflict. When another merge causes the next conflict, it does so again. |
 | A person pushes to the branch | Stays out of it from then on. |
 
-Only people in `authorizedUsers` reach the agent this way; without a list, everybody with rights on the repository. Every follow-up goes through the gates, CI and a new review. After `pullRequestRounds` follow-ups (default 3, `0` switches them off) the ticket goes to `needs-human`.
+Only people in `authorizedUsers` reach the agent this way; without a list, everybody with rights on the repository. Every follow-up goes through the gates, CI and a new review. After `pullRequestRounds` follow-ups (default 3, `0` switches them off) the ticket goes to `needs-human`. Rounds that only resolve a conflict count on their own, up to `conflictRounds` (default 5): with several open pull requests every merge can cause the next conflict, and that is no mistake of the agent.
 
 ## Automatic merging
 
@@ -660,6 +664,8 @@ These are yours to set:
 If a rule says no, the pull request waits for a person, and one comment names the reasons. Without `auto-merge` on the ticket or spec there is no comment; that is the normal case.
 
 SpecSmelter merges one pull request of a project at a time. When several are ready, one is brought up to date with the base branch, tested and merged; the others wait for their turn, so CI does not run for nothing. After a merge SpecSmelter watches CI on the base branch. Meanwhile the next pull request already takes in the new base branch, so both are tested at the same time; it is merged only when both are green. If it turns red before the result of the base branch is known, the agent does not start yet, because the failure may come from there. If the base branch is the reason, SpecSmelter takes in the repaired one and tests again.
+
+A host sometimes refuses a merge only because it comes at the wrong moment, for example while it still works on the one before. SpecSmelter then looks at the pull request again and repeats the request, up to five times, before it tells a person. If the answer to a merge gets lost, nothing else is merged until it is clear what happened.
 
 Hosts show a check only when it starts, so a pull request that looks green may still get more of them. SpecSmelter therefore collects which checks to expect. It merges as soon as all of these are there and everything is green:
 
@@ -788,7 +794,8 @@ factory:
   checksWaitMinutes: 60  # wait this long for CI on the draft before publishing; 0 = do not wait
   reviewRounds: 3        # review with blocking findings -> fix round
   maxParallelReviews: 5  # review agents at once for one run, if the project names several reviews
-  pullRequestRounds: 3   # red CI, feedback or conflict after publishing; 0 = off
+  pullRequestRounds: 3   # red CI or feedback after publishing; 0 = off, also for conflicts
+  conflictRounds: 5      # how often the agent resolves a conflict of one pull request
   usageLimitWaitMinutes: 30  # an agent at its usage limit: wait this long, then try again
   usageLimitRetries: 20      # after this many tries in a row, ask a person
   failuresBeforePause: 3 # circuit breaker per project

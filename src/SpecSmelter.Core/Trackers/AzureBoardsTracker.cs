@@ -600,7 +600,7 @@ public sealed class AzureReposHost : IGitHost
         var (status, answer, _) = await _rest.SendRawAsync(new HttpMethod("PATCH"), $"{_repoApi}/pullrequests/{pullRequest.Number}?api-version={ApiVersion}", body, cancellationToken, throwOnError: false);
         if ((int)status >= 300)
         {
-            return new MergeOutcome(Merged: false, Accepted: false, $"{(int)status} {answer.StrOrNull("message") ?? "no reason given"}");
+            return MergeOutcome.Refused((int)status, answer.StrOrNull("message"));
         }
 
         // The server completes in the background; the next poll sees the result.

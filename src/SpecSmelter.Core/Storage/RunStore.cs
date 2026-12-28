@@ -20,6 +20,9 @@ public sealed class RunStore
 
     private readonly string _connectionString;
 
+    /// <summary>SQLite takes one writer at a time. Waiting here is shorter than its own tries, which sleep in between.</summary>
+    private readonly Lock _writing = new();
+
     public RunStore(string databaseFile)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(databaseFile))!);
@@ -27,7 +30,6 @@ public sealed class RunStore
         {
             DataSource = databaseFile,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared,
             DefaultTimeout = 15,
         }.ToString();
         Migrate();
@@ -38,6 +40,14 @@ public sealed class RunStore
         var connection = new SqliteConnection(_connectionString);
         connection.Open();
         return connection;
+    }
+
+    private void Write(SqliteCommand command)
+    {
+        lock (_writing)
+        {
+            command.ExecuteNonQuery();
+        }
     }
 
     private void Migrate()
@@ -78,7 +88,7 @@ public sealed class RunStore
                 value TEXT NOT NULL
             );
             """;
-        command.ExecuteNonQuery();
+        Write(command);
     }
 
     public void Save(RunRecord run)
@@ -98,7 +108,7 @@ public sealed class RunStore
         command.Parameters.AddWithValue("$data", JsonSerializer.Serialize(run, Json));
         command.Parameters.AddWithValue("$created", run.CreatedAt.ToString("O", CultureInfo.InvariantCulture));
         command.Parameters.AddWithValue("$updated", run.UpdatedAt.ToString("O", CultureInfo.InvariantCulture));
-        command.ExecuteNonQuery();
+        Write(command);
     }
 
     public RunRecord? Get(string runId)
@@ -152,7 +162,7 @@ public sealed class RunStore
         command.Parameters.AddWithValue("$project", release.Project);
         command.Parameters.AddWithValue("$spec", release.SpecId);
         command.Parameters.AddWithValue("$data", JsonSerializer.Serialize(release, Json));
-        command.ExecuteNonQuery();
+        Write(command);
     }
 
     public SpecRelease? ReleaseOf(string project, string specId) =>
@@ -199,7 +209,7 @@ public sealed class RunStore
         command.Parameters.AddWithValue("$message", message);
         command.Parameters.AddWithValue("$from", (object?)from?.ToString() ?? DBNull.Value);
         command.Parameters.AddWithValue("$to", (object?)to?.ToString() ?? DBNull.Value);
-        command.ExecuteNonQuery();
+        Write(command);
     }
 
     public IReadOnlyList<RunEvent> Events(string runId)
@@ -249,7 +259,7 @@ public sealed class RunStore
         }
 
         command.Parameters.AddWithValue("$key", key);
-        command.ExecuteNonQuery();
+        Write(command);
     }
 
     private List<RunRecord> Query(string sql, params (string Name, object Value)[] parameters) => Read<RunRecord>(sql, parameters);

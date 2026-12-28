@@ -623,7 +623,7 @@ public sealed class GitHubHost : IGitHost
         var (status, answer, _) = await _rest.SendRawAsync(HttpMethod.Put, $"{_repoApi}/pulls/{pullRequest.Number}/merge", body, cancellationToken, throwOnError: false);
         return (int)status < 300 && answer.Bool("merged")
             ? new MergeOutcome(Merged: true, Accepted: true)
-            : new MergeOutcome(Merged: false, Accepted: false, $"{(int)status} {answer.StrOrNull("message") ?? "no reason given"}");
+            : MergeOutcome.Refused((int)status, answer.StrOrNull("message"));
     }
 
     public async Task<string?> CurrentUserAsync(CancellationToken cancellationToken) =>

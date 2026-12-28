@@ -112,6 +112,11 @@ public sealed record RunProgress(
         // CI was green before the pull request was published, so its step is done. What CI does now belongs to the merge.
         var ci = waitsForCi ? Merge : Ci;
 
+        if (run.WaitsForSlot && run.PullRequestNote is not null)
+        {
+            return At(ci, "Waiting for a free agent", run.PullRequestNote, "The agent goes on with this pull request as soon as another run makes room.") with { AtNextPoll = true };
+        }
+
         if (run.PullRequestNote is not null)
         {
             return ByPerson(run.PullRequestNote);
@@ -156,7 +161,7 @@ public sealed record RunProgress(
                 + (merge.Reasons.Count == 1 && merge.Reasons[0] == AutoMergeRules.NotReleased ? $" To let SpecSmelter do it, set `{signals.AutoMerge}` on the ticket." : ""));
         }
 
-        if (merge.RequestedCommit is not null && merge.RequestedCommit == run.PushedCommit)
+        if (merge.RequestedCommit is not null && merge.RequestedCommit == run.PushedCommit && !merge.Waits.Contains(MergeWait.Retry))
         {
             return At(Merge, "The merge is requested", "It happens as soon as the branch rules of the repository allow it.", done) with { AtNextPoll = true };
         }
@@ -178,6 +183,7 @@ public sealed record RunProgress(
             _ when waits.Contains(MergeWait.ChecksStarting) => At(ci, "Waiting for CI to start its tests",
                 merge.Reasons.ElementAtOrDefault(waits.IndexOf(MergeWait.ChecksStarting)), mergeIt) with
             { Until = run.PushedAt + AutoMergeRules.ChecksAppearWithin },
+            _ when waits.Contains(MergeWait.Retry) => At(Merge, "Trying the merge again", reasons, done),
             _ when waits.Contains(MergeWait.Host) => At(Merge, "Checking for merge conflicts", "The answer for this pull request is not there yet.", mergeIt),
             _ => merge.Verdict == AutoMergeVerdict.Passed ? At(Merge, "Every rule passed, the merge comes next", null, mergeIt) : At(ci, "Waiting for the merge", reasons, mergeIt),
         }) with

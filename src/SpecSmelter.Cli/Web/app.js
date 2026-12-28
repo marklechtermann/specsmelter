@@ -148,7 +148,7 @@ function mergeNote(r) {
 function progressView(r) {
   const p = state.status && state.status.progress && state.status.progress[r.runId];
   if (!p) return null;
-  const wait = p.until ? [p.until, "at most "] : p.atNextPoll && !state.status.paused ? [state.status.nextPollAt, "next check in "] : null;
+  const wait = p.until ? [p.until, "at most "] : p.atNextPoll && !state.status.paused ? [state.status.nextPollAt, "next check in at most "] : null;
   return el("div", { class: "progress" + (p.needsPerson ? " needs-person" : "") },
     el("ol", { class: "steps" }, p.steps.map((s) =>
       el("li", { class: "step step-" + norm(s.state), title: `${s.name}: ${STEP_LABEL[norm(s.state)]}`, "aria-current": norm(s.state) === "active" || norm(s.state) === "person" ? "step" : null }, s.name))),
@@ -488,7 +488,7 @@ async function renderDrawer() {
   add("Worktree", r.worktreePath ? el("code", { text: r.worktreePath }) : null);
   add("Implementer", [r.harness, r.model].filter(Boolean).join(" ") + (r.runner ? ` via ${r.runner}` : ""));
   add("Reviewer", [r.reviewHarness, r.reviewModel].filter(Boolean).join(" "));
-  add("Rounds", `repair ${r.repairRound}, review ${r.reviewRound}, follow-up ${r.pullRequestRound}`);
+  add("Rounds", `repair ${r.repairRound}, review ${r.reviewRound}, follow-up ${r.pullRequestRound}, conflicts ${r.conflictRound || 0}`);
   add("Script gate", r.gateSummary);
   add("Agent thread", r.threadLink ? threadLink(r.threadLink, r.threadId || r.threadLink) : r.threadId);
   add("Pull request", r.pullRequestUrl ? link(r.pullRequestUrl, `#${r.pullRequestNumber ?? ""} ${r.pullRequestUrl}`) : null);

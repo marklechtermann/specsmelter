@@ -118,4 +118,30 @@ public sealed record ExpectedChecks(IReadOnlyList<string> Required, IReadOnlyLis
 
 /// <summary>What the host did with a merge request of SpecSmelter.</summary>
 /// <param name="Refusal">The host's reason when it did not merge.</param>
-public sealed record MergeOutcome(bool Merged, bool Accepted, string? Refusal = null);
+/// <param name="Kind">What a refusal means for the next step.</param>
+public sealed record MergeOutcome(bool Merged, bool Accepted, string? Refusal = null, MergeRefusal Kind = MergeRefusal.Final)
+{
+    /// <summary>Reads a refusal of GitHub or Azure Repos. With several merges at the same time some of them only come at the wrong moment.</summary>
+    public static MergeOutcome Refused(int status, string? message) =>
+        new(Merged: false, Accepted: false, $"{status} {message ?? "no reason given"}", status switch
+        {
+            >= 500 => MergeRefusal.Unknown,
+            408 or 409 or 429 => MergeRefusal.NotNow,
+            _ when Says(message, "try the merge again") || Says(message, "not mergeable") || Says(message, "rate limit") => MergeRefusal.NotNow,
+            _ => MergeRefusal.Final,
+        });
+
+    private static bool Says(string? message, string part) => message?.Contains(part, StringComparison.OrdinalIgnoreCase) == true;
+}
+
+public enum MergeRefusal
+{
+    /// <summary>The rules of the host say no. A person decides.</summary>
+    Final,
+
+    /// <summary>Nothing was merged, and the next try may work: the base branch just moved, or there were too many requests.</summary>
+    NotNow,
+
+    /// <summary>The answer got lost, so the pull request may be merged. The next look at it tells.</summary>
+    Unknown,
+}

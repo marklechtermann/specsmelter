@@ -275,8 +275,14 @@ public sealed class RunRecord : IJsonOnDeserialized
     /// <summary>Side findings outside the ticket, already posted as a comment.</summary>
     public List<string> Discoveries { get; set; } = [];
 
-    /// <summary>Follow-up rounds after the pull request was published.</summary>
+    /// <summary>Follow-up rounds after the pull request was published, without those that only resolved a conflict.</summary>
     public int PullRequestRound { get; set; }
+
+    /// <summary>Follow-up rounds that only resolved a conflict with the base branch. Every merge of another pull request can cause one.</summary>
+    public int ConflictRound { get; set; }
+
+    /// <summary>The published pull request needs the agent, and no run slot is free. Nobody has to do anything.</summary>
+    public bool WaitsForSlot { get; set; }
 
     /// <summary>Feedback on the pull request up to this time was handed to the agent.</summary>
     public DateTimeOffset? FeedbackSince { get; set; }
@@ -438,6 +444,12 @@ public sealed class AutoMergeRecord
 
     public DateTimeOffset? RequestedAt { get; set; }
 
+    /// <summary>How often in a row the host did not merge the requested commit, although it may do so at the next try.</summary>
+    public int MergeTries { get; set; }
+
+    /// <summary>The host is not asked again before this time. Null: at the next look.</summary>
+    public DateTimeOffset? NextTryAt { get; set; }
+
     /// <summary>The host refused the last request. If the pull request is merged later, a person did it.</summary>
     public bool Refused { get; set; }
 
@@ -464,6 +476,9 @@ public enum MergeWait
 
     /// <summary>The host has not worked out whether the pull request can be merged.</summary>
     Host,
+
+    /// <summary>The host did not merge at the last try, but may do so at the next one.</summary>
+    Retry,
 }
 
 public sealed record RedGate(string Name, string Log);

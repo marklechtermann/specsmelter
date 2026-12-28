@@ -26,9 +26,12 @@ public sealed partial class FactoryEngine
             }
         }
 
-        foreach (var review in run.CurrentReviews.Where(r => r.IsAtWork).ToList())
+        // Asking changes nothing, so all are asked at once. What follows from the answers goes one by one.
+        var atWork = run.CurrentReviews.Where(r => r.IsAtWork).ToList();
+        var answers = await Task.WhenAll(atWork.Select(r => _runner.GetStatusAsync(ReviewHandle(run, r), cancellationToken)));
+        foreach (var (review, status) in atWork.Zip(answers))
         {
-            await WatchReviewAsync(run, context, review, cancellationToken);
+            await WatchReviewAsync(run, context, review, status, cancellationToken);
             if (run.State != FactoryState.Review)
             {
                 return;
@@ -135,13 +138,14 @@ public sealed partial class FactoryEngine
         // What an interrupted attempt left behind: a review has no state worth keeping.
         await CleanupReviewAsync(run, context, review, cancellationToken);
         await SettleAsync(run, review.ThreadId, cancellationToken);
-        var item = await context.Tracker.GetAsync(run.WorkItemId, cancellationToken);
+
+        // The review judges against the text that passed the intake check, not against a later edit.
+        var item = run.Ticket ?? await context.Tracker.GetAsync(run.WorkItemId, cancellationToken);
         var attempt = review.Attempts + 1;
 
         // Every start gets its own branch and folder. A review name has no dot, so nothing collides.
         var label = string.Create(CultureInfo.InvariantCulture, $"{review.Number}{(review.IsGeneral ? "" : "-" + review.Name)}{(attempt > 1 ? $".{attempt}" : "")}");
 
-        // The review judges against the text that passed the intake check, not against a later edit.
         AgentFile? role = null;
         try
         {
@@ -157,11 +161,12 @@ public sealed partial class FactoryEngine
 
         var harness = HarnessOf(run, review);
         var model = review.Harness is null ? run.ReviewModel : review.Model;
-        var brief = Briefs.Review(run, run.Ticket ?? item, context.Options, _config.Factory, context.BaseRef, review, role?.Instructions);
+        var brief = Briefs.Review(run, item, context.Options, _config.Factory, context.BaseRef, review, role?.Instructions);
         var runDirectory = _paths.RunDirectory(run.RunId);
         await File.WriteAllTextAsync(Path.Combine(runDirectory, $"review-brief-{label}.md"), brief, cancellationToken);
 
-        var handle = await _runner.StartAsync(
+        var handle = await StartAgentAsync(
+            context,
             new RunnerStartRequest
             {
                 RunId = run.RunId,
@@ -202,9 +207,8 @@ public sealed partial class FactoryEngine
     }
 
     /// <summary>Looks at one review at work. Its result is kept until the others are done too.</summary>
-    private async Task WatchReviewAsync(RunRecord run, ProjectContext context, ReviewRun review, CancellationToken cancellationToken)
+    private async Task WatchReviewAsync(RunRecord run, ProjectContext context, ReviewRun review, RunnerStatus status, CancellationToken cancellationToken)
     {
-        var status = await _runner.GetStatusAsync(ReviewHandle(run, review), cancellationToken);
         review.WorktreePath = status.WorktreePath ?? review.WorktreePath;
         review.ThreadLink = status.Link ?? review.ThreadLink;
         CountUsage(run, review, status);
@@ -249,7 +253,7 @@ public sealed partial class FactoryEngine
         review.AwaitingTurnSince = null;
         _store.Save(run);
         Record(run.RunId, "review", $"{Title(review)}: {result.Verdict}, {result.Findings.Count} finding(s), {result.BlockingFindings.Count} blocking.");
-        await SettleAsync(run, review.ThreadId, cancellationToken);
+        await SettleAsync(run, review.ThreadId, cancellationToken, ended: true);
 
         async Task GiveUpAsync(string reason) =>
             await ToNeedsHumanAsync(run, context, reason + await StopOtherReviewsAsync(run, context, review, cancellationToken), RunPhase.Finished, cancellationToken);
@@ -355,7 +359,7 @@ public sealed partial class FactoryEngine
 
         try
         {
-            await _runner.CleanupAsync(ReviewHandle(run, review), context.Options.Repository.LocalPath, cancellationToken);
+            await RemoveAgentAsync(context, ReviewHandle(run, review), cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
