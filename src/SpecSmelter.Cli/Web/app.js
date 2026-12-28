@@ -38,7 +38,7 @@ const STEP_LABEL = { todo: "not started", active: "now", done: "done", person: "
 const BUSY_PHASES = new Set(["intake", "preparing", "implementing", "gating", "repairing", "openingpullrequest", "waitingforchecks", "reviewing", "fixing", "publishing", "followingup"]);
 const OPEN_STATES = new Set(["ready", "claimed", "running", "review", "published", "needsinfo", "needshuman"]);
 
-const state = { token: null, status: null, openRuns: [], history: [], drawerRun: null, drawerFile: null, online: false };
+const state = { token: null, status: null, openRuns: [], history: [], drawerRun: null, drawerFile: null, online: false, events: [] };
 
 // ---------- helpers ----------
 
@@ -304,25 +304,29 @@ function renderActive(runs, s) {
     const st = norm(r.state);
     const progress = progressView(r);
     return el("div", { class: "run", "--sc": `var(--${st})`, onclick: () => openRun(r.runId) },
-      el("div", { class: "run-top" }, el("span", { class: "run-id", text: r.runId }), stateChip(r.state)),
-      el("div", { class: "run-title", text: r.workItemTitle || "(untitled)" }),
-      el("div", { class: "run-ticket", text: `${r.project} · ${r.workItemId}` }),
-      progress || el("div", { class: "run-phase" },
-        BUSY_PHASES.has(phase) ? el("span", { class: "spinner" }) : null,
-        el("span", { text: PHASE_LABEL[phase] || r.phase })),
-      el("div", { class: "run-meta" },
-        rounds(r.repairRound, s.repairRounds, "repair"),
-        rounds(r.reviewRound, s.reviewRounds, "review"),
-        r.publishedAt && s.pullRequestRounds ? rounds(r.pullRequestRound, s.pullRequestRounds, "follow-up") : null,
-        el("span", { text: [r.harness, r.model].filter(Boolean).join(" ") || "" }),
-        el("span", { text: "started " + ago(r.startedAt || r.createdAt) })),
-      !progress && phase === "waitingforlimit" && r.retryAt ? el("div", { class: "run-note", text: "Next try " + ago(r.retryAt) }) : null,
-      !progress && st === "published" && mergeNote(r) ? el("div", { class: "run-note", text: mergeNote(r) }) : null,
-      el("div", { class: "run-links" },
-        r.threadLink ? threadLink(r.threadLink, "agent thread") : null,
-        ...(r.currentReviews || []).filter((v) => v.threadLink).map((v) => threadLink(v.threadLink, reviewLabel(r, v) + " thread")),
-        r.pullRequestUrl ? link(r.pullRequestUrl, `PR #${r.pullRequestNumber ?? ""}`) : null,
-        r.workItemUrl ? link(r.workItemUrl, "ticket") : null));
+      el("div", { class: "run-what" },
+        el("div", { class: "run-top" }, stateChip(r.state), el("span", { class: "run-id", text: r.runId })),
+        el("div", { class: "run-title", text: r.workItemTitle || "(untitled)" }),
+        el("div", { class: "run-ticket", text: `${r.project} · ${r.workItemId}` })),
+      el("div", { class: "run-now" },
+        progress || el("div", { class: "run-phase" },
+          BUSY_PHASES.has(phase) ? el("span", { class: "spinner" }) : null,
+          el("span", { text: PHASE_LABEL[phase] || r.phase })),
+        !progress && phase === "waitingforlimit" && r.retryAt ? el("div", { class: "run-note", text: "Next try " + ago(r.retryAt) }) : null,
+        !progress && st === "published" && mergeNote(r) ? el("div", { class: "run-note", text: mergeNote(r) }) : null),
+      el("div", { class: "run-side" },
+        el("div", { class: "run-meta" },
+          el("span", { text: [r.harness, r.model].filter(Boolean).join(" ") || "" }),
+          el("span", { text: "started " + ago(r.startedAt || r.createdAt) })),
+        el("div", { class: "run-meta" },
+          rounds(r.repairRound, s.repairRounds, "repair"),
+          rounds(r.reviewRound, s.reviewRounds, "review"),
+          r.publishedAt && s.pullRequestRounds ? rounds(r.pullRequestRound, s.pullRequestRounds, "follow-up") : null),
+        el("div", { class: "run-links" },
+          r.threadLink ? threadLink(r.threadLink, "agent thread") : null,
+          ...(r.currentReviews || []).filter((v) => v.threadLink).map((v) => threadLink(v.threadLink, reviewLabel(r, v) + " thread")),
+          r.pullRequestUrl ? link(r.pullRequestUrl, `PR #${r.pullRequestNumber ?? ""}`) : null,
+          r.workItemUrl ? link(r.workItemUrl, "ticket") : null)));
   }));
 }
 
@@ -560,6 +564,8 @@ async function loadFile(runId, file, viewer) {
 // ---------- live events ----------
 
 function addEvent(e, fresh) {
+  state.events = [...state.events, e].slice(-4);
+  if (factory) factory.event(e);
   const list = $("events");
   const item = el("li", { class: `ev-${norm(e.level)}` + (fresh ? " new" : "") },
     el("span", { class: "ev-time", text: clock(e.at) }),
@@ -592,6 +598,48 @@ function connectEvents() {
     }
   };
   source.onerror = () => $("live-dot").classList.remove("on");
+}
+
+// ---------- factory view ----------
+
+// The same runs as an animated factory floor, in place of the dashboard. The address says which one is
+// open (#factory), so it can be bookmarked and the back button works. The code is loaded on first use.
+let factory = null;
+
+async function showView() {
+  const open = location.hash === "#factory";
+  document.body.classList.toggle("factory-open", open);
+  $("factory").hidden = !open;
+  $("btn-factory").textContent = open ? "Dashboard" : "Factory view";
+  $("btn-factory").href = open ? "#" : "#factory";
+  $("btn-factory").title = open ? "Back to the dashboard (Esc)" : "Show the runs as an animated factory floor";
+  if (open && !factory) {
+    try {
+      const { createFactory } = await import("/factory.js");
+      if (!factory) {
+        factory = createFactory({ root: $("factory"), el, openRun, describe: shortPhase });
+        state.events.forEach(factory.event);
+        factory.update(state);
+      }
+    } catch (error) {
+      $("factory").replaceChildren(el("div", { class: "factory-panel" }, el("h2", { class: "factory-headline", text: "The factory view does not work here" }), el("div", { class: "factory-sub", text: error.message })));
+      return;
+    }
+  }
+  if (factory) factory.show(location.hash === "#factory");
+}
+
+/** What happens to a run, in a few words. */
+function shortPhase(r) {
+  const s = norm(r.state);
+  if (s === "published") {
+    const p = state.status && state.status.progress && state.status.progress[r.runId];
+    return p && p.needsPerson ? "waits for your merge" : "waits for the merge";
+  }
+  return { needsinfo: "needs an answer", needshuman: "needs a person", done: "merged" }[s] || {
+    preparing: "preparing", implementing: "implementing", gating: "gates", repairing: "repairing", openingpullrequest: "draft PR", waitingforchecks: "CI",
+    reviewing: "review", fixing: "fixing findings", publishing: "publishing", waitingforlimit: "usage limit", followingup: "follow-up",
+  }[norm(r.phase)] || STATE_LABEL[s] || s;
 }
 
 // ---------- refresh loop ----------
@@ -629,6 +677,7 @@ async function refresh() {
     $("offline").hidden = false;
     renderHeader(state.status || {});
   }
+  if (factory) factory.update(state);
 }
 
 async function loadChecks(force) {
@@ -646,6 +695,7 @@ async function loadChecks(force) {
 function applyTheme(theme) {
   if (theme) document.documentElement.setAttribute("data-theme", theme);
   else document.documentElement.removeAttribute("data-theme");
+  if (factory) factory.theme();
 }
 
 function init() {
@@ -662,7 +712,14 @@ function init() {
   $("btn-checks").addEventListener("click", () => loadChecks(true));
   $("drawer-close").addEventListener("click", closeDrawer);
   $("drawer").addEventListener("click", (e) => { if (e.target === $("drawer")) closeDrawer(); });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (state.drawerRun) closeDrawer();
+    else if (location.hash === "#factory") location.hash = "";
+  });
+  window.addEventListener("hashchange", showView);
+  matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => factory && factory.theme());
+  showView();
 
   refresh();
   loadChecks(false);

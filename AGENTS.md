@@ -45,7 +45,9 @@ src/SpecSmelter.Core/
 src/SpecSmelter.Cli/
   Commands/        Spectre.Console.Cli commands (up, down, status, check, ...)
   Daemon/          DaemonHost (ASP.NET Core minimal host), Api (HTTP + SSE), launcher, daemon.json
-  Web/             dashboard: index.html, app.css, app.js (embedded resources, no CDN, no build step)
+  Web/             dashboard: index.html, app.css, app.js (embedded resources, no CDN, no build step).
+                   Factory view, loaded on first use: factory.js (which run stands where, motion, camera),
+                   factory-parts.js (colours, floor plan, machines, figures), factory-gl.js (WebGL 2 renderer)
 tests/SpecSmelter.Tests/
   FactoryEngineTests*.cs drive the real engine with fakes (Fakes.cs); CoreTests*.cs cover the pure parts,
   the adapters with recorded answers, and Git with real repositories.
@@ -64,12 +66,13 @@ The engine talks to the outside world only through interfaces (`ITracker`, `IGit
   dotnet build SpecSmelter.slnx
   dotnet test --solution SpecSmelter.slnx
   dotnet format SpecSmelter.slnx --verify-no-changes
-  node --check src/SpecSmelter.Cli/Web/app.js
+  for f in src/SpecSmelter.Cli/Web/*.js; do node --check "$f" || break; done
   ```
 
 - Every behaviour change in the engine gets a test in `FactoryEngineTests` that drives the engine through ticks. Pure helpers (parsing, mapping, validation) get unit tests in `CoreTests`.
 - External processes go through `IProcessRunner` with an argument list, never through a shell, except the gate commands, which are the project's own shell lines by design.
 - The dashboard uses plain DOM APIs. Never assign tracker text with `innerHTML`; use `textContent` (the `el()` helper does). No external scripts, fonts or styles: the Content Security Policy allows only the page's own files.
+- The factory view shows the data that the dashboard already has; it asks for nothing itself. Where a ticket stands must follow from the state and phase of its run. A new state or phase needs a place there too (`placeOf` and `levelOf` in `factory.js`).
 - The HTTP API reads are open on the bound interface; every action needs the control token. Keep new actions behind the token filter. The one exception is `/t3`, which signs a browser in to T3 Code: the maintainer wants it to work with one click until the dashboard has a login of its own. Links to T3 Code always go through it, never to T3's hosted app.
 - Secrets never go into logs, run records, comments, briefs, `check` output, command lines, or the environment of agents and gates (`CredentialOptions.SecretVariables`).
 - Versions come from git tags through MinVer. Do not set version numbers in project files.
