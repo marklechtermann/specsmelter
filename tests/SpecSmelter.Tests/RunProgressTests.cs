@@ -43,6 +43,18 @@ public sealed class RunProgressTests
     }
 
     [Theory]
+    [InlineData("on")]
+    [InlineData("off")]
+    public void Does_not_say_that_the_review_approved_what_a_person_accepted(string mode)
+    {
+        var run = Run(FactoryState.Published, RunPhase.WaitingForMerge);
+        Assert.Contains("review approved", RunProgress.Of(run, Project(mode), new SignalOptions())!.Detail, StringComparison.Ordinal);
+
+        run.Refusal = new ReviewRefusal { Commit = "c1", ChangeId = "change-1", AcceptedBy = "alice" };
+        Assert.Equal("alice accepted the findings of the review.", RunProgress.Of(run, Project(mode), new SignalOptions())!.Detail);
+    }
+
+    [Theory]
     [InlineData(MergeWait.ChecksStarting, "CI to start its tests", "CI:Active", "Merge into trunk")]
     [InlineData(MergeWait.ChecksRunning, "CI is testing the pull request", "CI:Active", "Merge into trunk")]
     [InlineData(MergeWait.BaseTested, "Waiting for the tests on trunk", "CI:Done Merge:Active", "up to date with trunk")]
@@ -53,7 +65,7 @@ public sealed class RunProgressTests
         Assert.Contains(now, progress.Now, StringComparison.Ordinal);
         Assert.Contains(steps, Steps(progress), StringComparison.Ordinal);
         Assert.Contains(next, progress.Next, StringComparison.Ordinal);
-        Assert.True(progress.AtNextPoll);
+        Assert.Equal(wait != MergeWait.Turn, progress.AtNextPoll);
         Assert.Equal(wait == MergeWait.ChecksStarting ? Pushed.AddMinutes(2) : null, progress.Until);
     }
 

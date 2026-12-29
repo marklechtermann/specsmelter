@@ -14,6 +14,7 @@ namespace SpecSmelter.Core.Domain;
 /// running | review --a person merged the pull request during a follow-up--> done
 /// any running state --BLOCKED, limit, timeout or budget--> needs-human
 /// needs-human --answer forwarded to the agent--> running
+/// needs-human --a person accepts the findings of the review--> published
 /// needs-info | needs-human --person sets ready again--> ready
 /// </code>
 /// </summary>

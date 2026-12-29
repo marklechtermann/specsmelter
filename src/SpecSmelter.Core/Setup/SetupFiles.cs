@@ -256,6 +256,87 @@ public static partial class SetupFiles
         }
     }
 
+    public static bool HasReview(YamlMappingNode settings, string agent) =>
+        ProjectFile.Find(settings, ["reviews"]) is YamlSequenceNode reviews && reviews.OfType<YamlMappingNode>().Any(r => ProjectFile.Text(r, ["agent"]) == agent);
+
+    /// <summary>
+    /// Adds a review to a <c>factory.yaml</c> without touching anything else in the text. Returns null when
+    /// that is not safe; then a person adds it.
+    /// </summary>
+    public static string? AddReview(string yaml, string agent, string path)
+    {
+        var text = yaml.ReplaceLineEndings("\n");
+        var root = ProjectFile.LoadMapping(text, ProjectFile.FileName);
+        var key = root.Children.Keys.OfType<YamlScalarNode>().FirstOrDefault(k => k.Value == "reviews");
+        string added;
+        if (key is null)
+        {
+            added = text.TrimEnd('\n') + (text.Trim().Length > 0 ? "\n\n" : "") + "reviews:\n" + ReviewEntry(agent, path, 2);
+        }
+        else
+        {
+            var lines = text.Split('\n').ToList();
+            var line = (int)key.Start.Line - 1;
+            var indent = 2;
+            if (root.Children[key] is YamlSequenceNode { Children.Count: > 0 } sequence)
+            {
+                if (sequence.Style == YamlDotNet.Core.Events.SequenceStyle.Flow)
+                {
+                    return null;
+                }
+
+                indent = (int)sequence.Start.Column - 1;
+            }
+            else
+            {
+                lines[line] = EmptyReviewsRegex().Replace(lines[line], "reviews:");
+            }
+
+            lines.Insert(line + 1, ReviewEntry(agent, path, indent).TrimEnd('\n'));
+            added = string.Join('\n', lines);
+        }
+
+        return IsOnlyTheReview(text, added, agent, path) ? added : null;
+    }
+
+    /// <summary>The entry as text, also shown to people who have to add it by hand.</summary>
+    public static string ReviewEntry(string agent, string path, int indent)
+    {
+        var pad = new string(' ', indent);
+        return $"{pad}- agent: {Quote(agent)}\n{pad}  paths: [{Quote(path)}]\n";
+    }
+
+    private static bool IsOnlyTheReview(string before, string after, string agent, string path)
+    {
+        try
+        {
+            var changed = ProjectFile.ParseMapping(after, ProjectFile.FileName);
+            if (ProjectFile.Find(changed, ["reviews"]) is not YamlSequenceNode { Children: [YamlMappingNode first, ..] } reviews
+                || ProjectFile.Text(first, ["agent"]) != agent
+                || ProjectFile.Find(first, ["paths"]) is not YamlSequenceNode { Children: [YamlScalarNode only] } || only.Value != path)
+            {
+                return false;
+            }
+
+            reviews.Children.RemoveAt(0);
+            return ProjectFile.Write(WithoutEmptyReviews(ProjectFile.ParseMapping(before, ProjectFile.FileName))) == ProjectFile.Write(WithoutEmptyReviews(changed));
+        }
+        catch (ConfigException)
+        {
+            return false;
+        }
+
+        static YamlMappingNode WithoutEmptyReviews(YamlMappingNode node)
+        {
+            if (ProjectFile.Find(node, ["reviews"]) is YamlSequenceNode { Children.Count: 0 } or YamlScalarNode)
+            {
+                node.Children.Remove(new YamlScalarNode("reviews"));
+            }
+
+            return node;
+        }
+    }
+
     private static bool IsOnlyARemoval(string before, string after, int position)
     {
         try
@@ -318,6 +399,9 @@ public static partial class SetupFiles
 
     [GeneratedRegex(@"^projects:\s*(?:\[\s*\]|~|null)?")]
     private static partial Regex EmptyListRegex();
+
+    [GeneratedRegex(@"^reviews:\s*(?:\[\s*\]|~|null)?")]
+    private static partial Regex EmptyReviewsRegex();
 
     /// <summary>Words that YAML reads as plain text, whatever stands around them.</summary>
     [GeneratedRegex(@"^(?!(?:true|false|yes|no|on|off|null)$)[A-Za-z~./][A-Za-z0-9_./~@ -]*(?:://[A-Za-z0-9_./~@%-]+)?(?<! )$", RegexOptions.IgnoreCase)]

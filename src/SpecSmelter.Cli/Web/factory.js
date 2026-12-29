@@ -4,13 +4,12 @@
 
 import { IDENTITY, Layer, RIGHT, Renderer, UP, move, mix, project, scale, turnX, turnY } from "/factory-gl.js";
 import {
-  BELT, CUBE, FURNACE, PITCH, RACK_LEVELS, X, Z, belt, bench, figure, floorLine, furnace, laneZ, network, paint, palette, portal, rack,
-  reviewTable, route, signFront, signSide, slabs, trackerBoard,
+  BELT, CUBE, DESK_ROW, FURNACE, PARKING_BLOCK, belt, bench, figure, floorLine, floorPlan, furnace, lampY, network, paint, palette, portal, rack,
+  reviewTable, route, signFront, signSide, trackerBoard,
 } from "/factory-parts.js";
 
-/** More lanes than this do not fit on a screen. Runs beyond it are counted, not drawn. */
-const MAX_LANES = 12;
-const ROOM = { claim: X.claim.length, published: X.parking.length * Z.parking.length, desk: X.desk.length, done: X.rack.length * RACK_LEVELS.length };
+/** The floor grows with the factory, up to what people can still tell apart. What is beyond it is counted, not drawn. */
+const MOST = { lanes: 40, seats: 15, lamps: 15, parking: 6, desks: 5 };
 
 const norm = (s) => String(s || "").toLowerCase();
 const clamp = (v, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, v));
@@ -45,6 +44,25 @@ function levelOf(run) {
 }
 
 const FORGING = new Set(["implementing", "repairing", "fixing", "followingup"]);
+
+/** How many of a part the tickets need. It shrinks late, so that the floor does not move with every single one. */
+function blocks(now, tickets, size, most) {
+  const need = clamp(Math.ceil(tickets / size), 1, most);
+  return need > now || tickets <= (now - 1.5) * size ? need : now;
+}
+
+/** The floor for what the factory may do at once, and for the tickets that wait for people or for a merge. */
+function sizeFor(s, runs, now) {
+  const of = (where) => runs.filter((r) => area(r) === where).length;
+  const active = s.projects.filter((p) => p.enabled), reviews = Math.max(1, ...active.map((p) => p.reviews.length), ...runs.map((r) => (r.currentReviews || []).length));
+  return {
+    lanes: clamp(Math.max(s.maxParallelRuns, of("lane")), 1, MOST.lanes),
+    seats: clamp(Math.min(s.maxParallelReviews, reviews), 1, MOST.seats),
+    lamps: clamp(reviews, 4, MOST.lamps),
+    parking: blocks(now.parking, of("published"), PARKING_BLOCK, MOST.parking),
+    desks: blocks(now.desks, of("desk"), DESK_ROW, MOST.desks),
+  };
+}
 
 // ---------- figures that walk ----------
 
@@ -84,8 +102,9 @@ export function createFactory({ root, el, openRun, describe }) {
   const list = el("ol", { class: "factory-runs" });
   const ticker = el("ol", { class: "factory-events", "aria-label": "Last events" });
   const zoom = (factor) => () => zoomAt(root.clientWidth / 2, root.clientHeight / 2, factor);
+  const panel = el("div", { class: "factory-panel" }, headline, subline, list);
   root.replaceChildren(canvas, tags,
-    el("div", { class: "factory-panel" }, headline, subline, list),
+    panel,
     ticker,
     el("div", { class: "factory-tools" },
       el("button", { class: "btn btn-icon", title: "Zoom in", "aria-label": "Zoom in", onclick: zoom(1.4), text: "+" }),
@@ -94,7 +113,8 @@ export function createFactory({ root, el, openRun, describe }) {
 
   const calm = matchMedia("(prefers-reduced-motion: reduce)");
   let renderer = new Renderer(canvas), still = new Layer(renderer), live = new Layer(renderer);
-  let colours = palette(), lanes = 0, net = null, data = null, tickets = new Map(), first = true, stale = true;
+  let floor = { lanes: 1, seats: 1, lamps: 4, parking: 1, desks: 1 }, plan = floorPlan(floor), { X, Z } = plan, laid = false;
+  let colours = palette(), net = null, data = null, tickets = new Map(), first = true, stale = true;
   let time = 0, beltRun = 0, before = 0, frame = 0, open = false, light = 1, boom = 0, pollPulse = 9, lastPoll = null, hidden = 0, slow = 0, arrivals = 0, size = "";
   let builders = [], reviewers = [], people = [], waiting = [], particles = [], events = [];
   const keeper = new Walker(X.boom - 0.9, -1.75), sweeper = new Walker(3, 2.6);
@@ -103,37 +123,37 @@ export function createFactory({ root, el, openRun, describe }) {
   // ---------- still parts ----------
 
   function build() {
-    const c = colours, g = still, floor = { kind: 3, edge: c.floorLine, edgeAlpha: 0.55 };
+    const c = colours, g = still, { lanes, half, behind } = plan, lastDesk = Z.desk[Z.desk.length - 1];
     g.clear();
-    for (const s of slabs(lanes)) g.box(s.x0, -0.35, s.z0, s.x1 - s.x0, 0.35, s.z1 - s.z0, c.floor, floor);
+    for (const s of plan.slabs) g.box(s.x0, -0.35, s.z0, s.x1 - s.x0, 0.35, s.z1 - s.z0, c.floor, { kind: 3, edge: c.floorLine, edgeAlpha: 0.55 });
 
     // Coloured mats under the stations.
-    const half = ((lanes - 1) / 2) * PITCH, mat = (x0, x1, z0, z1, col) => {
+    const mat = (x0, x1, z0, z1, col) => {
       g.decal(6, [(x0 + x1) / 2, 0.006, (z0 + z1) / 2], [(x1 - x0) / 2, 0, 0], [0, 0, (z0 - z1) / 2], col, 0.09);
       floorLine(g, [[x0, z1], [x1, z1]], 0.07, col, 0.75);
     };
     mat(0.4, 7, -1.4, 1.5, c.ready);
     mat(7.1, 11.8, -1.4, 1.5, c.claimed);
-    mat(14, 18.7, -half - 2.1, half + 1.4, c.running);
-    mat(18.9, 26, -half - 2.1, half + 1.4, c.review);
-    mat(28.9, 36.9, -2.2, 2.3, c.published);
-    mat(37.4, 44.3, -2.9, 2.3, c.done);
-    mat(1.8, 11.6, Z.desk - 1.9, Z.desk + 1.1, c.needsinfo);
+    mat(14, 18.7, -half - behind - 2.1, half + 1.4, c.running);
+    mat(18.9, 26, -half - behind - 2.1, half + 1.4, c.review);
+    mat(28.9, X.boom + 0.7, -2.2, 2.3, c.published);
+    mat(X.boom + 1.2, X.end + 0.1, -2.9, 2.3, c.done);
+    mat(1.8, 11.6, Z.desk[0] - 1.9, lastDesk + 1.1, c.needsinfo);
 
     belt(g, c, "x", 0.7, X.split - 0.6, 0);
     const reach = Math.max(half + 0.6, 0.6);
-    belt(g, c, "z", -reach, Math.max(reach, Z.desk + 0.6), X.split, 1.0);
-    belt(g, c, "x", 2.1, X.split - 0.6, Z.desk);
+    belt(g, c, "z", -reach, Math.max(reach, lastDesk + 0.6), X.split, 1.0);
+    for (const z of Z.desk) belt(g, c, "x", 2.1, X.split - 0.6, z);
     belt(g, c, "z", -reach, reach, X.join, 1.0);
     belt(g, c, "x", X.join + 0.6, 29.2, 0);
-    belt(g, c, "x", 29.2, 34.9, 0, 3.6);
-    belt(g, c, "x", 34.9, X.end, 0);
+    belt(g, c, "x", 29.2, X.boom - 1.3, 0, 3.6);
+    belt(g, c, "x", X.boom - 1.3, X.end, 0);
     for (let i = 0; i < lanes; i++) {
-      const z = laneZ(i, lanes);
+      const z = plan.laneZ(i);
       belt(g, c, "x", X.split + 0.6, X.bay - 1.25, z);
       bench(g, c, z);
       belt(g, c, "x", X.bay + 1.25, X.review - 0.9, z);
-      reviewTable(g, c, z);
+      reviewTable(g, c, z, plan);
       belt(g, c, "x", X.review + 0.9, X.join - 0.6, z);
       portal(g, c, X.ci, z, "CI", c.text);
       paint(g, String(i + 1), 14.25, z + 1.05, 0.5, c.muted, 0.8);
@@ -141,7 +161,7 @@ export function createFactory({ root, el, openRun, describe }) {
     portal(g, c, X.claim[0], 0, "INTAKE", c.text);
     trackerBoard(g, c);
     furnace(g, c);
-    rack(g, c);
+    rack(g, c, plan);
 
     // The console at the barrier, and the seat at the desk.
     const edge = { edge: c.edge };
@@ -159,16 +179,16 @@ export function createFactory({ root, el, openRun, describe }) {
 
   const trunk = X.split + 1.2;
   function feed(lane) {
-    const z = laneZ(lane, lanes) - 1.85;
+    const z = plan.laneZ(lane) - 1.85;
     return [[FURNACE[0] + 2.4, FURNACE[1]], [trunk, FURNACE[1]], [trunk, z], [X.bay + 1.2, z]].filter((p, i, all) => i === 0 || Math.hypot(p[0] - all[i - 1][0], p[1] - all[i - 1][1]) > 0.05);
   }
   const link = () => [[FURNACE[0] - 2, FURNACE[1] + 0.6], [3.9, FURNACE[1] + 0.6], [3.9, -2.4]];
 
   function corners(high) {
     const points = [];
-    for (const s of slabs(lanes)) for (const x of [s.x0, s.x1]) for (const z of [s.z0, s.z1]) points.push([x, -0.35, z]);
+    for (const s of plan.slabs) for (const x of [s.x0, s.x1]) for (const z of [s.z0, s.z1]) points.push([x, -0.35, z]);
     points.push([FURNACE[0] - 1.6, 5.6, FURNACE[1]], [FURNACE[0] + 1.6, 5.6, FURNACE[1]], [X.rack[4] + 0.6, 4.4, Z.rack - 0.5], [1, 3.6, -2.3]);
-    if (high) points.push([X.review, 3, laneZ(0, lanes) - 1]);
+    if (high) points.push([X.review, Math.max(3, lampY(0, plan.lamps) + 0.5), plan.laneZ(0) - 1]);
     return points;
   }
 
@@ -181,13 +201,11 @@ export function createFactory({ root, el, openRun, describe }) {
     const s = data.status, runs = data.openRuns;
     if (s.lastPollAt !== lastPoll) { if (lastPoll && !back) pollPulse = 0; lastPoll = s.lastPollAt; }
 
-    // A run keeps its lane until it leaves it, however many come and go around it.
-    const inLanes = runs.filter((r) => area(r) === "lane").length;
-    const wanted = clamp(Math.max(s.maxParallelRuns, inLanes), 1, MAX_LANES);
-    if (wanted !== lanes) relayout(wanted);
+    const wanted = sizeFor(s, runs, floor);
+    if (!laid || Object.keys(wanted).some((k) => wanted[k] !== floor[k])) relayout(wanted);
 
     if (data.online) {
-      const finished = data.history.filter((r) => norm(r.state) === "done").sort((a, b) => new Date(b.finishedAt || b.updatedAt) - new Date(a.finishedAt || a.updatedAt)).slice(0, ROOM.done);
+      const finished = data.history.filter((r) => norm(r.state) === "done").sort((a, b) => new Date(b.finishedAt || b.updatedAt) - new Date(a.finishedAt || a.updatedAt)).slice(0, plan.room.done);
       const shown = new Map([...finished.reverse(), ...runs].filter(area).map((r) => [r.runId, r]));
       const over = new Map(data.history.map((r) => [r.runId, r]));
       for (const ticket of tickets.values()) if (!shown.has(ticket.run.runId)) leave(ticket, over.get(ticket.run.runId));
@@ -200,17 +218,39 @@ export function createFactory({ root, el, openRun, describe }) {
     requestDraw();
   }
 
-  function relayout(n) {
-    lanes = n;
-    net = network(n);
+  /** Builds the floor in another size. A run keeps its place, however many others come and go around it. */
+  function relayout(size) {
+    const old = net;
+    floor = size;
+    plan = floorPlan(size);
+    ({ X, Z } = plan);
+    net = network(plan);
     stale = true;
-    builders = Array.from({ length: n }, (_, i) => new Walker(X.bay - 1.75, laneZ(i, n) - 1.25));
-    reviewers = Array.from({ length: n }, (_, i) => [0, -1.15, 1.15].map((dx) => Object.assign(new Walker(X.review + dx, laneZ(i, n) - 1.3), { presence: 0 })));
-    for (const t of tickets.values()) {
-      if (t.area === "lane" && t.spot >= n) { drop(t); continue; }
-      jump(t);
+    laid = true;
+    builders = Array.from({ length: size.lanes }, (_, i) => Object.assign(builders[i] || new Walker(X.bay - 1.75, 0), { z: plan.laneZ(i) - 1.25 }));
+    reviewers = builders.map((_, i) => plan.seats.map((seat, k) => Object.assign(new Walker(X.review + seat.dx, plan.laneZ(i) + seat.dz), { presence: reviewers[i]?.[k]?.presence ?? 0 })));
+    for (const t of [...tickets.values()]) {
+      if (t.leaving) continue;
+      if (t.spot >= plan.room[t.area]) {
+        // Its place is gone, so it moves up to a free one.
+        const spot = freeSpot(t.area);
+        if (spot < 0) { drop(t); continue; }
+        t.spot = spot;
+        t.target = placeOf(t.run, spot);
+        jump(t);
+      } else if (!stretch(t, old)) jump(t);
     }
     if (!camera.own) fit(first || calm.matches);
+  }
+
+  /** Keeps a ticket where it is on its way, although the floor has moved below it. */
+  function stretch(ticket, old) {
+    const [from, to] = [ticket.node, ticket.way[0] || ticket.node], ways = [ticket.node, ...ticket.way];
+    if (!old || !ways.every((key) => net.nodes.has(key) && old.nodes.has(key))) return false;
+    const [a, b] = [old.nodes.get(from), old.nodes.get(to)], [c, d] = [net.nodes.get(from), net.nodes.get(to)], apart = (p, q) => Math.hypot(...p.map((v, i) => v - q[i]));
+    const done = clamp(apart(ticket.at, a) / (apart(a, b) || 1));
+    ticket.at = c.map((v, i) => v + (d[i] - v) * done);
+    return true;
   }
 
   function jump(ticket) {
@@ -222,8 +262,7 @@ export function createFactory({ root, el, openRun, describe }) {
 
   function freeSpot(where) {
     const taken = new Set([...tickets.values()].filter((t) => t.area === where).map((t) => t.spot));
-    const room = where === "lane" ? lanes : ROOM[where];
-    for (let i = 0; i < room; i++) if (!taken.has(i)) return i;
+    for (let i = 0; i < plan.room[where]; i++) if (!taken.has(i)) return i;
     return -1;
   }
 
@@ -303,7 +342,7 @@ export function createFactory({ root, el, openRun, describe }) {
     const ready = s.projects.reduce((sum, p) => sum + (p.readyCount || 0), 0);
     subline.textContent = [
       s.paused ? "Paused, no new tickets are taken" : s.shadowMode ? "Shadow mode, nothing is claimed" : null,
-      `${s.activeRuns} of ${s.maxParallelRuns} slots busy`, count(ready, "ticket waits", "tickets wait"),
+      `${s.activeRuns} of ${s.maxParallelRuns} slots busy`, floor.seats > 1 ? `up to ${floor.seats} reviewers each` : null, count(ready, "ticket waits", "tickets wait"),
       hidden > 0 ? count(hidden, "run is not drawn", "runs are not drawn") : null,
     ].filter(Boolean).join(" · ");
 
@@ -390,8 +429,8 @@ export function createFactory({ root, el, openRun, describe }) {
       w.size = Math.min(1, w.size + dt * 2);
     });
 
-    for (let i = 0; i < lanes; i++) {
-      const ticket = laneTicket(i), z = laneZ(i, lanes), b = builders[i];
+    for (let i = 0; i < plan.lanes; i++) {
+      const ticket = laneTicket(i), z = plan.laneZ(i), b = builders[i];
       const here = ticket && ticket.way.length === 0 ? ticket : null, phase = ticket ? norm(ticket.run.phase) : "";
       b.asleep = !ticket || (phase === "waitingforlimit" && norm(ticket.run.state) === "running");
       b.busy = !!here && norm(here.run.state) === "running" && FORGING.has(phase);
@@ -409,9 +448,10 @@ export function createFactory({ root, el, openRun, describe }) {
       }
 
       const looking = here && norm(here.run.state) === "review" && here.target.startsWith("review") && phase !== "waitingforlimit" ? here : null;
-      const reviews = looking ? looking.run.currentReviews || [] : [];
+      // With more reviews than seats, those that are done make room for the others.
+      const all = looking ? looking.run.currentReviews || [] : [], reviews = all.length > plan.seats.length ? [...all].sort((a, b) => !!a.result - !!b.result) : all;
       reviewers[i].forEach((r, k) => {
-        r.on = !!looking && k < Math.max(1, Math.min(3, reviews.length));
+        r.on = !!looking && k < Math.max(1, reviews.length);
         r.looks = r.on && !(reviews[k] && reviews[k].result) && phase !== "waitingforchecks" && phase !== "publishing";
         r.presence = near(r.presence, r.on ? 1 : 0, stand, r.on ? 5 : 8);
       });
@@ -419,12 +459,12 @@ export function createFactory({ root, el, openRun, describe }) {
 
     const stuck = [...tickets.values()].filter((t) => t.area === "desk").sort((a, b) => a.spot - b.spot);
     const crew = clamp(stuck.length, 1, 3);
-    while (people.length < crew) people.push(new Walker(4 - people.length, Z.desk - 1.35));
+    while (people.length < crew) people.push(new Walker(4 - people.length, Z.desk[0] - 1.35));
     people.forEach((p, i) => {
-      const t = stuck[i], tx = t ? net.nodes.get(t.target)[0] + 0.1 : i === 0 ? 5.9 : 1.2;
-      if (atOnce) { p.x = tx; p.z = Z.desk - 1.25; }
+      const t = stuck[i], [x, , z] = t ? net.nodes.get(t.target) : [i === 0 ? 5.8 : 1.1, 0, Z.desk[0]], tx = x + 0.1, tz = z - 1.25;
+      if (atOnce) { p.x = tx; p.z = tz; }
       p.task = t && t.way.length === 0 ? t : null;
-      p.there = p.go(tx, Z.desk - 1.25, 0, dt);
+      p.there = p.go(tx, tz, 0, dt);
       p.presence = near(p.presence, i < crew ? 1 : 0, stand, 5);
     });
     keeper.go(X.boom - 0.15, -1.85, 0, dt);
@@ -482,7 +522,7 @@ export function createFactory({ root, el, openRun, describe }) {
 
     // Names of the stations, painted on the floor, with the count that the pipeline shows.
     const counted = (key) => { for (const [k, v] of Object.entries(s.counts || {})) if (norm(k) === key) return v; return 0; };
-    const ready = s.projects.reduce((sum, p) => sum + (p.readyCount || 0), 0), half = ((lanes - 1) / 2) * PITCH;
+    const ready = s.projects.reduce((sum, p) => sum + (p.readyCount || 0), 0), { half } = plan;
     const name = (x, z, n, text, col) => {
       const w = paint(g, String(n), x, z, 1.15, n > 0 ? col : c.muted, n > 0 ? 1 : 0.6);
       paint(g, text, x + w + 0.1, z + 0.12, 0.68, c.text, n > 0 ? 0.95 : 0.5);
@@ -492,9 +532,9 @@ export function createFactory({ root, el, openRun, describe }) {
     name(14, half + 2.55, counted("running"), "RUNNING", c.running);
     name(20.4, half + 2.55, counted("review"), "REVIEW", c.review);
     name(28.9, 3.4, counted("published"), "PUBLISHED", c.published);
-    name(37.4, 3.4, counted("done"), "MERGED", c.done);
+    name(X.boom + 1.2, 3.4, counted("done"), "MERGED", c.done);
     const stuck = counted("needsinfo") + counted("needshuman");
-    name(1.8, Z.desk + 2.2, stuck, "NEEDS YOU", counted("needshuman") ? c.needshuman : c.needsinfo);
+    name(1.8, Z.desk[Z.desk.length - 1] + 2.2, stuck, "NEEDS YOU", counted("needshuman") ? c.needshuman : c.needsinfo);
 
     // The board of the tracker.
     signFront(g, "TRACKER", 1.45, 3.07, -2.12, 0.38, c.helmet, 0.9, "left");
@@ -552,7 +592,7 @@ export function createFactory({ root, el, openRun, describe }) {
       }
     }
 
-    for (let i = 0; i < lanes; i++) lane(g, i, pulse, blink);
+    for (let i = 0; i < plan.lanes; i++) lane(g, i, pulse, blink);
     crew(g, pulse, blink);
 
     for (const p of particles) {
@@ -576,7 +616,7 @@ export function createFactory({ root, el, openRun, describe }) {
   }
 
   function lane(g, i, pulse, blink) {
-    const c = colours, z = laneZ(i, lanes), ticket = laneTicket(i), b = builders[i], run = ticket && ticket.run;
+    const c = colours, z = plan.laneZ(i), ticket = laneTicket(i), b = builders[i], run = ticket && ticket.run;
     const state = run ? norm(run.state) : "", phase = run ? norm(run.phase) : "", here = ticket && ticket.way.length === 0;
     const forging = b.blend, beat = (time * 0.95 + i * 0.37) % 1, weld = b.busy && phase !== "implementing";
     const limited = phase === "waitingforlimit";
@@ -641,14 +681,14 @@ export function createFactory({ root, el, openRun, describe }) {
 
     // Reviewers come with fresh eyes, and leave when the change does.
     const reviews = run && state === "review" ? run.currentReviews || [] : [];
-    for (let k = 0; k < 4; k++) {
+    for (let k = 0; k < plan.lamps; k++) {
       const review = reviews[k], result = review && review.result ? norm(review.result.verdict) : "";
       const col = result === "approve" ? c.good : result ? c.bad : c.review, lit = result ? 1 : review && here ? 0.3 + 0.5 * pulse : 0;
-      g.box(X.review + 1.2, 2.24 - k * 0.22, z - 0.885, 0.3, 0.14, 0.02, lit ? mix(c.bodyDark, col, 0.3 + 0.7 * lit) : c.deck, { glow: lit ? 1 : 0, noShadow: true });
+      g.box(plan.panel - 0.15, lampY(k, plan.lamps), z - 0.885, 0.3, 0.14, 0.02, lit ? mix(c.bodyDark, col, 0.3 + 0.7 * lit) : c.deck, { glow: lit ? 1 : 0, noShadow: true });
     }
     reviewers[i].forEach((r, k) => {
       if (r.presence < 0.03) return;
-      const wave = Math.sin(time * 1.5 + k * 2), heading = [0, 0.75, -0.75][k];
+      const wave = Math.sin(time * 1.5 + k * 2), { heading } = plan.seats[k];
       g.contact(r.x - 0.2, r.z - 0.16, 0.4, 0.32, 0.25, c.shadow * 0.8 * r.presence, 0.02);
       const [, hand] = figure(g, c, turnY(move(IDENTITY, r.x, 0, r.z), heading), false, c.reviewer, {
         size: r.presence, lean: r.looks ? 0.16 : 0, look: [0.12 * wave, r.looks ? 0.3 + 0.08 * wave : 0], lamp: c.review,
@@ -704,15 +744,53 @@ export function createFactory({ root, el, openRun, describe }) {
 
   /** The whole factory, beside the panel on wide screens and below it on narrow ones. */
   function fit(atOnce) {
-    if (!lanes || root.clientWidth === 0) return;
+    if (!laid || root.clientWidth === 0) return;
     const points = corners(false).map(project), xs = points.map((p) => p[0]), ys = points.map((p) => p[1]);
     const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
     const width = root.clientWidth, height = root.clientHeight, narrow = width < 900, top = narrow ? 120 : 24, foot = narrow ? 70 : 24, side = narrow ? 12 : 28;
-    const goal = Math.min((width - side * 2) / (x1 - x0), (height - top - foot) / (y1 - y0));
+    // The view with the floor at a place between the margins: 0 is left or top, 1 is right or bottom.
+    const most = Math.min((width - side * 2) / (x1 - x0), (height - top - foot) / (y1 - y0));
+    const view = (scale, across, down) => {
+      const left = side + (width - side * 2 - (x1 - x0) * scale) * across, over = top + (height - top - foot - (y1 - y0) * scale) * down;
+      return { x: x0 + (width / 2 - left) / scale, y: y1 - (height / 2 - over) / scale, scale };
+    };
     camera.own = false;
-    camera.goal = { x: (x0 + x1) / 2, y: (y0 + y1) / 2 + (top - foot) / 2 / goal, scale: goal };
+    camera.goal = (!narrow && beside(view, most)) || view(most, 0.5, 0.5);
     if (atOnce) { Object.assign(camera, camera.goal); camera.goal = null; }
     if (calm.matches) { if (camera.goal) Object.assign(camera, camera.goal); camera.goal = null; requestDraw(); }
+  }
+
+  /** The largest view in which the floor does not run below the texts, or null when it would get too small. */
+  function beside(view, most) {
+    const page = root.getBoundingClientRect(), texts = (nodes) => nodes.map((n) => n.getBoundingClientRect()).filter((b) => b.width > 0 && b.height > 0)
+      .map((b) => [b.left - page.left - 8, b.top - page.top - 8, b.right - page.left + 8, b.bottom - page.top + 8]);
+    const places = [0.5, 1, 0.75, 0.25, 0];
+    root.classList.remove("factory-full");
+    for (const [blocks, least, full] of [[texts([panel, ticker]), 0.72, false], [texts([panel]), 0.6, true]]) {
+      for (let k = 1; k >= least; k -= 0.02) {
+        for (const across of places) for (const down of places) {
+          const v = view(most * k, across, down);
+          if (blocks.some((b) => plan.slabs.some((s) => under(v, s, b)))) continue;
+          // A large floor needs the corner of the events. The dashboard still shows them.
+          root.classList.toggle("factory-full", full);
+          return v;
+        }
+      }
+    }
+    return null;
+  }
+
+  /** Whether a part of the platform, or what stands on it, is behind a rectangle of the screen. */
+  function under(v, s, [left, top, right, bottom]) {
+    return [0, 2.4].some((high) => {
+      const quad = [[s.x0, s.z0], [s.x1, s.z0], [s.x1, s.z1], [s.x0, s.z1]].map(([x, z]) => { const [px, py] = project([x, high, z]); return [root.clientWidth / 2 + (px - v.x) * v.scale, root.clientHeight / 2 - (py - v.y) * v.scale]; });
+      const box = [[left, top], [right, top], [right, bottom], [left, bottom]], edge = (a, b) => [b[1] - a[1], a[0] - b[0]];
+      // Two convex shapes are apart when a line fits between them.
+      return [[1, 0], [0, 1], edge(quad[0], quad[1]), edge(quad[1], quad[2])].every((n) => {
+        const on = (shape) => shape.map((p) => p[0] * n[0] + p[1] * n[1]), a = on(quad), b = on(box);
+        return Math.max(...a) > Math.min(...b) && Math.max(...b) > Math.min(...a);
+      });
+    });
   }
 
   function zoomAt(px, py, factor) {
@@ -766,7 +844,8 @@ export function createFactory({ root, el, openRun, describe }) {
     for (const t of tickets.values()) {
       if (t.leaving) continue;
       // What stands on the shelf shows its number on the ticket itself.
-      t.tag.hidden = t.area === "done" && t.way.length === 0;
+      // So does what is parked when it is too small and too much for a sign each.
+      t.tag.hidden = (t.area === "done" && t.way.length === 0) || (t.area === "published" && camera.scale < 15 && floor.parking > 1);
       if (t.tag.hidden) continue;
       // In front of the belt, where it hides neither the ticket nor who works on it. The back row of parked
       // tickets has others in front of it, so there the tag goes on top.
@@ -835,7 +914,7 @@ export function createFactory({ root, el, openRun, describe }) {
       if (!on) { cancelAnimationFrame(frame); frame = 0; return; }
       before = performance.now();
       size = measure();
-      if (lanes) {
+      if (laid) {
         // What happened while the view was closed is over: everything starts where it is now.
         for (const t of [...tickets.values()]) { if (t.leaving) drop(t); else jump(t); }
         fit(true);

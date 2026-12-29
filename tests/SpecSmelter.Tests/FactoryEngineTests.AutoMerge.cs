@@ -142,6 +142,7 @@ public sealed partial class FactoryEngineTests
         f.Host.Status = PullRequestStatus.Closed;
         await f.TickWithPollAsync();
         Assert.True(f.SingleRun().AutoMerge!.Contradicted);
+        Assert.DoesNotContain("merge it", f.Tracker.Comments[^1].Text, StringComparison.Ordinal);
     }
 
     [Fact]

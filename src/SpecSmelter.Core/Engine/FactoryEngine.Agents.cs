@@ -178,37 +178,47 @@ public sealed partial class FactoryEngine
     /// <summary>The run is over: none of its threads needs anybody any more, except one that still works.</summary>
     private async Task SettleAllAsync(RunRecord run, CancellationToken cancellationToken)
     {
-        foreach (var thread in run.OpenThreads.Except(run.LeftoverThreads, StringComparer.Ordinal).ToList())
+        // Each one takes a second or more, and after a merge the next pull request waits for this step.
+        var threads = run.OpenThreads.Except(run.LeftoverThreads, StringComparer.Ordinal).ToList();
+        var settled = await Task.WhenAll(threads.Select(t => SettleThreadAsync(run, t, ended: false, cancellationToken)));
+        foreach (var (thread, _) in threads.Zip(settled).Where(t => t.Second))
         {
-            await SettleAsync(run, thread, cancellationToken);
+            run.OpenThreads.Remove(thread);
         }
+
+        _store.Save(run);
     }
 
     /// <summary>Keeps the runner's list of active work short. It is only tidiness, so a failure stops nothing.</summary>
     /// <param name="ended">The agent was just seen to have ended, so nobody has to ask again.</param>
     private async Task SettleAsync(RunRecord run, string? thread, CancellationToken cancellationToken, bool ended = false)
     {
-        if (thread is null || !run.OpenThreads.Contains(thread))
+        if (thread is not null && run.OpenThreads.Contains(thread) && await SettleThreadAsync(run, thread, ended, cancellationToken))
         {
-            return;
+            run.OpenThreads.Remove(thread);
+            _store.Save(run);
         }
+    }
 
+    /// <summary>Leaves the record alone, because the threads of a run are settled at the same time.</summary>
+    private async Task<bool> SettleThreadAsync(RunRecord run, string thread, bool ended, CancellationToken cancellationToken)
+    {
         try
         {
             var handle = new RunnerHandle(run.Runner ?? _runner.Kind, thread, null, null);
             if (!ended && (await _runner.GetStatusAsync(handle, cancellationToken)).Activity == RunnerActivity.Running)
             {
                 // Somebody works with the agent, so the thread stays in sight.
-                return;
+                return false;
             }
 
             await _runner.SettleAsync(handle, cancellationToken);
-            run.OpenThreads.Remove(thread);
-            _store.Save(run);
+            return true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             _logger.LogWarning(ex, "Settling the thread {Thread} of run {RunId} failed", thread, run.RunId);
+            return false;
         }
     }
 

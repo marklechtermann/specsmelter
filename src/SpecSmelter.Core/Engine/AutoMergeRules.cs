@@ -113,8 +113,10 @@ public static class AutoMergeRules
             person.Add("The change is not the one the independent review approved.");
         }
 
-        // Every review counts, not only the last one: a later reviewer may not know the reason.
-        foreach (var reason in run.Reviews.Select(r => r.NeedsPerson).Where(r => !string.IsNullOrWhiteSpace(r)).Distinct(StringComparer.Ordinal))
+        // Every review counts, not only the last one: a later reviewer may not know the reason. A person
+        // who accepted the findings of a refused change is the person that reviews until then asked for.
+        var accepted = run.Refusal is { AcceptedBy: not null } refusal ? refusal : null;
+        foreach (var reason in run.Reviews.Where(r => r.Number > (accepted?.Review ?? 0)).Select(r => r.NeedsPerson).Where(r => !string.IsNullOrWhiteSpace(r)).Distinct(StringComparer.Ordinal))
         {
             person.Add($"A reviewer asks for a person: {reason}");
         }
@@ -240,9 +242,11 @@ public static class AutoMergeRules
             person.Add($"Test files were deleted: {Some(deletedTests)}.");
         }
 
-        if (run.FixRounds > options.MaxFixRounds)
+        // A refused change has used all its rounds, and the person who accepted it knew that.
+        var fixRounds = run.FixRounds - (accepted?.FixRounds ?? 0);
+        if (fixRounds > options.MaxFixRounds)
         {
-            person.Add(string.Create(CultureInfo.InvariantCulture, $"The agent needed {run.FixRounds} fix rounds; the limit is {options.MaxFixRounds}."));
+            person.Add(string.Create(CultureInfo.InvariantCulture, $"The agent needed {fixRounds} fix rounds; the limit is {options.MaxFixRounds}."));
         }
 
         if (options.RequireDifferentReviewModel && ModelProblem(run) is { } problem)

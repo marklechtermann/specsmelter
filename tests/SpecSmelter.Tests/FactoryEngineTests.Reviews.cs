@@ -43,6 +43,40 @@ public sealed partial class FactoryEngineTests
     }
 
     [Fact]
+    public async Task A_change_that_one_review_refuses_in_every_round_ends_with_a_person()
+    {
+        using var f = await InReviewAsync(
+            prepare: x => { x.Git.Changed = ["refused1.txt"]; x.Git.Files[Demo.ReviewerPath] = Demo.ReviewerFile; },
+            reviews: Review(Demo.Reviewer, Demo.RefusedFiles));
+
+        for (var round = 1; round <= 3; round++)
+        {
+            Assert.Equal(FactoryState.Review, f.SingleRun().State);
+            Assert.Equal(["general", Demo.Reviewer], f.SingleRun().CurrentReviews.Select(r => r.Name));
+            f.Runner.FinishReview(f.Runner.ReviewOf(null), "approve");
+            f.Runner.FinishReview(f.Runner.ReviewOf(Demo.Reviewer), "changes", ("blocker", "The time is more than five seconds old."));
+            await f.TickAsync();
+            Assert.Equal(round, f.SingleRun().ReviewRound);
+            if (round < 3)
+            {
+                Assert.Equal(RunPhase.Fixing, f.SingleRun().Phase);
+                f.Runner.FinishImplementation();
+                await f.TickAsync();
+            }
+        }
+
+        var run = f.SingleRun();
+        Assert.Equal(FactoryState.NeedsHuman, run.State);
+        Assert.Contains("after 3 round(s)", run.Question, StringComparison.Ordinal);
+        Assert.False(f.Host.Published);
+
+        // A person decides that the change is good, and merges it.
+        f.Host.Status = PullRequestStatus.Merged;
+        await f.TickWithPollAsync();
+        Assert.Equal(FactoryState.Done, f.SingleRun().State);
+    }
+
+    [Fact]
     public async Task A_named_review_gets_the_instructions_of_its_agent_file()
     {
         using var f = await InReviewAsync(prepare: x => x.Git.Files[".agents/agents/web-api.md"] = "---\nname: web-api\n---\nEvery endpoint checks permissions.\n", reviews: Review("web-api"));
@@ -80,7 +114,7 @@ public sealed partial class FactoryEngineTests
         Assert.Equal(["general", "web-api", "security"], run.Reviews.Select(r => r.Name));
         Assert.All(run.Reviews, r => Assert.Equal((1, "c1"), (r.Number, r.Commit)));
         var comment = Assert.Single(f.Host.PullRequestComments);
-        Assert.All(["### general: approve", "### web-api: approve", "### security: approve"], part => Assert.Contains(part, comment, StringComparison.Ordinal));
+        Assert.All(["### general: approved (", "### web-api: approved (", "### security: approved ("], part => Assert.Contains(part, comment, StringComparison.Ordinal));
         Assert.Equal(3, f.Runner.Cleaned.Count);
     }
 
@@ -130,6 +164,102 @@ public sealed partial class FactoryEngineTests
 
         Assert.Equal(FactoryState.Running, f.SingleRun().State);
         Assert.Contains("security: The verdict is \"changes\", but no finding explains it.", Assert.Single(f.Runner.Sent).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The comments on the ticket that tell what a round of reviews found.</summary>
+    private static List<string> RoundsOnTicket(Factory f) => [.. f.Tracker.Comments.Select(c => c.Text).Where(t => t.Contains("**Review ", StringComparison.Ordinal))];
+
+    [Fact]
+    public async Task The_ticket_tells_what_every_round_found_and_what_follows()
+    {
+        using var f = await InReviewAsync(reviews: [Review("web-api"), Review("security")]);
+        f.Runner.FinishReview(f.Runner.ReviewOf(null), "approve", ("nit", "Rename x."));
+        f.Runner.FinishReview(f.Runner.ReviewOf("web-api"), "approve");
+        f.Runner.FinishReview(f.Runner.ReviewOf("security"), "changes", ("minor", "A typo."), ("blocker", "No permission check."));
+        await f.TickAsync();
+
+        var refused = Assert.Single(RoundsOnTicket(f));
+        Assert.Contains("**Review 1.** **Refused by security.** Approved by general, web-api. Round 1 of 3, commit `c1`.", refused, StringComparison.Ordinal);
+        Assert.Contains("- **security**: refused (", refused, StringComparison.Ordinal);
+        Assert.Contains("- **general**: approved, with 1 small finding (", refused, StringComparison.Ordinal);
+        Assert.Contains("- **web-api**: approved (", refused, StringComparison.Ordinal);
+        Assert.Contains("Review says approve.", refused, StringComparison.Ordinal);
+        AssertOrder(refused, "**security**", "No permission check.", "A typo.", "**general**", "Rename x.", "The findings go back to the agent.");
+        Assert.Contains("[The whole review](https://example.test/o/r/pull/7#comment-1)", refused, StringComparison.Ordinal);
+
+        // On the pull request the refusal is not hidden between the approvals.
+        AssertOrder(Assert.Single(f.Host.PullRequestComments), "**Refused by security.** Approved by general, web-api.", "### security: refused (", "No permission check.", "### general: approved, with 1 small finding (", "### web-api: approved (");
+
+        f.Git.Commit("c2");
+        f.Runner.FinishImplementation();
+        await f.TickAsync();
+        foreach (var name in new[] { null, "web-api", "security" })
+        {
+            f.Runner.FinishReview(f.Runner.ReviewOf(name), "approve");
+        }
+
+        await f.TickAsync();
+        Assert.Equal(FactoryState.Published, f.SingleRun().State);
+        Assert.Equal(2, RoundsOnTicket(f).Count);
+        var approved = RoundsOnTicket(f)[1];
+        Assert.Contains("**Review 2.** Approved by general, web-api, security. Round 2 of 3, commit `c2`.", approved, StringComparison.Ordinal);
+        Assert.DoesNotContain("efused", approved, StringComparison.Ordinal);
+        Assert.DoesNotContain("go back", approved, StringComparison.Ordinal);
+        Assert.Contains("#comment-2)", approved, StringComparison.Ordinal);
+
+        static void AssertOrder(string text, params string[] parts)
+        {
+            var at = -1;
+            foreach (var part in parts)
+            {
+                var next = text.IndexOf(part, at + 1, StringComparison.Ordinal);
+                Assert.True(next > at, $"\"{part}\" is missing or in the wrong place:\n{text}");
+                at = next;
+            }
+        }
+    }
+
+    [Fact]
+    public async Task A_round_is_told_once_although_what_follows_takes_several_tries()
+    {
+        using var f = await InReviewAsync();
+        f.Host.PublishFails = true;
+        f.Tracker.Down = true;
+        f.Runner.FinishReview("approve");
+        await f.TickAsync();
+        await f.TickAsync();
+        Assert.Empty(RoundsOnTicket(f));
+
+        // The tracker was away, so the comment comes later, but it comes.
+        f.Tracker.Down = false;
+        await f.TickWithPollAsync();
+        f.Host.PublishFails = false;
+        await f.TickWithPollAsync();
+        Assert.Equal(FactoryState.Published, f.SingleRun().State);
+        Assert.Single(RoundsOnTicket(f));
+        Assert.Single(f.Host.PullRequestComments);
+    }
+
+    [Fact]
+    public async Task The_ticket_says_why_an_approval_did_not_count()
+    {
+        using var f = await InReviewAsync();
+        f.Git.Commit("c2");
+        f.Runner.FinishReview("approve");
+        await f.TickAsync();
+        Assert.Single(RoundsOnTicket(f));
+        Assert.Contains(f.Tracker.Comments, c => c.Text.Contains("The branch moved to `c2` during the review", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_long_list_of_findings_is_cut_on_the_ticket_but_not_on_the_pull_request()
+    {
+        using var f = await InReviewAsync();
+        f.Runner.FinishReview("changes", [.. Enumerable.Range(1, 12).Select(i => ("major", $"Problem {i}."))]);
+        await f.TickAsync();
+        Assert.Contains("  - and 2 more, see the pull request", Assert.Single(RoundsOnTicket(f)), StringComparison.Ordinal);
+        Assert.DoesNotContain("Problem 11.", RoundsOnTicket(f)[0], StringComparison.Ordinal);
+        Assert.Contains("Problem 12.", Assert.Single(f.Host.PullRequestComments), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -182,7 +312,7 @@ public sealed partial class FactoryEngineTests
         }
 
         await f.TickAsync();
-        Assert.Contains("### deep: approve (claude", Assert.Single(f.Host.PullRequestComments), StringComparison.Ordinal);
+        Assert.Contains("### deep: approved (claude", Assert.Single(f.Host.PullRequestComments), StringComparison.Ordinal);
     }
 
     [Fact]

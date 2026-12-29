@@ -118,6 +118,7 @@ public sealed partial class FactoryEngineTests
             Assert.Equal(round, run.RepairRound);
             Assert.Contains("Failed HelloTests.Greets", f.Runner.Sent[^1].Message, StringComparison.Ordinal);
             Assert.False(File.Exists(Path.Combine(run.WorktreePath!, AgentResult.RelativePath)));
+            Assert.Contains($"The work goes back to the agent (repair round {round} of 2). Script gate failed: build passed, test failed (1)", f.Tracker.Comments[^1].Text, StringComparison.Ordinal);
         }
 
         f.Runner.FinishImplementation();
@@ -323,9 +324,9 @@ public sealed partial class FactoryEngineTests
     public async Task Tickets_without_a_spec_run_at_the_same_time()
     {
         using var f = new Factory(c => c.Factory.MaxParallelRuns = 3);
-        foreach (var (id, file) in new[] { "1", "2", "3" }.Zip(Demo.Files))
+        foreach (var (id, ticket) in new[] { "1", "2", "3" }.Zip(Demo.Plan(2, 1, [])))
         {
-            f.AddTicket(id, Demo.TicketTitle(file), inSpec: false, acceptanceCriteria: false, description: Demo.TicketText(file));
+            f.AddTicket(id, ticket.Title, inSpec: false, acceptanceCriteria: false, description: ticket.Text);
         }
 
         await f.TickAsync();

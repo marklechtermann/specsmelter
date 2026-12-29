@@ -121,6 +121,9 @@ public sealed record ExpectedChecks(IReadOnlyList<string> Required, IReadOnlyLis
 /// <param name="Kind">What a refusal means for the next step.</param>
 public sealed record MergeOutcome(bool Merged, bool Accepted, string? Refusal = null, MergeRefusal Kind = MergeRefusal.Final)
 {
+    /// <summary>The new commit on the base branch, if the host names it.</summary>
+    public string? MergeCommit { get; init; }
+
     /// <summary>Reads a refusal of GitHub or Azure Repos. With several merges at the same time some of them only come at the wrong moment.</summary>
     public static MergeOutcome Refused(int status, string? message) =>
         new(Merged: false, Accepted: false, $"{status} {message ?? "no reason given"}", status switch

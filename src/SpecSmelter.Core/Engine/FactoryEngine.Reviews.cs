@@ -116,8 +116,7 @@ public sealed partial class FactoryEngine
                 return;
             }
 
-            await StartReviewAsync(run, context, review, cancellationToken);
-            if (run.State != FactoryState.Review)
+            if (!await StartInTimeAsync(context, () => StartReviewAsync(run, context, review, cancellationToken), cancellationToken) || run.State != FactoryState.Review)
             {
                 return;
             }
@@ -266,6 +265,8 @@ public sealed partial class FactoryEngine
             r.Number, run.ReviewCommit, r.Result!.Verdict, Shorten(r.Result.Summary) ?? "", r.Result.Findings.Select(f => f.ToString()).ToList(), r.Result.NeedsPerson, r.Name)));
         run.Verdict = ReviewResult.Combine([.. run.CurrentReviews.Select(r => (r.Name, r.Result!))]);
         run.VerdictPosted = false;
+        run.VerdictUrl = null;
+        run.VerdictOnTicket = false;
         _store.Save(run);
         await ApplyVerdictAsync(run, context, run.Verdict, cancellationToken);
     }
@@ -381,31 +382,95 @@ public sealed partial class FactoryEngine
 
     private static string Names(RunRecord run) => string.Join(", ", run.CurrentReviews.Select(r => r.Name));
 
-    /// <summary>One comment for the round. With several reviews each has its own section.</summary>
-    private static string ReviewComment(RunRecord run, ReviewResult verdict)
+    // ------------------------------------------------------------------ what people read about a round
+
+    /// <summary>The most findings that a comment on the ticket lists for one review. The pull request has all of them.</summary>
+    private const int MaxListedFindings = 10;
+
+    /// <summary>The findings of all reviews of the round, for the pull request. A refusal comes first, because it decides.</summary>
+    private string ReviewComment(RunRecord run)
     {
         var b = new StringBuilder();
-        var several = run.CurrentReviews.Count > 1;
-        b.AppendLine($"{TrackerText.CommentPrefix} · independent review {run.ReviewsStarted}{(several ? $": {Names(run)}" : $" ({run.ReviewHarness}{ModelSuffix(run.ReviewModel)})")}");
+        b.AppendLine($"{TrackerText.CommentPrefix} · independent review {run.ReviewsStarted}");
         b.AppendLine();
-        b.AppendLine($"**Verdict:** {verdict.Verdict}" + (run.ReviewCommit is null ? "" : $" for commit `{run.ReviewCommit}`"));
-        if (several)
+        b.AppendLine(RoundLine(run));
+        foreach (var review in Answered(run))
         {
-            foreach (var review in run.CurrentReviews.Where(r => r.Result is not null))
-            {
-                b.AppendLine();
-                b.AppendLine($"### {review.Name}: {OneLine(review.Result!.Verdict)} ({HarnessOf(run, review)}{ModelSuffix(review.Harness is null ? run.ReviewModel : review.Model)})");
-                AppendResult(b, review.Result);
-            }
-        }
-        else
-        {
-            AppendResult(b, verdict);
+            b.AppendLine();
+            b.AppendLine($"### {review.Name}: {Outcome(review.Result!)} ({AgentOf(run, review)})");
+            AppendResult(b, review.Result!);
         }
 
         b.AppendLine();
         b.AppendLine("An AI review is decision support, not an approval.");
         return b.ToString();
+    }
+
+    /// <summary>
+    /// The same round, shorter, for the ticket: who refused, who approved, and every finding. Whoever
+    /// reads only the ticket knows why the work went on or back.
+    /// </summary>
+    private string ReviewOnTicket(RunRecord run)
+    {
+        var b = new StringBuilder();
+        b.AppendLine($"**Review {run.ReviewsStarted}.** {RoundLine(run)}");
+        b.AppendLine();
+        foreach (var review in Answered(run))
+        {
+            var result = review.Result!;
+            var summary = Shorten(OneLine(result.Summary), 400);
+            b.AppendLine($"- **{review.Name}**: {Outcome(result)} ({AgentOf(run, review)}){(string.IsNullOrWhiteSpace(summary) ? "" : $". {summary}")}");
+            if (result.Findings.Count > 0)
+            {
+                b.AppendLine(ListOf([.. result.Findings.OrderByDescending(f => f.Blocks).Select(f => Shorten(OneLine(f.ToString()))!)], "  "));
+            }
+
+            if (!string.IsNullOrWhiteSpace(result.NeedsPerson))
+            {
+                b.AppendLine($"  - A person should look at this before the merge: {OneLine(result.NeedsPerson)}");
+            }
+        }
+
+        b.AppendLine();
+        if (Answered(run).Any(r => !r.Result!.Approves))
+        {
+            b.Append(run.ReviewRound < _config.Factory.ReviewRounds ? "The findings go back to the agent. " : "No review round is left. ");
+        }
+
+        b.Append($"[The whole review]({run.VerdictUrl ?? run.PullRequestUrl})");
+        return b.ToString();
+    }
+
+    /// <summary>For example "Refused by security. Approved by general, scope. Round 1 of 3, commit `abc`."</summary>
+    private string RoundLine(RunRecord run)
+    {
+        var refused = Answered(run).Where(r => !r.Result!.Approves).Select(r => r.Name).ToList();
+        var approved = Answered(run).Where(r => r.Result!.Approves).Select(r => r.Name).ToList();
+        return (refused.Count == 0 ? "" : $"**Refused by {string.Join(", ", refused)}.** ")
+            + (approved.Count == 0 ? "" : $"Approved by {string.Join(", ", approved)}. ")
+            + $"Round {run.ReviewRound} of {_config.Factory.ReviewRounds}"
+            + (run.ReviewCommit is null ? "." : $", commit `{run.ReviewCommit}`.");
+    }
+
+    private static IEnumerable<ReviewRun> Answered(RunRecord run) => run.CurrentReviews.Where(r => r.Result is not null).OrderBy(r => r.Result!.Approves);
+
+    /// <summary>What the review means for the change. The findings decide that, not the word of the reviewer (see <see cref="ReviewResult.Approves"/>).</summary>
+    private static string Outcome(ReviewResult result) =>
+        !result.Approves ? "refused" + (result.Findings.Count == 0 ? " without naming a finding" : "")
+        : result.Findings.Count == 0 ? "approved"
+        : $"approved, with {result.Findings.Count} small {(result.Findings.Count == 1 ? "finding" : "findings")}";
+
+    private static string AgentOf(RunRecord run, ReviewRun review) => $"{HarnessOf(run, review)}{ModelSuffix(review.Harness is null ? run.ReviewModel : review.Model)}";
+
+    private static string ListOf(IReadOnlyList<string> findings, string indent = "")
+    {
+        var lines = findings.Take(MaxListedFindings).Select(f => $"{indent}- {f}").ToList();
+        if (findings.Count > MaxListedFindings)
+        {
+            lines.Add($"{indent}- and {findings.Count - MaxListedFindings} more, see the pull request");
+        }
+
+        return string.Join('\n', lines);
     }
 
     private static void AppendResult(StringBuilder b, ReviewResult result)

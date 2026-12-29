@@ -33,33 +33,57 @@ export function palette() {
 
 // ---------- floor plan ----------
 
-/** Height of the belts, size of a ticket, distance between two lanes. */
-export const BELT = 0.72, CUBE = 0.86, PITCH = 3.4;
+/** Height of the belts, size of a ticket. */
+export const BELT = 0.72, CUBE = 0.86;
+export const RACK_LEVELS = [0.42, 1.5, 2.58];
+export const FURNACE = [9.7, -4.3];
 
-/** Places along the flow. Every slot of the factory has a lane of its own, from the bench to the review. */
-export const X = {
+/** Places along the flow that never move. */
+const AT = {
   ready: [6.2, 5.05, 3.9, 2.75, 1.6], claim: [10.85, 9.5, 8.15], split: 12.6, bay: 16.3, ci: 20.2, review: 23.8, join: 27.2,
-  parking: [30.1, 31.4, 32.7, 34], boom: 36.2, rack: [38.2, 39.5, 40.8, 42.1, 43.4], end: 44.2,
   desk: [10.4, 8.9, 7.4, 5.9, 4.4, 2.9],
 };
-export const Z = { desk: 6.3, parking: [-1.15, 1.15], rack: -2.1, furnace: -4.3 };
-export const RACK_LEVELS = [0.42, 1.5, 2.58];
-export const FURNACE = [9.7, Z.furnace];
+const PARKING = { columns: 4, step: 1.3, rows: [-1.15, 1.15] }, SEATS_IN_ROW = 5, SEAT_ROW = 0.85;
 
-export const laneZ = (lane, lanes) => (lane - (lanes - 1) / 2) * PITCH;
+/** Tickets that fit into one block of the parking area and into one row of the desk. The floor grows by these. */
+export const PARKING_BLOCK = PARKING.columns * PARKING.rows.length, DESK_ROW = AT.desk.length;
 
-/** The platform: a part with the tracker and the desk, one with the lanes, one with what is finished. */
-export function slabs(lanes) {
-  const half = ((lanes - 1) / 2) * PITCH;
-  return [
-    { x0: -0.4, x1: 11.9, z0: -6.9, z1: 9.6 },
-    { x0: 11.9, x1: 28.3, z0: Math.min(-half - 2.6, -5), z1: Math.max(half + 3.9, Z.desk + 1.6) },
-    { x0: 28.3, x1: 45, z0: -3.7, z1: 4.9 },
-  ];
+/**
+ * The floor of a factory of this size. Every slot has a lane of its own, from the bench to the review, with a
+ * seat for each review agent that may work there at once and a lamp for each review. `parking` counts blocks
+ * of the parking area, `desks` rows of the desk.
+ */
+export function floorPlan({ lanes, seats, lamps, parking, desks }) {
+  const rows = Math.ceil(seats / SEATS_IN_ROW), behind = (rows - 1) * SEAT_ROW, pitch = 3.4 + behind, half = ((lanes - 1) / 2) * pitch;
+  const columns = PARKING.columns * parking, moved = (columns - PARKING.columns) * PARKING.step;
+  const X = {
+    ...AT, parking: Array.from({ length: columns }, (_, i) => 30.1 + i * PARKING.step), boom: 36.2 + moved,
+    rack: [38.2, 39.5, 40.8, 42.1, 43.4].map((x) => x + moved), end: 44.2 + moved,
+  };
+  const Z = { parking: PARKING.rows, rack: -2.1, desk: Array.from({ length: desks }, (_, i) => 6.3 + i * 2.7) };
+
+  // The first seat is in the middle, the next ones beside it, and all look at the turntable.
+  const gap = Math.min(seats, SEATS_IN_ROW) > 3 ? 0.92 : 1.15;
+  const seat = (_, i) => {
+    const row = Math.floor(i / SEATS_IN_ROW), k = i % SEATS_IN_ROW, dx = Math.ceil(k / 2) * gap * (k % 2 ? -1 : 1), dz = -1.3 - row * SEAT_ROW;
+    return { dx, dz, heading: Math.atan2(-dx, -dz) };
+  };
+  const wide = Math.floor(Math.min(seats, SEATS_IN_ROW) / 2) * gap;
+  return {
+    lanes, pitch, half, behind, X, Z, lamps, panel: AT.review + Math.max(1.35, wide + 0.6), seats: Array.from({ length: seats }, seat),
+    laneZ: (lane) => lane * pitch - half,
+    room: { claim: AT.claim.length, lane: lanes, published: columns * PARKING.rows.length, desk: DESK_ROW * desks, done: X.rack.length * RACK_LEVELS.length },
+    /** The platform: a part with the tracker and the desk, one with the lanes, one with what is finished. */
+    slabs: [
+      { x0: -0.4, x1: 11.9, z0: -6.9, z1: Z.desk[desks - 1] + 3.3 },
+      { x0: 11.9, x1: 28.3, z0: Math.min(-half - behind - 2.6, -5), z1: Math.max(half + 3.9, Z.desk[desks - 1] + 1.6) },
+      { x0: 28.3, x1: 45 + moved, z0: -3.7, z1: 4.9 },
+    ],
+  };
 }
 
 /** Which places are connected, for tickets that travel. Keys are the places, lines are belts. */
-export function network(lanes) {
+export function network({ lanes, laneZ, X, Z }) {
   const nodes = new Map(), edges = new Map();
   const node = (key, x, y, z) => { nodes.set(key, [x, y, z]); edges.set(key, []); return key; };
   const connect = (keys) => {
@@ -69,17 +93,17 @@ export function network(lanes) {
 
   const main = [node("split", X.split, BELT, 0), ...X.ready.map((x, i) => node("ready" + i, x, BELT, 0)), ...X.claim.map((x, i) => node("claim" + i, x, BELT, 0))];
   along(0, main);
-  const split = ["split", node("turn", X.split, BELT, Z.desk)], join = [node("join", X.join, BELT, 0)];
+  const split = ["split", ...Z.desk.map((z, row) => node("turn" + row, X.split, BELT, z))], join = [node("join", X.join, BELT, 0)];
   for (let i = 0; i < lanes; i++) {
-    const z = laneZ(i, lanes);
-    const lane = [node("in" + i, X.split, BELT, z), node("bay" + i, X.bay, BELT, z), node("ci" + i, X.ci, BELT, z), node("review" + i, X.review, BELT, z), node("out" + i, X.join, BELT, z)];
+    const z = laneZ(i);
+    const lane = [node("in" + i, X.split, BELT, z), node("bay" + i, AT.bay, BELT, z), node("ci" + i, X.ci, BELT, z), node("review" + i, X.review, BELT, z), node("out" + i, X.join, BELT, z)];
     connect(lane);
     split.push(lane[0]);
     join.push(lane[4]);
   }
   along(2, split);
   along(2, join);
-  along(0, ["turn", ...X.desk.map((x, i) => node("desk" + i, x, BELT, Z.desk))]);
+  Z.desk.forEach((z, row) => along(0, ["turn" + row, ...X.desk.map((x, i) => node("desk" + (row * X.desk.length + i), x, BELT, z))]));
 
   const out = ["join", node("boom", X.boom, BELT, 0)];
   X.parking.forEach((x, i) => {
@@ -172,22 +196,26 @@ export function portal(g, c, x, z, title, col) {
 /** The bench of a lane, with the pole for its lamp. */
 export function bench(g, c, z) {
   const edge = { edge: c.edge };
-  g.box(X.bay - 1.15, 0, z - 0.62, 2.3, BELT - 0.1, 1.24, c.body, edge);
-  g.box(X.bay - 1.22, BELT - 0.1, z - 0.7, 2.44, 0.1, 1.4, c.bodyLight, edge);
-  for (const x of [-0.38, 0.38]) g.box(X.bay + x - 0.01, 0.06, z + 0.62, 0.02, BELT - 0.22, 0.012, c.bodyDark);
-  g.contact(X.bay - 1.15, z - 0.62, 2.3, 1.24, 0.45, c.shadow);
-  g.cylinder(X.bay + 1.02, BELT, z - 0.5, 0.035, 0.95, c.bodyLight);
+  g.box(AT.bay - 1.15, 0, z - 0.62, 2.3, BELT - 0.1, 1.24, c.body, edge);
+  g.box(AT.bay - 1.22, BELT - 0.1, z - 0.7, 2.44, 0.1, 1.4, c.bodyLight, edge);
+  for (const x of [-0.38, 0.38]) g.box(AT.bay + x - 0.01, 0.06, z + 0.62, 0.02, BELT - 0.22, 0.012, c.bodyDark);
+  g.contact(AT.bay - 1.15, z - 0.62, 2.3, 1.24, 0.45, c.shadow);
+  g.cylinder(AT.bay + 1.02, BELT, z - 0.5, 0.035, 0.95, c.bodyLight);
 }
 
 /** The turntable on which reviewers look at a change, and the panel with one lamp per review. */
-export function reviewTable(g, c, z) {
-  const edge = { edge: c.edge };
-  g.cylinder(X.review, 0, z, 0.55, BELT - 0.1, c.bodyDark, edge);
-  g.cylinder(X.review, BELT - 0.1, z, 0.88, 0.1, c.bodyLight, edge);
-  g.contact(X.review - 0.6, z - 0.6, 1.2, 1.2, 0.5, c.shadow);
-  g.cylinder(X.review + 1.35, 0, z - 0.95, 0.05, 1.5, c.bodyLight);
-  g.box(X.review + 1.13, 1.5, z - 1.02, 0.44, 1.0, 0.14, c.bodyDark, edge);
+export function reviewTable(g, c, z, { panel, lamps }) {
+  const edge = { edge: c.edge }, x = AT.review;
+  g.cylinder(x, 0, z, 0.55, BELT - 0.1, c.bodyDark, edge);
+  g.cylinder(x, BELT - 0.1, z, 0.88, 0.1, c.bodyLight, edge);
+  g.contact(x - 0.6, z - 0.6, 1.2, 1.2, 0.5, c.shadow);
+  g.cylinder(panel, 0, z - 0.95, 0.05, 1.5, c.bodyLight);
+  g.box(panel - 0.22, 1.5, z - 1.02, 0.44, 0.12 + lamps * LAMP, 0.14, c.bodyDark, edge);
 }
+
+/** The height of one lamp on the panel, and where the lamp of a review is: the first one on top. */
+const LAMP = 0.22;
+export const lampY = (lamp, lamps) => 1.58 + (lamps - 1 - lamp) * LAMP;
 
 /** The board of the tracker, behind the queue. */
 export function trackerBoard(g, c) {
@@ -216,7 +244,7 @@ export function furnace(g, c) {
 }
 
 /** The shelf for what is merged. */
-export function rack(g, c) {
+export function rack(g, c, { X, Z }) {
   const edge = { edge: c.edge }, x0 = X.rack[0] - 0.65, x1 = X.rack[4] + 0.65, z0 = Z.rack - 0.55, depth = 1.1;
   for (const y of RACK_LEVELS) g.box(x0, y - 0.1, z0, x1 - x0, 0.1, depth, c.body, edge);
   for (const x of [x0 - 0.06, (x0 + x1) / 2 - 0.06, x1 - 0.06]) for (const z of [z0, z0 + depth - 0.1]) if (z === z0 || x !== (x0 + x1) / 2 - 0.06) g.box(x, 0, z, 0.12, 3.75, 0.1, c.bodyDark, edge);

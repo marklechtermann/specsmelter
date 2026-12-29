@@ -176,9 +176,12 @@ public sealed class SignalOptions
     /// <summary>Set by people on a spec, a ticket or a pull request: never merge this automatically.</summary>
     public string Hold { get; set; } = "do-not-merge";
 
+    /// <summary>Set by people on a ticket whose change the reviews refused in every round: go on with it anyway.</summary>
+    public string AcceptFindings { get; set; } = "accept-findings";
+
     /// <summary>The signals people set. SpecSmelter reads them and never writes them.</summary>
     [YamlIgnore]
-    public IReadOnlyList<string> PeopleOwned => [Ready, SpecApproved, AutoMerge, Hold];
+    public IReadOnlyList<string> PeopleOwned => [Ready, SpecApproved, AutoMerge, Hold, AcceptFindings];
 
     [YamlIgnore]
     public IReadOnlyList<string> FactoryOwned => [Claimed, Running, Review, Published, NeedsInfo, NeedsHuman];

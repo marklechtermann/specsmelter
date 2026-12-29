@@ -9,8 +9,29 @@ using SpecSmelter.Core.Infrastructure;
 namespace SpecSmelter.Core.Trackers;
 
 /// <summary>Small JSON-over-HTTP helper shared by the GitHub and Azure DevOps adapters.</summary>
-public sealed class RestClient(HttpClient http, Func<CancellationToken, Task<AccessToken>> tokenSource, IReadOnlyDictionary<string, string>? defaultHeaders = null)
+/// <param name="asksForChanges">
+/// Keeps the last answers and asks the host only whether something changed. GitHub does not count the
+/// answer "nothing changed" against the requests per hour, so SpecSmelter may ask often.
+/// </param>
+public sealed class RestClient(
+    HttpClient http, Func<CancellationToken, Task<AccessToken>> tokenSource, IReadOnlyDictionary<string, string>? defaultHeaders = null, bool asksForChanges = false)
 {
+    private const int MaxAnswers = 400;
+    private const int MaxAnswerLength = 500_000;
+
+    private readonly Lock _sync = new();
+    private readonly Dictionary<string, Answer> _answers = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Allowance> _allowances = new(StringComparer.Ordinal);
+    private long _uses;
+
+    private sealed record Answer(string Tag, string Text)
+    {
+        public long LastUse { get; set; }
+    }
+
+    /// <summary>What the host said last about one kind of requests.</summary>
+    private sealed record Allowance(long Limit, long Left, DateTimeOffset Until);
+
     public static readonly string UserAgent = "specsmelter/" + (typeof(RestClient).Assembly.GetName().Version?.ToString(3) ?? "0.0.0");
 
     public async Task<JsonNode?> SendAsync(HttpMethod method, string url, object? body, CancellationToken cancellationToken, string contentType = "application/json", bool allowNotFound = false)
@@ -46,8 +67,21 @@ public sealed class RestClient(HttpClient http, Func<CancellationToken, Task<Acc
             request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(contentType);
         }
 
+        var known = asksForChanges && method == HttpMethod.Get ? Recall(url) : null;
+        if (known is not null)
+        {
+            request.Headers.TryAddWithoutValidation("If-None-Match", known.Tag);
+        }
+
         using var response = await SendAsync(request, cancellationToken);
-        var text = await response.Content.ReadAsStringAsync(cancellationToken);
+        NoteAllowance(response.Headers);
+        var unchanged = known is not null && response.StatusCode == HttpStatusCode.NotModified;
+        var text = unchanged ? known!.Text : await response.Content.ReadAsStringAsync(cancellationToken);
+        if (asksForChanges && method == HttpMethod.Get && response.StatusCode == HttpStatusCode.OK)
+        {
+            Keep(url, response.Headers, text);
+        }
+
         JsonNode? parsed = null;
         if (!string.IsNullOrWhiteSpace(text))
         {
@@ -61,6 +95,11 @@ public sealed class RestClient(HttpClient http, Func<CancellationToken, Task<Acc
             }
         }
 
+        if (unchanged)
+        {
+            return (HttpStatusCode.OK, parsed, response.Headers);
+        }
+
         if (throwOnError && !response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.NotFound)
         {
             var snippet = text.Length > 400 ? text[..400] : text;
@@ -68,6 +107,64 @@ public sealed class RestClient(HttpClient http, Func<CancellationToken, Task<Acc
         }
 
         return (response.StatusCode, parsed, response.Headers);
+    }
+
+    /// <summary>Less than a fifth of the requests that the host allows in this period is left.</summary>
+    public bool IsNearLimit(DateTimeOffset now)
+    {
+        lock (_sync)
+        {
+            return _allowances.Values.Any(a => a.Until > now && a.Left * 5 < a.Limit);
+        }
+    }
+
+    private void NoteAllowance(HttpResponseHeaders headers)
+    {
+        if (Number("X-RateLimit-Limit") is not { } limit || Number("X-RateLimit-Remaining") is not { } left || Number("X-RateLimit-Reset") is not { } reset)
+        {
+            return;
+        }
+
+        var kind = headers.TryGetValues("X-RateLimit-Resource", out var names) ? names.First() : "";
+        lock (_sync)
+        {
+            _allowances[kind] = new Allowance(limit, left, DateTimeOffset.FromUnixTimeSeconds(reset));
+        }
+
+        long? Number(string name) =>
+            headers.TryGetValues(name, out var values) && long.TryParse(values.First(), NumberStyles.None, CultureInfo.InvariantCulture, out var number) && number <= int.MaxValue ? number : null;
+    }
+
+    private Answer? Recall(string url)
+    {
+        lock (_sync)
+        {
+            if (!_answers.TryGetValue(url, out var answer))
+            {
+                return null;
+            }
+
+            answer.LastUse = ++_uses;
+            return answer;
+        }
+    }
+
+    private void Keep(string url, HttpResponseHeaders headers, string text)
+    {
+        lock (_sync)
+        {
+            if (!headers.TryGetValues("ETag", out var tags) || text.Length > MaxAnswerLength)
+            {
+                _answers.Remove(url);
+                return;
+            }
+
+            _answers[url] = new Answer(tags.First(), text) { LastUse = ++_uses };
+            if (_answers.Count > MaxAnswers)
+            {
+                _answers.Remove(_answers.MinBy(a => a.Value.LastUse).Key);
+            }
+        }
     }
 
     /// <summary>Sends a GraphQL query. Errors in the answer are exceptions.</summary>

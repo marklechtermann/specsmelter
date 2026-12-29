@@ -12,8 +12,8 @@ server:
 
 factory:
   pollIntervalSeconds: 30
-  # Enough for the three tickets of 'specsmelter demo' at the same time.
-  maxParallelRuns: 3
+  # Enough for the three tickets of a plain 'specsmelter demo' at the same time.
+  maxParallelRuns: 5
 
 runner:
   kind: t3

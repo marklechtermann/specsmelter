@@ -22,7 +22,8 @@ public sealed record ProgressStep(string Name, StepState State);
 /// <param name="Next">What SpecSmelter does after that.</param>
 /// <param name="NeedsPerson">Nothing goes on before a person acts.</param>
 /// <param name="Until">When the wait ends at the latest, if that is known.</param>
-/// <param name="AtNextPoll">SpecSmelter only looks again at the next poll.</param>
+/// <param name="AtNextPoll">SpecSmelter looks again at the next poll at the latest.</param>
+/// <param name="LooksOften">SpecSmelter looks again every few seconds. The record does not say it, the engine does.</param>
 public sealed record RunProgress(
     IReadOnlyList<ProgressStep> Steps,
     string Now,
@@ -30,7 +31,8 @@ public sealed record RunProgress(
     string? Next = null,
     bool NeedsPerson = false,
     DateTimeOffset? Until = null,
-    bool AtNextPoll = false)
+    bool AtNextPoll = false,
+    bool LooksOften = false)
 {
     private const string Implement = "Implement";
     private const string Gates = "Gates";
@@ -108,6 +110,7 @@ public sealed record RunProgress(
         var mergeIt = $"Merge into {main}.";
         var catchUp = $"Bring this pull request up to date with {main}, run CI again, then merge.";
         var merge = run.AutoMerge;
+        var review = run.Refusal?.AcceptedBy is { } person ? $"{person} accepted the findings of the review." : null;
 
         // CI was green before the pull request was published, so its step is done. What CI does now belongs to the merge.
         var ci = waitsForCi ? Merge : Ci;
@@ -124,7 +127,7 @@ public sealed record RunProgress(
 
         if (project?.AutoMerge.Mode != AutoMergeModes.On)
         {
-            return ByPerson("The checks passed and the review approved it.");
+            return ByPerson(review ?? "The checks passed and the review approved it.");
         }
 
         if (run.Phase == RunPhase.Gating)
@@ -134,7 +137,7 @@ public sealed record RunProgress(
 
         if (merge is null)
         {
-            return At(ci, "Checking whether SpecSmelter may merge", "The review approved the pull request.", mergeIt) with { AtNextPoll = true };
+            return At(ci, "Checking whether SpecSmelter may merge", review ?? "The review approved the pull request.", mergeIt) with { AtNextPoll = true };
         }
 
         if (run.PushedCommit is not null && merge.Commit != run.PushedCommit && merge.RedCommit is null)
@@ -187,7 +190,8 @@ public sealed record RunProgress(
             _ when waits.Contains(MergeWait.Host) => At(Merge, "Checking for merge conflicts", "The answer for this pull request is not there yet.", mergeIt),
             _ => merge.Verdict == AutoMergeVerdict.Passed ? At(Merge, "Every rule passed, the merge comes next", null, mergeIt) : At(ci, "Waiting for the merge", reasons, mergeIt),
         }) with
-        { AtNextPoll = true };
+        // Whoever waits for its turn goes on right after the merge before it, not at a poll.
+        { AtNextPoll = !waits.Contains(MergeWait.Turn) };
 
         RunProgress ByPerson(string why) => new(StepsAt(names, Merge, StepState.Person), $"A person has to merge {pr}", why, done, NeedsPerson: true);
 

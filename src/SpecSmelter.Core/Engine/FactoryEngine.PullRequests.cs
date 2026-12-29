@@ -35,7 +35,7 @@ public sealed partial class FactoryEngine
                 return;
             case PullRequestStatus.Closed:
                 Contradict(run);
-                await ToNeedsHumanAsync(run, context, $"The pull request was closed without a merge: {run.PullRequestUrl}", RunPhase.Finished, cancellationToken);
+                await ToNeedsHumanAsync(run, context, $"The pull request was closed without a merge: {run.PullRequestUrl}", RunPhase.Finished, cancellationToken, canMerge: false);
                 return;
             case PullRequestStatus.Unknown:
                 return;
@@ -241,7 +241,7 @@ public sealed partial class FactoryEngine
         if (status == PullRequestStatus.Closed && run.State != FactoryState.NeedsHuman)
         {
             await StopAgentsAsync(run, cancellationToken);
-            await ToNeedsHumanAsync(run, context, $"The pull request was closed without a merge: {run.PullRequestUrl}", RunPhase.Finished, cancellationToken);
+            await ToNeedsHumanAsync(run, context, $"The pull request was closed without a merge: {run.PullRequestUrl}", RunPhase.Finished, cancellationToken, canMerge: false);
             return true;
         }
 
@@ -254,12 +254,12 @@ public sealed partial class FactoryEngine
         if (automatic)
         {
             run.AutoMerge!.Merged = true;
-            StartWatchingBase(run, context, mergeCommit);
+            StartWatchingBase(run, context, mergeCommit, merged: true);
         }
 
         await MoveAsync(run, context, FactoryState.Done, RunPhase.Finished, automatic ? "Pull request merged by SpecSmelter." : "Pull request merged.",
             comment: automatic
-                ? $"SpecSmelter merged the pull request: {run.PullRequestUrl}. Gates, independent review and CI were green for commit `{run.AutoMerge!.RequestedCommit}`, and every rule for automatic merging passed. The factory is done with this ticket."
+                ? $"SpecSmelter merged the pull request: {run.PullRequestUrl}. {(run.Refusal?.AcceptedBy is { } person ? $"Gates and CI were green for commit `{run.AutoMerge!.RequestedCommit}`, {person} accepted the findings of the review, and every other rule for automatic merging passed." : $"Gates, independent review and CI were green for commit `{run.AutoMerge!.RequestedCommit}`, and every rule for automatic merging passed.")} The factory is done with this ticket."
                 : $"Pull request merged: {run.PullRequestUrl}. The factory is done with this ticket.",
             cancellationToken: cancellationToken);
         lock (_counters)

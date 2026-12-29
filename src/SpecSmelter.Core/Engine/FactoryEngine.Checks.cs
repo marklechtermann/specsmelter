@@ -1,4 +1,5 @@
 using SpecSmelter.Core.Domain;
+using SpecSmelter.Core.Trackers;
 
 namespace SpecSmelter.Core.Engine;
 
@@ -31,6 +32,29 @@ public sealed partial class FactoryEngine
         _store.Save(run);
         Record(run.RunId, "ci", ci.Checks.Answer == ChecksAnswer.Green ? ci.Checks.Text : $"{ci.Checks.Text} The review starts without a result of CI.");
         await AdvanceReviewsAsync(run, context, cancellationToken);
+    }
+
+    /// <summary>
+    /// The cheap question between two polls: does a check of the pushed commit still run? As long as it
+    /// does, nothing else about the pull request has to be read. If the answer is no, or unknown, the
+    /// complete look follows.
+    /// </summary>
+    private static async Task<bool> CiStillRunsAsync(RunRecord run, ProjectContext context, CancellationToken cancellationToken)
+    {
+        if (run.PushedCommit is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            var checks = await context.GitHost.GetCommitChecksAsync(context.Options.Repository.BaseBranch, run.PushedCommit, cancellationToken);
+            return checks.Any(c => c.State == CheckState.Pending);
+        }
+        catch (TrackerException)
+        {
+            return false;
+        }
     }
 
     /// <summary>What CI says about the pushed commit. Null while the run has to wait, or when people ended it.</summary>

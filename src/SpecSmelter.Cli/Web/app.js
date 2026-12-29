@@ -148,7 +148,7 @@ function mergeNote(r) {
 function progressView(r) {
   const p = state.status && state.status.progress && state.status.progress[r.runId];
   if (!p) return null;
-  const wait = p.until ? [p.until, "at most "] : p.atNextPoll && !state.status.paused ? [state.status.nextPollAt, "next check in at most "] : null;
+  const wait = p.until ? [p.until, "at most "] : p.atNextPoll && !p.looksOften && !state.status.paused ? [state.status.nextPollAt, "next check in at most "] : null;
   return el("div", { class: "progress" + (p.needsPerson ? " needs-person" : "") },
     el("ol", { class: "steps" }, p.steps.map((s) =>
       el("li", { class: "step step-" + norm(s.state), title: `${s.name}: ${STEP_LABEL[norm(s.state)]}`, "aria-current": norm(s.state) === "active" || norm(s.state) === "person" ? "step" : null }, s.name))),
@@ -157,7 +157,8 @@ function progressView(r) {
       el("dd", {},
         el("div", { class: "now" }, p.needsPerson ? null : el("span", { class: "spinner" }),
           el("div", {}, el("strong", { text: p.now }), " ",
-            wait ? el("span", { class: "sub countdown", "data-until": wait[0], "data-before": wait[1], text: countdownText(wait[0], wait[1]) }) : null)),
+            wait ? el("span", { class: "sub countdown", "data-until": wait[0], "data-before": wait[1], text: countdownText(wait[0], wait[1]) })
+              : p.looksOften ? el("span", { class: "sub", text: "checked every few seconds" }) : null)),
         p.detail ? el("div", { class: "sub", text: p.detail }) : null,
         r.lastError ? el("div", { class: "warn problem", title: r.lastError, text: "The last try failed, SpecSmelter tries again: " + r.lastError }) : null),
       p.next ? [el("dt", { text: "Next" }), el("dd", { text: p.next })] : null));

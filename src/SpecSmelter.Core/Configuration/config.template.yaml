@@ -46,13 +46,14 @@ factory:
   implementSkill: .agents/skills/implement/SKILL.md
   cleanupWorktrees: true
 
-# Tag (Azure Boards) or label (GitHub) names. People set the first four;
+# Tag (Azure Boards) or label (GitHub) names. People set the first five;
 # everything else belongs to SpecSmelter.
 signals:
   ready: ready-for-agent      # on a spec: work through its tickets; on a ticket: only this one
   specApproved: spec-approved # on a spec, if the project sets requireSpecApproval
   autoMerge: auto-merge       # may be merged automatically, if the project allows it
   hold: do-not-merge          # never merge this automatically
+  acceptFindings: accept-findings # on a ticket that the reviews refused: go on with the change anyway
   claimed: agent-claimed
   running: agent-running
   review: agent-review

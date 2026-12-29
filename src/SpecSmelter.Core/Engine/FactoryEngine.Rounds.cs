@@ -10,7 +10,8 @@ namespace SpecSmelter.Core.Engine;
 /// What happens at the same time, and what is kept apart. A round (<see cref="TickAsync"/>) takes one step
 /// with every run, with all of them together, and ends when the last step has ended. So a run never has two
 /// steps at once, and nothing goes on after its round. What the runs share has a lock. They are taken in
-/// this order only, so nobody waits in a circle: the round, the merges of a project, its clone.
+/// this order only, so nobody waits in a circle: the round, the merges of a project or the start of its
+/// agents, its clone.
 /// Nothing here has to survive a restart: the run records say where every run goes on.
 /// </summary>
 public sealed partial class FactoryEngine
@@ -18,8 +19,17 @@ public sealed partial class FactoryEngine
     /// <summary>Runs that take their step at the same time. The next one follows when one is done.</summary>
     private const int MaxParallelSteps = 8;
 
-    /// <summary>After a push or a merge the result comes soon, so the engine looks at every tick, but only for this long.</summary>
+    /// <summary>After a push or a merge the result comes soon, so the engine looks often, but only for this long.</summary>
     private static readonly TimeSpan LooksOftenFor = TimeSpan.FromMinutes(10);
+
+    /// <summary>
+    /// The time between two rounds while a run waits for something that ends soon. Such a quick round only
+    /// looks at these runs. The agents are asked every <see cref="WatchInterval"/>: each question starts a program.
+    /// </summary>
+    private static readonly TimeSpan QuickInterval = TimeSpan.FromSeconds(3);
+
+    /// <summary>A round that is older starts no further agents, see <see cref="StartInTimeAsync"/>.</summary>
+    private static readonly TimeSpan StartsWithin = TimeSpan.FromSeconds(5);
 
     /// <summary>One pull request of a project at a time decides whether it is merged or updated next.</summary>
     private readonly KeyedLock _merging = new();
@@ -28,6 +38,9 @@ public sealed partial class FactoryEngine
     private readonly KeyedLock _clones = new();
 
     private readonly KeyedLock _askingForChecks = new();
+
+    /// <summary>Agents of a project start one by one. Taken before the lock of the clone, and never together with the one for merges.</summary>
+    private readonly KeyedLock _starting = new();
     private readonly ConcurrentDictionary<string, FetchCount> _fetches = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Guards <see cref="_reserved"/> and the counters in <see cref="ProjectHealth"/>. Nothing waits for the network inside.</summary>
@@ -106,6 +119,102 @@ public sealed partial class FactoryEngine
         }
     }
 
+    // ------------------------------------------------------------------ the time between rounds
+
+    private DateTimeOffset _roundBegan = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastFullRound = DateTimeOffset.MinValue;
+    private int _agentsStarted;
+    private volatile bool _startsLeft;
+
+    /// <summary>When the next round begins, and whether it is a quick one that only looks at runs whose wait ends soon.</summary>
+    public (TimeSpan After, bool Quick) NextRound()
+    {
+        if (_startsLeft)
+        {
+            return (TimeSpan.Zero, false);
+        }
+
+        var full = _lastFullRound + WatchInterval - _time.GetUtcNow();
+        if (full > QuickInterval)
+        {
+            var open = _store.OpenRuns();
+            return open.Any(r => ChangesSoon(r, open)) ? (QuickInterval, true) : (full, false);
+        }
+
+        return (full > TimeSpan.Zero ? full : TimeSpan.Zero, false);
+    }
+
+    /// <summary>
+    /// Starts an agent, or leaves it to the next round, which then follows at once. A start takes seconds,
+    /// and they go one by one. With many of them in one round, everything else would wait for the last
+    /// one, above all the merges. Every round starts at least one, so nobody waits forever.
+    /// </summary>
+    private async Task<bool> StartInTimeAsync(ProjectContext context, Func<Task> start, CancellationToken cancellationToken)
+    {
+        using (await _starting.EnterAsync(context.Options.Repository.LocalPath, cancellationToken))
+        {
+            if (Interlocked.Increment(ref _agentsStarted) > 1 && _time.GetUtcNow() - _roundBegan >= StartsWithin)
+            {
+                _startsLeft = true;
+                return false;
+            }
+
+            await start();
+            return true;
+        }
+    }
+
+    /// <summary>Steps begin in this order. A merge comes first: the others then see the new base branch in the same round.</summary>
+    private List<RunRecord> InOrder(IReadOnlyList<RunRecord> runs)
+    {
+        var turns = _projects.Values.Select(p => ReadTurn(p)?.RunId).OfType<string>().ToHashSet(StringComparer.Ordinal);
+        return [.. runs.OrderBy(r => turns.Contains(r.RunId) ? 0 : r.State == FactoryState.Published ? 1 : 2).ThenBy(r => r.AutoMerge?.WaitingSince ?? DateTimeOffset.MaxValue)];
+    }
+
+    /// <summary>By project: tells the next one in the queue whether the one before it was merged in this round.</summary>
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _handOvers = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The steps of a round. All begin at the same time, but the next one in the queue for the merge waits
+    /// for the decision about the one before it. If that is merged, the next one takes in the new base
+    /// branch at once, while the ticket of the first is still being finished.
+    /// </summary>
+    /// <param name="steps">The runs of this round, the ones whose turn it is first.</param>
+    /// <param name="open">All open runs.</param>
+    private async Task TakeStepsAsync(List<RunRecord> steps, IReadOnlyList<RunRecord> open, Func<RunRecord, bool> looks, Func<RunRecord, bool, Task> step)
+    {
+        _handOvers.Clear();
+        var before = new Dictionary<string, TaskCompletionSource<bool>>(StringComparer.Ordinal);
+        var after = new Dictionary<string, TaskCompletionSource<bool>>(StringComparer.Ordinal);
+        List<RunRecord> all = [.. steps];
+        foreach (var context in _projects.Values)
+        {
+            if (ReadTurn(context) is { } turn && steps.Any(r => r.RunId == turn.RunId && looks(r)) && FirstAfter(context, turn.RunId, open) is { } next)
+            {
+                before[turn.RunId] = after[next.RunId] = _handOvers[context.Name] = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                all.AddRange(steps.Any(r => r.RunId == next.RunId) ? [] : [next]);
+            }
+        }
+
+        await TogetherAsync(all, async run =>
+        {
+            if (after.TryGetValue(run.RunId, out var decision))
+            {
+                await step(run, await decision.Task || looks(run));
+                return;
+            }
+
+            try
+            {
+                await step(run, looks(run));
+            }
+            finally
+            {
+                before.GetValueOrDefault(run.RunId)?.TrySetResult(false);
+            }
+        });
+    }
+
     // ------------------------------------------------------------------ looking again soon
 
     /// <summary>Something changed that others wait for, for example a merge: the next round follows at once and polls.</summary>
@@ -113,10 +222,17 @@ public sealed partial class FactoryEngine
 
     /// <summary>
     /// True while a run only waits for something that ends soon, above all CI. It is then looked at in every
-    /// round instead of every poll. For a limited time, because the host allows only so many requests an hour.
+    /// round instead of every poll. For a limited time, because the host allows only so many requests an
+    /// hour, and not at all when few of them are left.
     /// </summary>
-    private bool ChangesSoon(RunRecord run)
+    /// <param name="open">All open runs, to see whose turn it is.</param>
+    private bool ChangesSoon(RunRecord run, IReadOnlyList<RunRecord> open)
     {
+        if (!_projects.TryGetValue(run.Project, out var context) || context.GitHost.IsNearLimit(_time.GetUtcNow()))
+        {
+            return false;
+        }
+
         if (run is { State: FactoryState.Review, Phase: RunPhase.WaitingForChecks })
         {
             return IsRecent(run.PushedAt);
@@ -132,14 +248,43 @@ public sealed partial class FactoryEngine
             return IsRecent(run.PushedAt);
         }
 
+        if (merge.Waits is [MergeWait.Turn])
+        {
+            // The one before it went to a person or back to its agent. Nobody has to wait for a poll then.
+            return run.LastError is null && BeforeInQueue(context, run, open).Count == 0;
+        }
+
         return merge.Waits.Count > 0
             && merge.Waits.All(w => w is MergeWait.ChecksStarting or MergeWait.ChecksRunning or MergeWait.ChecksMissing or MergeWait.BaseTested or MergeWait.Host or MergeWait.Retry)
-            && (IsRecent(run.PushedAt) || IsRecent(merge.RequestedAt) || (merge.Waits.Contains(MergeWait.BaseTested) && IsRecent(WatchOf(run.Project)?.Since)));
+            && (IsRecent(run.PushedAt) || IsRecent(merge.RequestedAt)
+                || (merge.Waits.Contains(MergeWait.Host) && IsRecent(merge.ChangedAt))
+                || (merge.Waits.Contains(MergeWait.BaseTested) && IsRecent(ReadWatch(context)?.Since)));
 
         bool IsRecent(DateTimeOffset? at) => at is { } time && _time.GetUtcNow() - time < LooksOftenFor;
     }
 
-    private MergeWatch? WatchOf(string project) => _projects.TryGetValue(project, out var context) ? ReadWatch(context) : null;
+    /// <summary>Whether the run is looked at every few seconds, for the dashboard.</summary>
+    /// <param name="open">All open runs.</param>
+    public bool LooksOftenAt(RunRecord run, IReadOnlyList<RunRecord> open) => ChangesSoon(run, open);
+
+    /// <summary>
+    /// Between two polls: is what the run waited for at its last look still not there? Then the complete
+    /// look, with a dozen requests, would find nothing new.
+    /// </summary>
+    private async Task<bool> StillWaitsAsync(RunRecord run, ProjectContext context, CancellationToken cancellationToken)
+    {
+        if (run.AutoMerge?.Waits is [MergeWait.Turn])
+        {
+            return false;
+        }
+
+        if (run.AutoMerge is { Waits: [MergeWait.BaseTested] } merge && merge.Commit == run.PushedCommit && ReadWatch(context) is { } watch && (!watch.Merged || merge.UntestedBase is not null))
+        {
+            return true;
+        }
+
+        return await CiStillRunsAsync(run, context, cancellationToken);
+    }
 
     // ------------------------------------------------------------------ run slots
 

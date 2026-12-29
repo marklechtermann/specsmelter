@@ -387,14 +387,15 @@ public sealed class AzureReposHost : IGitHost
         };
     }
 
-    public async Task CommentOnPullRequestAsync(PullRequestInfo pullRequest, string markdown, CancellationToken cancellationToken)
+    public async Task<string?> CommentOnPullRequestAsync(PullRequestInfo pullRequest, string markdown, CancellationToken cancellationToken)
     {
         var body = new JsonObject
         {
             ["comments"] = new JsonArray { new JsonObject { ["parentCommentId"] = 0, ["content"] = markdown, ["commentType"] = 1 } },
             ["status"] = 1,
         };
-        await _rest.SendAsync(HttpMethod.Post, $"{_repoApi}/pullrequests/{pullRequest.Number}/threads?api-version={ApiVersion}", body, cancellationToken);
+        var thread = await _rest.SendAsync(HttpMethod.Post, $"{_repoApi}/pullrequests/{pullRequest.Number}/threads?api-version={ApiVersion}", body, cancellationToken);
+        return thread.Int("id") is > 0 and var id ? string.Create(CultureInfo.InvariantCulture, $"{_webBase}/pullrequest/{pullRequest.Number}?discussionId={id}") : null;
     }
 
     public async Task<PullRequestDetails> GetPullRequestAsync(PullRequestInfo pullRequest, CancellationToken cancellationToken)

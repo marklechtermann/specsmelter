@@ -213,10 +213,10 @@ internal sealed class FakeGitHost : IGitHost
 
     public Task<PullRequestStatus> GetPullRequestStatusAsync(PullRequestInfo pullRequest, CancellationToken cancellationToken) => Task.FromResult(Status);
 
-    public Task CommentOnPullRequestAsync(PullRequestInfo pullRequest, string markdown, CancellationToken cancellationToken)
+    public Task<string?> CommentOnPullRequestAsync(PullRequestInfo pullRequest, string markdown, CancellationToken cancellationToken)
     {
         PullRequestComments.Add(markdown);
-        return Task.CompletedTask;
+        return Task.FromResult<string?>($"{pullRequest.Url}#comment-{PullRequestComments.Count}");
     }
 
     /// <summary>What the pull request looks like; the status comes from <see cref="Status"/>, the head from <see cref="Head"/>.</summary>
@@ -226,6 +226,9 @@ internal sealed class FakeGitHost : IGitHost
 
     /// <summary>Set for tests with several pull requests: each has its own number, head and end.</summary>
     public Func<PullRequestInfo, string?>? HeadOf { get; set; }
+
+    /// <summary>Set for tests in which one of several pull requests looks different, by its number.</summary>
+    public Func<int, PullRequestDetails?>? DetailsOf { get; set; }
 
     private readonly HashSet<string> _merged = [];
 
@@ -246,12 +249,25 @@ internal sealed class FakeGitHost : IGitHost
     {
         await BeforeAnswer(pullRequest.Number, cancellationToken);
         return HeadOf is not null
-            ? Details with { Status = _merged.Contains(pullRequest.Url) ? PullRequestStatus.Merged : PullRequestStatus.Open, HeadCommit = HeadOf(pullRequest) ?? "" }
+            ? (DetailsOf?.Invoke(pullRequest.Number) ?? Details) with { Status = _merged.Contains(pullRequest.Url) ? PullRequestStatus.Merged : PullRequestStatus.Open, HeadCommit = HeadOf(pullRequest) ?? "" }
             : Details with { Status = Status, HeadCommit = Details.HeadCommit.Length > 0 ? Details.HeadCommit : Head() };
     }
 
-    public Task<IReadOnlyList<CheckInfo>> GetCommitChecksAsync(string branch, string commit, CancellationToken cancellationToken) =>
-        Task.FromResult<IReadOnlyList<CheckInfo>>(BaseChecks.TryGetValue(commit, out var checks) ? checks : []);
+    /// <summary>The commits whose checks were asked for.</summary>
+    public List<string> CheckQuestions { get; } = [];
+
+    public Task<IReadOnlyList<CheckInfo>> GetCommitChecksAsync(string branch, string commit, CancellationToken cancellationToken)
+    {
+        CheckQuestions.Add(commit);
+        return Task.FromResult<IReadOnlyList<CheckInfo>>(BaseChecks.TryGetValue(commit, out var checks) ? checks : []);
+    }
+
+    public bool NearLimit { get; set; }
+
+    public bool IsNearLimit(DateTimeOffset now) => NearLimit;
+
+    /// <summary>What has to happen before the host merges.</summary>
+    public Func<Task> BeforeMerge { get; set; } = () => Task.CompletedTask;
 
     public ExpectedChecks Expected { get; set; } = ExpectedChecks.None;
 
@@ -259,8 +275,9 @@ internal sealed class FakeGitHost : IGitHost
 
     public Task<string?> GetCheckLogAsync(CheckInfo check, CancellationToken cancellationToken) => Task.FromResult<string?>($"log of {check.Name}: expected 200 but was 500");
 
-    public Task<MergeOutcome> MergePullRequestAsync(PullRequestInfo pullRequest, string commit, string method, CancellationToken cancellationToken)
+    public async Task<MergeOutcome> MergePullRequestAsync(PullRequestInfo pullRequest, string commit, string method, CancellationToken cancellationToken)
     {
+        await BeforeMerge();
         Merges.Add((commit, method));
         var outcome = OnMerge?.Invoke() ?? new MergeOutcome(Merged: true, Accepted: true);
         if (outcome.Merged)
@@ -269,7 +286,7 @@ internal sealed class FakeGitHost : IGitHost
             _merged.Add(pullRequest.Url);
         }
 
-        return MergeAnswerLost ? throw new HttpRequestException("The connection broke.") : Task.FromResult(outcome);
+        return MergeAnswerLost ? throw new HttpRequestException("The connection broke.") : outcome;
     }
 
     public Task<string> VerifyAsync(CancellationToken cancellationToken) => Task.FromResult("ok");
@@ -296,8 +313,12 @@ internal sealed class FakeRunner(string root) : IRunner
 
     public Task PrepareAsync(string repositoryPath, CancellationToken cancellationToken) => Task.CompletedTask;
 
+    /// <summary>Happens before an agent starts.</summary>
+    public Action Starting { get; set; } = () => { };
+
     public Task<RunnerHandle> StartAsync(RunnerStartRequest request, CancellationToken cancellationToken)
     {
+        Starting();
         if (FailStartOf is not null && request.ReviewName == FailStartOf)
         {
             throw new RunnerException("the runner is not available");
@@ -312,8 +333,13 @@ internal sealed class FakeRunner(string root) : IRunner
         return Task.FromResult(handle);
     }
 
-    public Task<RunnerStatus> GetStatusAsync(RunnerHandle handle, CancellationToken cancellationToken) =>
-        Task.FromResult(_status.TryGetValue(handle.Id, out var s) ? s : new RunnerStatus(RunnerActivity.Unknown, Error: "unknown thread"));
+    public int StatusQuestions { get; private set; }
+
+    public Task<RunnerStatus> GetStatusAsync(RunnerHandle handle, CancellationToken cancellationToken)
+    {
+        StatusQuestions++;
+        return Task.FromResult(_status.TryGetValue(handle.Id, out var s) ? s : new RunnerStatus(RunnerActivity.Unknown, Error: "unknown thread"));
+    }
 
     public Task<RunnerHandle> SendAsync(RunnerHandle handle, RunnerFollowUp followUp, CancellationToken cancellationToken)
     {
@@ -534,9 +560,21 @@ internal sealed class FakeGit : IGit
 
     public bool FetchFails { get; set; }
 
+    /// <summary>Set for tests in which the clone knows a new base branch only after a fetch.</summary>
+    public string? RemoteTip { get; set; }
+
+    public Action Fetched { get; set; } = () => { };
+
     public Task FetchAsync(string repository, string remote, string? hostUrl, AccessToken? token, CancellationToken cancellationToken)
     {
         Fetches++;
+        if (RemoteTip is not null && RemoteTip != BaseTip)
+        {
+            BaseTip = RemoteTip;
+            UpToDate?.Clear();
+        }
+
+        Fetched();
         return FetchFails ? throw new GitException("the remote end hung up unexpectedly") : Task.CompletedTask;
     }
 

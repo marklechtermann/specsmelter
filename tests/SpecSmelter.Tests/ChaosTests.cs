@@ -70,11 +70,13 @@ public sealed class ChaosTests
 
         var engine = Start();
         var random = new Random(seed);
-        var rounds = 0;
+        var (rounds, quickRounds) = (0, 0);
         while (world.Merged.Count < Tickets || store.OpenRuns().Count > 0)
         {
             Assert.True(++rounds < 1500, $"Not done after {rounds} rounds: {string.Join("; ", store.OpenRuns().Select(r => $"{r.WorkItemId} {r.State}/{r.Phase} {r.Question ?? r.LastError ?? r.PullRequestNote} {string.Join(' ', r.AutoMerge?.Reasons ?? [])}"))}");
-            time.Advance(TimeSpan.FromSeconds(10));
+            var (after, quick) = engine.NextRound();
+            quickRounds += quick ? 1 : 0;
+            time.Advance(after + TimeSpan.FromSeconds(1));
             world.LetAgentsWork();
             world.AnswerAsPerson(store);
             var crash = trouble && random.Next(12) == 0;
@@ -86,7 +88,7 @@ public sealed class ChaosTests
 
             try
             {
-                await engine.TickAsync(stop.Token).WaitAsync(TimeSpan.FromSeconds(30), Factory.Ct);
+                await engine.TickAsync(stop.Token, quick).WaitAsync(TimeSpan.FromSeconds(30), Factory.Ct);
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested && !Factory.Ct.IsCancellationRequested)
             {
@@ -107,6 +109,7 @@ public sealed class ChaosTests
         Assert.Equal(0, engine.BusySlots);
         Assert.All(Enumerable.Range(1, Tickets), i => Assert.Equal(FactoryState.Done, store.LastRunFor("demo", i.ToString(CultureInfo.InvariantCulture))!.State));
         Assert.True(world.MostAtOnce > 1, "Nothing happened at the same time.");
+        Assert.True(quickRounds > 0, "There was no quick round.");
 
         FactoryEngine Start()
         {
@@ -429,7 +432,7 @@ internal sealed class ChaosWorld(int seed, bool trouble, ManualTime time, string
 
     private static PullRequestStatus StatusOf(Pull pull) => pull.IsMerged ? PullRequestStatus.Merged : pull.IsPublished ? PullRequestStatus.Open : PullRequestStatus.Draft;
 
-    public Task CommentOnPullRequestAsync(PullRequestInfo pullRequest, string markdown, CancellationToken cancellationToken) => DoAsync(Name(pullRequest), () => { }, cancellationToken, Tracker);
+    public Task<string?> CommentOnPullRequestAsync(PullRequestInfo pullRequest, string markdown, CancellationToken cancellationToken) => AskAsync<string?>(Name(pullRequest), () => null, cancellationToken, Tracker);
 
     public Task<PullRequestDetails> GetPullRequestAsync(PullRequestInfo pullRequest, CancellationToken cancellationToken) => AskAsync(Name(pullRequest), () =>
     {
