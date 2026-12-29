@@ -99,6 +99,15 @@ public sealed class InitCommand : AsyncCommand<InitCommand.Settings>
         AnsiConsole.MarkupLine("[bold]2. Labels[/]");
         await CreateLabelsAsync(project, settings.Yes, loginProblem, cancellationToken);
 
+        // Only a note: the factory may run on another machine, and 'add' asks there.
+        if (!RepositorySetup.HasT3Code(machine))
+        {
+            AnsiConsole.WriteLine();
+            AnsiConsole.MarkupLine("[bold]3. T3 Code[/]");
+            RepositorySetup.RecommendT3Code();
+            AnsiConsole.MarkupLine("  Only the machine where the factory runs needs it.");
+        }
+
         PrintNextSteps(project.Options.SettingsWarning is null ? null : file, project.Options, config, isAdded);
         return 0;
 

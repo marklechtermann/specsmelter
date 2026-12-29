@@ -47,9 +47,9 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
             ToolAsync("Tools", "dotnet", "dotnet", ["--version"], required: usesDotnet, "Install the .NET SDK for the gates: https://dot.net", cancellationToken),
         };
 
+        tasks.Add(T3CodeAsync(config, cancellationToken));
         if (config.Runner.Kind == RunnerKinds.T3)
         {
-            tasks.Add(ToolAsync("T3 Code", "t3", config.Runner.T3.Executable, ["--version"], required: true, "Install T3 Code: https://t3.codes", cancellationToken));
             tasks.Add(T3ServerAsync(config, cancellationToken));
         }
 
@@ -264,6 +264,25 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
         }
 
         return new CheckResult(category, name, CheckStatus.Ok, $"{ExtractVersion(result.Combined)} ({path})");
+    }
+
+    /// <summary>
+    /// T3 Code is the recommended runner, so the check also names it when the agents run headless.
+    /// Then nothing blocks: the factory works without it. Public for tests.
+    /// </summary>
+    public async Task<CheckResult> T3CodeAsync(FactoryConfig config, CancellationToken cancellationToken)
+    {
+        if (config.Runner.Kind == RunnerKinds.T3)
+        {
+            return await ToolAsync("T3 Code", "t3", config.Runner.T3.Executable, ["--version"], required: true,
+                "Install T3 Code: https://t3.codes. To work without it, set 'runner.kind: headless' in the machine config.", cancellationToken);
+        }
+
+        return ProcessRunner.FindOnPath(config.Runner.T3.Executable) is { } path
+            ? new CheckResult("T3 Code", "t3 (not used)", CheckStatus.Skip, $"installed ({path}), but the agents run headless, so you cannot watch or steer them",
+                "Recommended: set 'runner.kind: t3' in the machine config.")
+            : new CheckResult("T3 Code", "t3", CheckStatus.Warn, "not installed. The agents run headless, so you cannot watch or steer them.",
+                "Recommended: install T3 Code (https://t3.codes), then set 'runner.kind: t3' in the machine config.");
     }
 
     private async Task<CheckResult> T3ServerAsync(FactoryConfig config, CancellationToken cancellationToken)

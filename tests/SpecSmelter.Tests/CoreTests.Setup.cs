@@ -1,6 +1,7 @@
 using SpecSmelter.Core.Checks;
 using SpecSmelter.Core.Configuration;
 using SpecSmelter.Core.Engine;
+using SpecSmelter.Core.Infrastructure;
 using SpecSmelter.Core.Setup;
 
 namespace SpecSmelter.Tests;
@@ -60,6 +61,26 @@ public sealed class SetupTests
 
         Assert.Equal((RunnerKinds.Headless, "codex", "claude"), (config.Runner.Kind, config.Agents.Implement.Harness, config.Agents.Review.Harness));
         Assert.Empty(ConfigLoader.Validate(config));
+    }
+
+    [Fact]
+    public async Task Check_names_T3_Code_also_when_the_agents_run_headless()
+    {
+        var checker = new PrerequisiteChecker(ProcessRunner.Instance, new FakeCredentials());
+        var config = new FactoryConfig();
+        config.Runner.T3.Executable = "no-such-t3";
+        Assert.Equal(CheckStatus.Fail, (await checker.T3CodeAsync(config, Factory.Ct)).Status);
+
+        config.Runner.Kind = RunnerKinds.Headless;
+        var missing = await checker.T3CodeAsync(config, Factory.Ct);
+        Assert.Equal((CheckStatus.Warn, false), (missing.Status, missing.Blocks));
+        Assert.Contains("not installed", missing.Detail, StringComparison.Ordinal);
+        Assert.Contains("https://t3.codes", missing.Hint, StringComparison.Ordinal);
+
+        config.Runner.T3.Executable = "git";
+        var unused = await checker.T3CodeAsync(config, Factory.Ct);
+        Assert.Equal(CheckStatus.Skip, unused.Status);
+        Assert.Contains("runner.kind: t3", unused.Hint, StringComparison.Ordinal);
     }
 
     [Theory]
