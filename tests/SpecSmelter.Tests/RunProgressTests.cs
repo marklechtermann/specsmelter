@@ -43,6 +43,18 @@ public sealed class RunProgressTests
     }
 
     [Theory]
+    [InlineData("on")]
+    [InlineData("off")]
+    public void Does_not_say_that_the_review_approved_what_a_person_accepted(string mode)
+    {
+        var run = Run(FactoryState.Published, RunPhase.WaitingForMerge);
+        Assert.Contains("review approved", RunProgress.Of(run, Project(mode), new SignalOptions())!.Detail, StringComparison.Ordinal);
+
+        run.Refusal = new ReviewRefusal { Commit = "c1", ChangeId = "change-1", AcceptedBy = "alice" };
+        Assert.Equal("alice accepted the findings of the review.", RunProgress.Of(run, Project(mode), new SignalOptions())!.Detail);
+    }
+
+    [Theory]
     [InlineData(MergeWait.ChecksStarting, "CI to start its tests", "CI:Active", "Merge into trunk")]
     [InlineData(MergeWait.ChecksRunning, "CI is testing the pull request", "CI:Active", "Merge into trunk")]
     [InlineData(MergeWait.BaseTested, "Waiting for the tests on trunk", "CI:Done Merge:Active", "up to date with trunk")]
@@ -53,7 +65,7 @@ public sealed class RunProgressTests
         Assert.Contains(now, progress.Now, StringComparison.Ordinal);
         Assert.Contains(steps, Steps(progress), StringComparison.Ordinal);
         Assert.Contains(next, progress.Next, StringComparison.Ordinal);
-        Assert.True(progress.AtNextPoll);
+        Assert.Equal(wait != MergeWait.Turn, progress.AtNextPoll);
         Assert.Equal(wait == MergeWait.ChecksStarting ? Pushed.AddMinutes(2) : null, progress.Until);
     }
 
@@ -101,6 +113,18 @@ public sealed class RunProgressTests
 
         var people = RunProgress.Of(Run(FactoryState.Published, RunPhase.WaitingForMerge), Project("off"), new SignalOptions(), waitsForCi: false)!;
         Assert.Equal("Implement:Done Gates:Done Review:Done Merge:Person", Steps(people));
+    }
+
+    [Fact]
+    public void A_pull_request_that_has_the_base_branch_already_only_waits_for_its_tests()
+    {
+        var merge = new AutoMergeRecord { Commit = "c1", Waits = [MergeWait.BaseTested], Reasons = ["Because."], UntestedBase = "b1" };
+        var progress = RunProgress.Of(Run(FactoryState.Published, RunPhase.WaitingForMerge, merge), Project(), new SignalOptions(), waitsForCi: false)!;
+        Assert.Equal(("Waiting for the tests on trunk", "Because.", "Merge into trunk."), (progress.Now, progress.Detail, progress.Next));
+
+        merge.RedCommit = "c2";
+        progress = RunProgress.Of(Run(FactoryState.Published, RunPhase.WaitingForMerge, merge), Project(), new SignalOptions(), waitsForCi: false)!;
+        Assert.Contains("If trunk is green, the agent repairs the change", progress.Next, StringComparison.Ordinal);
     }
 
     [Fact]

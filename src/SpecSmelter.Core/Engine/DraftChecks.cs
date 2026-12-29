@@ -26,7 +26,8 @@ public sealed record DraftChecks(ChecksAnswer Answer, string Text)
         var age = run.PushedAt is { } pushed ? now - pushed : TimeSpan.MaxValue;
 
         // The host may still show the commit before the push. Its checks say nothing about this one.
-        var checks = string.Equals(pr.HeadCommit, run.PushedCommit, StringComparison.OrdinalIgnoreCase) ? pr.Checks : [];
+        var current = string.Equals(pr.HeadCommit, run.PushedCommit, StringComparison.OrdinalIgnoreCase);
+        var checks = current ? pr.Checks : [];
 
         // All failures go to the agent at once, so nothing is decided before every check has ended.
         var names = ExpectedChecks.Union(run.SettledChecks.Count > 0 ? run.SettledChecks : expected.PullRequest, expected.Required);
@@ -41,6 +42,11 @@ public sealed record DraftChecks(ChecksAnswer Answer, string Text)
             return age < limit
                 ? new(ChecksAnswer.Wait, $"CI is still running: {Names(CheckState.Pending)}.")
                 : new(ChecksAnswer.Unknown, string.Create(CultureInfo.InvariantCulture, $"CI did not end within {limit.TotalMinutes:0} minutes ({Names(CheckState.Pending)})."));
+        }
+
+        if (current && pr.SummaryPending && checks.All(c => c.State is CheckState.Passed or CheckState.Skipped))
+        {
+            return new(age < limit ? ChecksAnswer.Wait : ChecksAnswer.Unknown, "The host has not summed up the checks of the pull request yet.");
         }
 
         return checks.Any(c => c.State == CheckState.Failed) ? new(ChecksAnswer.Red, Names(CheckState.Failed))

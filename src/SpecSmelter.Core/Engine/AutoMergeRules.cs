@@ -40,7 +40,7 @@ public sealed record AutoMergeFacts
     /// <summary>Why automatic merging is switched off for the project right now.</summary>
     public string? SwitchedOff { get; init; }
 
-    /// <summary>A merge of this project whose result on the base branch is not known yet.</summary>
+    /// <summary>A merge of this project whose result on the base branch is not known yet, for example "pull request #7".</summary>
     public string? MergeInProgress { get; init; }
 
     /// <summary>The checks a commit of this project should get.</summary>
@@ -113,8 +113,10 @@ public static class AutoMergeRules
             person.Add("The change is not the one the independent review approved.");
         }
 
-        // Every review counts, not only the last one: a later reviewer may not know the reason.
-        foreach (var reason in run.Reviews.Select(r => r.NeedsPerson).Where(r => !string.IsNullOrWhiteSpace(r)).Distinct(StringComparer.Ordinal))
+        // Every review counts, not only the last one: a later reviewer may not know the reason. A person
+        // who accepted the findings of a refused change is the person that reviews until then asked for.
+        var accepted = run.Refusal is { AcceptedBy: not null } refusal ? refusal : null;
+        foreach (var reason in run.Reviews.Where(r => r.Number > (accepted?.Review ?? 0)).Select(r => r.NeedsPerson).Where(r => !string.IsNullOrWhiteSpace(r)).Distinct(StringComparer.Ordinal))
         {
             person.Add($"A reviewer asks for a person: {reason}");
         }
@@ -190,7 +192,8 @@ public static class AutoMergeRules
 
         if (facts.MergeInProgress is not null)
         {
-            Wait(MergeWait.BaseTested, $"The base branch is still being tested after the merge of {facts.MergeInProgress}.");
+            var main = facts.Project.Repository.BaseBranch is { Length: > 0 } branch ? branch : "the base branch";
+            Wait(MergeWait.BaseTested, $"The tests on {main} have not ended yet after the merge of {facts.MergeInProgress}. The next merge follows when they are green.");
         }
 
         // 5. Nobody asked for something.
@@ -214,8 +217,9 @@ public static class AutoMergeRules
         {
             person.Add("The pull request conflicts with the base branch.");
         }
-        else if (pr.HasConflicts is null)
+        else if ((pr.HasConflicts is null || pr.SummaryPending) && waiting.Count == 0)
         {
+            // Hosts work this out again for every open pull request after each merge. Next to another reason it only confuses.
             Wait(MergeWait.Host, "The host still checks whether the pull request can be merged.");
         }
 
@@ -238,9 +242,11 @@ public static class AutoMergeRules
             person.Add($"Test files were deleted: {Some(deletedTests)}.");
         }
 
-        if (run.FixRounds > options.MaxFixRounds)
+        // A refused change has used all its rounds, and the person who accepted it knew that.
+        var fixRounds = run.FixRounds - (accepted?.FixRounds ?? 0);
+        if (fixRounds > options.MaxFixRounds)
         {
-            person.Add(string.Create(CultureInfo.InvariantCulture, $"The agent needed {run.FixRounds} fix rounds; the limit is {options.MaxFixRounds}."));
+            person.Add(string.Create(CultureInfo.InvariantCulture, $"The agent needed {fixRounds} fix rounds; the limit is {options.MaxFixRounds}."));
         }
 
         if (options.RequireDifferentReviewModel && ModelProblem(run) is { } problem)

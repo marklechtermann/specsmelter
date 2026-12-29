@@ -13,17 +13,29 @@ public sealed record CreatedIssue(string Number, string Url);
 /// </summary>
 public sealed class GitHubIssues(GitHubTrackerOptions options, HttpClient http, ICredentialProvider credentials)
 {
+    private const int PageSize = 100;
+
+    /// <summary>The newest issues come first, so a demo that still runs is found long before this.</summary>
+    private const int MaxPages = 20;
+
     private readonly RestClient _rest = GitHubTracker.CreateClient(http, credentials);
     private readonly string _issues = $"{options.ApiUrl.TrimEnd('/')}/repos/{options.Owner}/{options.Repo}/issues";
 
-    /// <summary>The numbers of open issues with exactly one of these titles, among the 100 newest.</summary>
-    public async Task<IReadOnlyList<string>> FindOpenAsync(IReadOnlyCollection<string> titles, CancellationToken cancellationToken)
+    /// <summary>The titles of all open issues, without pull requests.</summary>
+    public async Task<IReadOnlyList<string>> OpenTitlesAsync(CancellationToken cancellationToken)
     {
-        var issues = await _rest.SendAsync(HttpMethod.Get, $"{_issues}?state=open&per_page=100", null, cancellationToken);
-        return issues.Items()
-            .Where(i => i["pull_request"] is null && titles.Contains(i.Str("title"), StringComparer.Ordinal))
-            .Select(i => i.Int("number").ToString(CultureInfo.InvariantCulture))
-            .ToList();
+        var titles = new List<string>();
+        for (var page = 1; page <= MaxPages; page++)
+        {
+            var issues = (await _rest.SendAsync(HttpMethod.Get, string.Create(CultureInfo.InvariantCulture, $"{_issues}?state=open&per_page={PageSize}&page={page}"), null, cancellationToken)).Items().ToList();
+            titles.AddRange(issues.Where(i => i["pull_request"] is null).Select(i => i.Str("title")));
+            if (issues.Count < PageSize)
+            {
+                break;
+            }
+        }
+
+        return titles;
     }
 
     public async Task<CreatedIssue> CreateAsync(string title, string body, CancellationToken cancellationToken)

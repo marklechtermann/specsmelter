@@ -33,7 +33,7 @@ public sealed class GitHubTracker : ITracker
         {
             ["Accept"] = "application/vnd.github+json",
             ["X-GitHub-Api-Version"] = "2022-11-28",
-        });
+        }, asksForChanges: true);
 
     public async Task<IReadOnlyList<WorkItem>> FindReadyAsync(CancellationToken cancellationToken)
     {
@@ -51,17 +51,19 @@ public sealed class GitHubTracker : ITracker
             ?? throw new TrackerException($"Issue #{id} not found.");
         var body = issue.Str("body");
 
-        var parent = await GetParentAsync(id, body, cancellationToken);
-        var predecessors = await GetPredecessorsAsync(id, body, cancellationToken);
-        var ready = await FindSignalSetterAsync(id, _signals.Ready, cancellationToken);
+        // They do not depend on each other, and a pull request that waits for its merge waits for this answer too.
+        var parent = GetParentAsync(id, body, cancellationToken);
+        var predecessors = GetPredecessorsAsync(id, body, cancellationToken);
+        var ready = FindSignalSetterAsync(id, _signals.Ready, cancellationToken);
+        await Task.WhenAll(parent, predecessors, ready);
 
         return ToLightItem(issue) with
         {
             Description = body,
-            Parent = parent,
-            Predecessors = predecessors,
-            ReadySetBy = ready?.By,
-            ReadySetAt = ready?.At,
+            Parent = await parent,
+            Predecessors = await predecessors,
+            ReadySetBy = (await ready)?.By,
+            ReadySetAt = (await ready)?.At,
         };
     }
 
@@ -264,6 +266,7 @@ public sealed class GitHubTracker : ITracker
         (_signals.SpecApproved, "0e8a16", "Person: this spec is approved, if the project asks for it"),
         (_signals.AutoMerge, "0e8a16", "Person: may be merged automatically when every rule passes"),
         (_signals.Hold, "b60205", "Person: never merge this automatically"),
+        (_signals.AcceptFindings, "0e8a16", "Person: go on although the reviews refused this change"),
         (_signals.Claimed, "c5def5", "SpecSmelter: preparing the run"),
         (_signals.Running, "c5def5", "SpecSmelter: an agent is at work"),
         (_signals.Review, "c5def5", "SpecSmelter: independent review"),
@@ -324,6 +327,8 @@ public sealed class GitHubHost : IGitHost
     public string Kind => RepositoryKinds.GitHub;
 
     public string PushUrl { get; }
+
+    public bool IsNearLimit(DateTimeOffset now) => _rest.IsNearLimit(now);
 
     public Task<AccessToken> GetPushTokenAsync(CancellationToken cancellationToken) => _credentials.GetGitHubTokenAsync(cancellationToken);
 
@@ -391,16 +396,18 @@ public sealed class GitHubHost : IGitHost
         }
 
         var (checks, problem, _) = await ChecksAsync(details.HeadCommit, cancellationToken);
-        return details with { Checks = WithUnseen(checks, (result?["data"]?["repository"]?["pullRequest"]).Str("mergeStateStatus")), ChecksProblem = problem };
+        var mergeState = (result?["data"]?["repository"]?["pullRequest"]).Str("mergeStateStatus");
+        return details with { Checks = WithUnseen(checks, mergeState), ChecksProblem = problem, SummaryPending = mergeState is "UNKNOWN" or "" };
     }
 
     /// <summary>
     /// Fine-grained tokens cannot read the checks of other apps, but GitHub's own summary of the pull
     /// request covers them. When everything SpecSmelter sees is green and the summary is not, a check is
-    /// running or red that it cannot see. Public for tests.
+    /// running or red that it cannot see. A summary that is not there yet says nothing about checks, see
+    /// <see cref="PullRequestDetails.SummaryPending"/>. Public for tests.
     /// </summary>
     public static IReadOnlyList<CheckInfo> WithUnseen(IReadOnlyList<CheckInfo> checks, string mergeState) =>
-        mergeState is not ("UNSTABLE" or "UNKNOWN" or "") || checks.Any(c => c.State is not (CheckState.Passed or CheckState.Skipped))
+        mergeState != "UNSTABLE" || checks.Any(c => c.State is not (CheckState.Passed or CheckState.Skipped))
             ? checks
             : [.. checks, new CheckInfo("unseen", UnseenCheck, CheckState.Pending)];
 
@@ -493,14 +500,13 @@ public sealed class GitHubHost : IGitHost
             .OrderByDescending(p => p.Time("merged_at"))
             .Take(MergedToLookAt)
             .ToList();
-        List<string> onPullRequests = [], onBase = [];
-        foreach (var pr in merged)
-        {
-            onPullRequests = ExpectedChecks.Union(onPullRequests, await NamesAsync(pr["head"].Str("sha")));
-            onBase = ExpectedChecks.Union(onBase, await NamesAsync(pr.Str("merge_commit_sha")));
-        }
+        var required = RequiredChecksAsync(branch, cancellationToken);
+        var onHeads = Task.WhenAll(merged.Select(p => NamesAsync(p["head"].Str("sha"))));
+        var onMerges = Task.WhenAll(merged.Select(p => NamesAsync(p.Str("merge_commit_sha"))));
+        await Task.WhenAll(required, onHeads, onMerges);
+        return new ExpectedChecks(await required, Together(await onHeads), Together(await onMerges), merged.Count);
 
-        return new ExpectedChecks(await RequiredChecksAsync(branch, cancellationToken), onPullRequests, onBase, merged.Count);
+        static List<string> Together(IEnumerable<string>[] names) => names.Aggregate(new List<string>(), (all, next) => ExpectedChecks.Union(all, next));
 
         async Task<IEnumerable<string>> NamesAsync(string commit) =>
             (await GetCommitChecksAsync(branch, commit, cancellationToken)).Select(c => c.Name);
@@ -536,7 +542,12 @@ public sealed class GitHubHost : IGitHost
         var checks = new List<CheckInfo>();
         string? problem = null;
 
-        var (status, body, _) = await _rest.SendRawAsync(HttpMethod.Get, $"{_repoApi}/commits/{commit}/check-runs?filter=latest&per_page=100", null, cancellationToken, throwOnError: false);
+        var askForChecks = _rest.SendRawAsync(HttpMethod.Get, $"{_repoApi}/commits/{commit}/check-runs?filter=latest&per_page=100", null, cancellationToken, throwOnError: false);
+        var askForRuns = _rest.SendRawAsync(HttpMethod.Get, $"{_repoApi}/actions/runs?head_sha={commit}&per_page=100", null, cancellationToken, throwOnError: false);
+        var askForStatuses = _rest.SendRawAsync(HttpMethod.Get, $"{_repoApi}/commits/{commit}/status?per_page=100", null, cancellationToken, throwOnError: false);
+        await Task.WhenAll(askForChecks, askForRuns, askForStatuses);
+
+        var (status, body, _) = await askForChecks;
         if (IsSuccess(status))
         {
             checks.AddRange((body?["check_runs"]).Items().Select(c => new CheckInfo(
@@ -557,7 +568,7 @@ public sealed class GitHubHost : IGitHost
         }
 
         var readable = IsSuccess(status);
-        var (runStatus, runs, _) = await _rest.SendRawAsync(HttpMethod.Get, $"{_repoApi}/actions/runs?head_sha={commit}&per_page=100", null, cancellationToken, throwOnError: false);
+        var (runStatus, runs, _) = await askForRuns;
         if (IsSuccess(runStatus))
         {
             checks.AddRange((runs?["workflow_runs"]).Items()
@@ -571,7 +582,7 @@ public sealed class GitHubHost : IGitHost
             problem = $"SpecSmelter cannot read the CI result ({(int)status}). Give the token 'Actions: read' and 'Commit statuses: read'.";
         }
 
-        var (combinedStatus, combined, _) = await _rest.SendRawAsync(HttpMethod.Get, $"{_repoApi}/commits/{commit}/status?per_page=100", null, cancellationToken, throwOnError: false);
+        var (combinedStatus, combined, _) = await askForStatuses;
         if (IsSuccess(combinedStatus))
         {
             checks.AddRange((combined?["statuses"]).Items().Select(s => new CheckInfo(
@@ -620,8 +631,8 @@ public sealed class GitHubHost : IGitHost
         var body = new JsonObject { ["sha"] = commit, ["merge_method"] = method };
         var (status, answer, _) = await _rest.SendRawAsync(HttpMethod.Put, $"{_repoApi}/pulls/{pullRequest.Number}/merge", body, cancellationToken, throwOnError: false);
         return (int)status < 300 && answer.Bool("merged")
-            ? new MergeOutcome(Merged: true, Accepted: true)
-            : new MergeOutcome(Merged: false, Accepted: false, $"{(int)status} {answer.StrOrNull("message") ?? "no reason given"}");
+            ? new MergeOutcome(Merged: true, Accepted: true) { MergeCommit = answer.StrOrNull("sha") }
+            : MergeOutcome.Refused((int)status, answer.StrOrNull("message"));
     }
 
     public async Task<string?> CurrentUserAsync(CancellationToken cancellationToken) =>
@@ -679,10 +690,11 @@ public sealed class GitHubHost : IGitHost
         return pr.Bool("draft") ? PullRequestStatus.Draft : PullRequestStatus.Open;
     }
 
-    public async Task CommentOnPullRequestAsync(PullRequestInfo pullRequest, string markdown, CancellationToken cancellationToken)
+    public async Task<string?> CommentOnPullRequestAsync(PullRequestInfo pullRequest, string markdown, CancellationToken cancellationToken)
     {
         var body = new JsonObject { ["body"] = $"{TrackerText.HiddenMarker}\n{markdown}" };
-        await _rest.SendAsync(HttpMethod.Post, $"{_repoApi}/issues/{pullRequest.Number}/comments", body, cancellationToken);
+        var comment = await _rest.SendAsync(HttpMethod.Post, $"{_repoApi}/issues/{pullRequest.Number}/comments", body, cancellationToken);
+        return comment.StrOrNull("html_url");
     }
 
     private static PullRequestInfo ToInfo(JsonNode pr, string branch) =>

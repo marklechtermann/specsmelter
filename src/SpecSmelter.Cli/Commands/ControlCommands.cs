@@ -139,7 +139,7 @@ public sealed class RunsCommand : AsyncCommand<RunsCommand.Settings>
                 $"[bold]{Markup.Escape(run.RunId)}[/]\n[grey]{Markup.Escape(run.Project)}[/]",
                 $"{Markup.Escape(run.WorkItemId)} {Markup.Escape(StatusCommand.Short(run.WorkItemTitle, 48))}",
                 Cli.StateMarkup(run.State.ToString()) + phase,
-                $"repair {run.RepairRound}\nreview {run.ReviewRound}" + (run.PullRequestRound > 0 ? $"\nfollow-up {run.PullRequestRound}" : ""),
+                $"repair {run.RepairRound}\nreview {run.ReviewRound}" + (run.PullRequestRound > 0 ? $"\nfollow-up {run.PullRequestRound}" : "") + (run.ConflictRound > 0 ? $"\nconflicts {run.ConflictRound}" : ""),
                 Markup.Escape(run.Harness ?? "-"),
                 Cli.Ago(run.CreatedAt),
                 links.Count == 0 ? "-" : string.Join(" ", links));

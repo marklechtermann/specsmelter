@@ -110,7 +110,7 @@ When the repository is set up, let the factory do something. Run this on your ma
 dotnet run --project src/SpecSmelter.Cli -- demo ~/git/factory-test
 ```
 
-The first call prepares the repository for automatic merging and says what to commit and push. The second one creates three tiny, independent tickets and releases them; the factory works on them at the same time. The main [README](../README.md#try-it-with-a-demo) has the details.
+The first call prepares the repository for automatic merging and says what to commit and push. The second one creates three tiny, independent tickets and releases them; the factory works on them at the same time. `--count N` creates another number, and `--failing N` adds tickets that a review always refuses, so that you see what happens when the factory needs a person. You can start several demos side by side. The main [README](../README.md#try-it-with-a-demo) has the details.
 
 ### More repositories
 

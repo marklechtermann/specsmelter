@@ -363,9 +363,9 @@ public static partial class ConfigLoader
         CheckAgent(config, config.Agents.Implement, "agents.implement", problems);
         CheckAgent(config, config.Agents.Review, "agents.review", problems);
 
-        if (config.Factory is { PullRequestRounds: < 0 } or { UsageLimitRetries: < 0 } or { UsageLimitWaitMinutes: < 1 })
+        if (config.Factory is { PullRequestRounds: < 0 } or { ConflictRounds: < 0 } or { UsageLimitRetries: < 0 } or { UsageLimitWaitMinutes: < 1 })
         {
-            problems.Add("factory.pullRequestRounds and factory.usageLimitRetries must not be negative, factory.usageLimitWaitMinutes must be at least 1.");
+            problems.Add("factory.pullRequestRounds, factory.conflictRounds and factory.usageLimitRetries must not be negative, factory.usageLimitWaitMinutes must be at least 1.");
         }
 
         if (config.Factory.ChecksWaitMinutes < 0)

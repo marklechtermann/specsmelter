@@ -51,6 +51,9 @@ public interface IGitHost
     /// <summary>HTTPS URL that SpecSmelter pushes to.</summary>
     string PushUrl { get; }
 
+    /// <summary>The host will soon refuse more requests, so SpecSmelter asks at the polls only.</summary>
+    bool IsNearLimit(DateTimeOffset now) => false;
+
     Task<Infrastructure.AccessToken> GetPushTokenAsync(CancellationToken cancellationToken);
 
     Task<PullRequestInfo> CreatePullRequestAsync(PullRequestDraft draft, CancellationToken cancellationToken);
@@ -59,7 +62,8 @@ public interface IGitHost
 
     Task<PullRequestStatus> GetPullRequestStatusAsync(PullRequestInfo pullRequest, CancellationToken cancellationToken);
 
-    Task CommentOnPullRequestAsync(PullRequestInfo pullRequest, string markdown, CancellationToken cancellationToken);
+    /// <summary>Returns the address of the comment, or null when the host does not name one.</summary>
+    Task<string?> CommentOnPullRequestAsync(PullRequestInfo pullRequest, string markdown, CancellationToken cancellationToken);
 
     /// <summary>Checks, feedback, conflicts and rules of the pull request, as they are now.</summary>
     Task<PullRequestDetails> GetPullRequestAsync(PullRequestInfo pullRequest, CancellationToken cancellationToken);

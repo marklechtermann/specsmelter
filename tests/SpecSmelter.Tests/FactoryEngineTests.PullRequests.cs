@@ -237,6 +237,7 @@ public sealed partial class FactoryEngineTests
         f.Runner.FinishReview("changes", ("major", "Wrong."));
         await f.TickAsync();
         Assert.Equal(FactoryState.NeedsHuman, f.SingleRun().State);
+        Assert.Contains("mark the pull request as ready and merge it", f.Tracker.Comments[^1].Text, StringComparison.Ordinal);
 
         f.Host.Status = PullRequestStatus.Merged;
         await f.TickWithPollAsync();

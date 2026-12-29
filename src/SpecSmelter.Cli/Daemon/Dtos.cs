@@ -23,6 +23,7 @@ public sealed record ProjectDto(
     AgentDto Implement,
     AgentDto Review,
     IReadOnlyList<string> Gates,
+    IReadOnlyList<string> Reviews,
     DateTimeOffset? LastPollAt,
     string? LastError,
     int ReadyCount,
@@ -36,7 +37,7 @@ public sealed record ProjectDto(
     string? SettingsWarning,
     string? SettingsProblem);
 
-public sealed record SignalsDto(string Ready, string SpecApproved, string Claimed, string Running, string Review, string Published, string NeedsInfo, string NeedsHuman, string AutoMerge, string Hold);
+public sealed record SignalsDto(string Ready, string SpecApproved, string Claimed, string Running, string Review, string Published, string NeedsInfo, string NeedsHuman, string AutoMerge, string Hold, string AcceptFindings);
 
 public sealed record StatusDto(
     string Version,
@@ -48,6 +49,7 @@ public sealed record StatusDto(
     bool ShadowMode,
     string Runner,
     int MaxParallelRuns,
+    int MaxParallelReviews,
     int ActiveRuns,
     int PollIntervalSeconds,
     int RepairRounds,
@@ -92,6 +94,7 @@ public static class DtoMapper
             config.Factory.ShadowMode,
             engine.RunnerKind,
             config.Factory.MaxParallelRuns,
+            config.Factory.MaxParallelReviews,
             engine.BusySlots,
             config.Factory.PollIntervalSeconds,
             config.Factory.RepairRounds,
@@ -106,7 +109,7 @@ public static class DtoMapper
             counts,
             engine.Projects.OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Select(Project).ToList(),
             new SignalsDto(config.Signals.Ready, config.Signals.SpecApproved, config.Signals.Claimed, config.Signals.Running,
-                config.Signals.Review, config.Signals.Published, config.Signals.NeedsInfo, config.Signals.NeedsHuman, config.Signals.AutoMerge, config.Signals.Hold),
+                config.Signals.Review, config.Signals.Published, config.Signals.NeedsInfo, config.Signals.NeedsHuman, config.Signals.AutoMerge, config.Signals.Hold, config.Signals.AcceptFindings),
             Progress(open, engine));
     }
 
@@ -118,7 +121,7 @@ public static class DtoMapper
         {
             if (RunProgress.Of(run, projects.FirstOrDefault(p => p.Name == run.Project)?.Options, engine.Config.Signals, engine.Config.Factory.ChecksWaitMinutes > 0) is { } found)
             {
-                progress[run.RunId] = found;
+                progress[run.RunId] = found with { LooksOften = engine.LooksOftenAt(run, open) };
             }
         }
 
@@ -144,6 +147,7 @@ public static class DtoMapper
             new AgentDto(context.Agents.Implement.Harness, context.Agents.Implement.Model),
             new AgentDto(context.Agents.Review.Harness, context.Agents.Review.Model),
             o.Gates.Select(g => string.IsNullOrWhiteSpace(g.Name) ? g.Run : g.Name).ToList(),
+            [ReviewRun.General, .. o.Reviews.Select(r => r.Agent)],
             context.Health.LastPollAt,
             context.Health.LastError,
             context.Health.ReadyCount,

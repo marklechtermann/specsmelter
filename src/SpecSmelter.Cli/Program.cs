@@ -34,8 +34,10 @@ public static class Program
                 .WithDescription("Take a repository out of the factory on this machine.")
                 .WithExample("remove", "shop");
             config.AddCommand<DemoCommand>("demo")
-                .WithDescription("Try the factory: create three tiny, independent tickets and release them. Run it in your clone.")
-                .WithExample("demo");
+                .WithDescription("Try the factory: create tiny, independent tickets and release them. Run it in your clone.")
+                .WithExample("demo")
+                .WithExample("demo", "--count", "6")
+                .WithExample("demo", "--failing", "1");
             config.AddCommand<UpCommand>("up")
                 .WithDescription("Start the factory in the background and serve the dashboard.")
                 .WithExample("up")

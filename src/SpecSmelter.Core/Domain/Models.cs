@@ -254,15 +254,25 @@ public sealed class RunRecord : IJsonOnDeserialized
     /// <summary>The commit the current reviews look at.</summary>
     public string? ReviewCommit { get; set; }
 
-    /// <summary>The change the last round of reviews approved, by content (see <c>IGit.ChangeIdAsync</c>).</summary>
+    /// <summary>The change the last round of reviews approved, or whose findings a person accepted, by content (see <c>IGit.ChangeIdAsync</c>).</summary>
     public string? ReviewedChangeId { get; set; }
+
+    /// <summary>What the reviews refused when no round was left, and who accepted it. Null again after an approval.</summary>
+    public ReviewRefusal? Refusal { get; set; }
 
     public List<ReviewNote> Reviews { get; set; } = [];
 
     /// <summary>The combined verdict of a round whose consequences (comment, publishing, fix round) are not all done yet.</summary>
     public ReviewResult? Verdict { get; set; }
 
+    /// <summary>The verdict is written on the pull request.</summary>
     public bool VerdictPosted { get; set; }
+
+    /// <summary>Where the comment with the verdict is, if the host names it.</summary>
+    public string? VerdictUrl { get; set; }
+
+    /// <summary>The ticket says too what the reviews of this round found.</summary>
+    public bool VerdictOnTicket { get; set; }
 
     /// <summary>How many rounds of reviews it took until the pull request was published.</summary>
     public int? ReviewsToPublish { get; set; }
@@ -275,8 +285,14 @@ public sealed class RunRecord : IJsonOnDeserialized
     /// <summary>Side findings outside the ticket, already posted as a comment.</summary>
     public List<string> Discoveries { get; set; } = [];
 
-    /// <summary>Follow-up rounds after the pull request was published.</summary>
+    /// <summary>Follow-up rounds after the pull request was published, without those that only resolved a conflict.</summary>
     public int PullRequestRound { get; set; }
+
+    /// <summary>Follow-up rounds that only resolved a conflict with the base branch. Every merge of another pull request can cause one.</summary>
+    public int ConflictRound { get; set; }
+
+    /// <summary>The published pull request needs the agent, and no run slot is free. Nobody has to do anything.</summary>
+    public bool WaitsForSlot { get; set; }
 
     /// <summary>Feedback on the pull request up to this time was handed to the agent.</summary>
     public DateTimeOffset? FeedbackSince { get; set; }
@@ -381,6 +397,39 @@ public sealed class ReviewRun
     public bool IsGeneral => Name == General;
 }
 
+/// <summary>A change that the reviews refused in the last round. A person may accept the findings, for this change only.</summary>
+public sealed class ReviewRefusal
+{
+    public required string Commit { get; init; }
+
+    /// <summary>The refused change by content.</summary>
+    public required string ChangeId { get; init; }
+
+    /// <summary>The round that refused it, counted over the whole run.</summary>
+    public int Review { get; init; }
+
+    /// <summary>How often the agent had corrected its work by then.</summary>
+    public int FixRounds { get; init; }
+
+    public IReadOnlyList<string> Findings { get; init; } = [];
+
+    /// <summary>Why the signal of a person did not count, so they are told once.</summary>
+    public string? Told { get; set; }
+
+    /// <summary>Since when CI is seen running while a person has accepted the findings.</summary>
+    public DateTimeOffset? ChecksRunSince { get; set; }
+
+    /// <summary>The decision is written on the pull request.</summary>
+    public bool Posted { get; set; }
+
+    /// <summary>Where that comment is, if the host names it.</summary>
+    public string? PostedUrl { get; set; }
+
+    public string? AcceptedBy { get; set; }
+
+    public DateTimeOffset? AcceptedAt { get; set; }
+}
+
 /// <summary>What one review said, kept so that the next review can check it.</summary>
 /// <param name="Number">The round. Reviews of the same round have the same number.</param>
 public sealed record ReviewNote(int Number, string? Commit, string Verdict, string Summary, IReadOnlyList<string> Findings, string? NeedsPerson = null, string Name = ReviewRun.General);
@@ -409,6 +458,12 @@ public sealed class AutoMergeRecord
     /// <summary>The commit the verdict is about.</summary>
     public string? Commit { get; set; }
 
+    /// <summary>When the verdict or its reasons changed last.</summary>
+    public DateTimeOffset? ChangedAt { get; set; }
+
+    /// <summary>Since when no person is needed for the merge. Who waits longest is merged next.</summary>
+    public DateTimeOffset? WaitingSince { get; set; }
+
     /// <summary>When every rule passed for the first time.</summary>
     public DateTimeOffset? PassedAt { get; set; }
 
@@ -423,6 +478,12 @@ public sealed class AutoMergeRecord
     /// <summary>How often SpecSmelter merged the base branch into this pull request.</summary>
     public int BranchUpdates { get; set; }
 
+    /// <summary>
+    /// The commit of the base branch that was taken in before its own tests had ended. As long as it is
+    /// set, red tests of this pull request may be the fault of the base branch.
+    /// </summary>
+    public string? UntestedBase { get; set; }
+
     /// <summary>A commit in the worktree whose gates are red. It goes to the agent as soon as a run slot is free.</summary>
     public string? RedCommit { get; set; }
 
@@ -431,6 +492,12 @@ public sealed class AutoMergeRecord
     public string? RequestedCommit { get; set; }
 
     public DateTimeOffset? RequestedAt { get; set; }
+
+    /// <summary>How often in a row the host did not merge the requested commit, although it may do so at the next try.</summary>
+    public int MergeTries { get; set; }
+
+    /// <summary>The host is not asked again before this time. Null: at the next look.</summary>
+    public DateTimeOffset? NextTryAt { get; set; }
 
     /// <summary>The host refused the last request. If the pull request is merged later, a person did it.</summary>
     public bool Refused { get; set; }
@@ -458,6 +525,9 @@ public enum MergeWait
 
     /// <summary>The host has not worked out whether the pull request can be merged.</summary>
     Host,
+
+    /// <summary>The host did not merge at the last try, but may do so at the next one.</summary>
+    Retry,
 }
 
 public sealed record RedGate(string Name, string Log);

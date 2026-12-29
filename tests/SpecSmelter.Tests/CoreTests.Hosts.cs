@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using SpecSmelter.Core.Configuration;
 using SpecSmelter.Core.Domain;
+using SpecSmelter.Core.Infrastructure;
 using SpecSmelter.Core.Trackers;
 
 namespace SpecSmelter.Tests;
@@ -32,6 +33,86 @@ internal sealed class StubHttp : HttpMessageHandler
     }
 }
 
+/// <summary>A host that knows its answers by a tag, like GitHub, and counts what it allows.</summary>
+internal sealed class TaggingHttp : HttpMessageHandler
+{
+    public string Tag { get; set; } = "\"v1\"";
+
+    public string Body { get; set; } = """{"name":"first"}""";
+
+    public int Left { get; set; } = 5000;
+
+    public DateTimeOffset Reset { get; set; }
+
+    public List<string?> Asked { get; } = [];
+
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var known = request.Headers.IfNoneMatch.SingleOrDefault()?.ToString();
+        Asked.Add(known);
+        var response = known == Tag
+            ? new HttpResponseMessage(HttpStatusCode.NotModified)
+            : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(Body, Encoding.UTF8, "application/json") };
+        response.Headers.TryAddWithoutValidation("ETag", Tag);
+        response.Headers.TryAddWithoutValidation("X-RateLimit-Limit", "5000");
+        response.Headers.TryAddWithoutValidation("X-RateLimit-Remaining", $"{Left}");
+        response.Headers.TryAddWithoutValidation("X-RateLimit-Reset", $"{Reset.ToUnixTimeSeconds()}");
+        return Task.FromResult(response);
+    }
+}
+
+public sealed class RestClientTests
+{
+    private static Task<AccessToken> Token(CancellationToken cancellationToken) => Task.FromResult(new AccessToken("secret", AccessTokenKind.GitHub, "test"));
+
+    private static async Task<string> NameAsync(RestClient client, string url = "https://api.test/a") =>
+        (await client.SendAsync(HttpMethod.Get, url, null, Factory.Ct)).Str("name");
+
+    [Theory]
+    [InlineData("\"v1\"")]
+    [InlineData("W/\"v1\"")]
+    public async Task Asks_only_for_changes_when_it_knows_an_answer(string tag)
+    {
+        var http = new TaggingHttp { Tag = tag };
+        var client = new RestClient(new HttpClient(http), Token, asksForChanges: true);
+        Assert.Equal(["first", "first"], [await NameAsync(client), await NameAsync(client)]);
+        (http.Tag, http.Body) = ("\"v2\"", """{"name":"second"}""");
+        Assert.Equal(["second", "second"], [await NameAsync(client), await NameAsync(client)]);
+        Assert.Equal([null, tag, tag, "\"v2\""], http.Asked);
+
+        // Another address has its own answer, and a change is never answered from memory.
+        await NameAsync(client, "https://api.test/b");
+        await client.SendAsync(HttpMethod.Put, "https://api.test/a", new { }, Factory.Ct);
+        Assert.Equal([null, null], http.Asked[^2..]);
+    }
+
+    [Fact]
+    public async Task Does_not_ask_that_way_when_the_host_is_not_known_for_it()
+    {
+        var http = new TaggingHttp();
+        var client = new RestClient(new HttpClient(http), Token);
+        await NameAsync(client);
+        await NameAsync(client);
+        Assert.Equal([null, null], http.Asked);
+    }
+
+    [Fact]
+    public async Task Knows_when_the_host_allows_only_few_more_requests()
+    {
+        var now = new DateTimeOffset(2026, 12, 14, 9, 0, 0, TimeSpan.Zero);
+        var http = new TaggingHttp { Left = 1000, Reset = now.AddMinutes(20) };
+        var client = new RestClient(new HttpClient(http), Token);
+        Assert.False(client.IsNearLimit(now));
+        await NameAsync(client);
+        Assert.False(client.IsNearLimit(now));
+
+        http.Left = 999;
+        await NameAsync(client);
+        Assert.True(client.IsNearLimit(now));
+        Assert.False(client.IsNearLimit(now.AddMinutes(21)));
+    }
+}
+
 /// <summary>A host that accepts requests and never answers.</summary>
 internal sealed class SilentHttp : HttpMessageHandler
 {
@@ -48,6 +129,13 @@ public sealed class GitHubHostTests
     private static readonly GitHubTrackerOptions Options = new() { Owner = "o", Repo = "r" };
 
     private static GitHubHost Host(StubHttp http) => new("o/r", Options, new HttpClient(http), new FakeCredentials());
+
+    [Fact]
+    public async Task Says_where_a_comment_is_so_that_the_ticket_can_link_to_it()
+    {
+        var http = new StubHttp().On("POST", "/issues/7/comments", """{"id":5,"html_url":"https://github.com/o/r/pull/7#issuecomment-5"}""", HttpStatusCode.Created);
+        Assert.Equal("https://github.com/o/r/pull/7#issuecomment-5", await Host(http).CommentOnPullRequestAsync(Pr, "Hello.", Factory.Ct));
+    }
 
     private const string PullRequest = """
         {"data":{"repository":{"pullRequest":{
@@ -148,6 +236,12 @@ public sealed class GitHubHostTests
 
         Assert.Equal([CheckState.Passed], (await Host(Http("CLEAN")).GetPullRequestAsync(Pr, Factory.Ct)).Checks.Select(c => c.State));
         Assert.Equal([CheckState.Passed, CheckState.Pending], (await Host(Http("UNSTABLE")).GetPullRequestAsync(Pr, Factory.Ct)).Checks.Select(c => c.State));
+
+        // After every merge GitHub works out its summary again. That is no sign of another check.
+        var unknown = await Host(Http("UNKNOWN")).GetPullRequestAsync(Pr, Factory.Ct);
+        Assert.Equal([CheckState.Passed], unknown.Checks.Select(c => c.State));
+        Assert.True(unknown.SummaryPending);
+        Assert.False((await Host(Http("CLEAN")).GetPullRequestAsync(Pr, Factory.Ct)).SummaryPending);
     }
 
     [Fact]
@@ -209,9 +303,9 @@ public sealed class GitHubHostTests
         var tracker = new GitHubTracker(Options, new SignalOptions(), new HttpClient(http), new FakeCredentials());
 
         var missing = await tracker.MissingSignalsAsync(create: true, Factory.Ct);
-        Assert.Equal(9, missing.Count);
+        Assert.Equal(10, missing.Count);
         Assert.DoesNotContain("ready-for-agent", missing);
-        Assert.Equal(9, http.Requests.Count(r => r.Method == "POST"));
+        Assert.Equal(10, http.Requests.Count(r => r.Method == "POST"));
         Assert.Equal(new SignalSetter("alice", new DateTimeOffset(2026, 12, 14, 9, 0, 0, TimeSpan.Zero)), await tracker.FindSignalSetterAsync("12", "auto-merge", Factory.Ct));
     }
 
@@ -332,6 +426,15 @@ public sealed class AzureReposHostTests
         Assert.Equal(
             [("build:42", "PR build", CheckState.Failed), ("status:2", "ci/scan", CheckState.Passed), ("status:3", "slow", CheckState.Pending), ("status:4", "old", CheckState.Pending), ("status:5", "new", CheckState.Passed)],
             pr.Checks.Select(c => (c.Id, c.Name, c.State)));
+    }
+
+    [Theory]
+    [InlineData("""{"id":31,"status":"active"}""", "https://dev.azure.com/contoso/Toolkit/_git/app/pullrequest/7?discussionId=31")]
+    [InlineData("{}", null)]
+    public async Task Says_where_a_comment_is_so_that_the_ticket_can_link_to_it(string answer, string? expected)
+    {
+        var http = new StubHttp().On("POST", "/pullrequests/7/threads", answer);
+        Assert.Equal(expected, await Host(http).CommentOnPullRequestAsync(Pr, "Hello.", Factory.Ct));
     }
 
     [Fact]

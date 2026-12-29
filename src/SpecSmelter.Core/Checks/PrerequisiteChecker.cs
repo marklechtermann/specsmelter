@@ -143,7 +143,7 @@ public sealed partial class PrerequisiteChecker(IProcessRunner processes, ICrede
         foreach (var project in config.Projects.Where(p => HasSettings(p) && !p.SettingsMissing && p.AuthorizedUsers.Count == 0))
         {
             results.Add(new CheckResult("Config", $"{project.Name}: authorizedUsers", CheckStatus.Ok,
-                "Not set: everybody who may set labels or tags starts the factory and releases automatic merges."));
+                "Not set: everybody who may set labels or tags starts the factory, releases automatic merges and accepts what a review refused."));
         }
 
         if (config.Runner.Kind == RunnerKinds.T3)

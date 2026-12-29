@@ -15,22 +15,6 @@ public sealed partial class FactoryEngine
     /// <summary>Starts a plain comment in the conversation that is meant for the agent.</summary>
     public const string AgentCommand = "/agent";
 
-    /// <summary>Fetches with SpecSmelter's token if there is one; SSH clones work without.</summary>
-    private async Task FetchAsync(ProjectContext context, CancellationToken cancellationToken)
-    {
-        AccessToken? token = null;
-        try
-        {
-            token = await context.GitHost.GetPushTokenAsync(cancellationToken);
-        }
-        catch (CredentialException)
-        {
-        }
-
-        var repo = context.Options.Repository;
-        await _git.FetchAsync(repo.LocalPath, repo.Remote, context.GitHost.PushUrl, token, cancellationToken);
-    }
-
     private async Task PushAsync(RunRecord run, ProjectContext context, CancellationToken cancellationToken)
     {
         var token = await context.GitHost.GetPushTokenAsync(cancellationToken);
@@ -51,12 +35,19 @@ public sealed partial class FactoryEngine
                 return;
             case PullRequestStatus.Closed:
                 Contradict(run);
-                await ToNeedsHumanAsync(run, context, $"The pull request was closed without a merge: {run.PullRequestUrl}", RunPhase.Finished, cancellationToken);
+                await ToNeedsHumanAsync(run, context, $"The pull request was closed without a merge: {run.PullRequestUrl}", RunPhase.Finished, cancellationToken, canMerge: false);
                 return;
             case PullRequestStatus.Unknown:
                 return;
             default:
                 break;
+        }
+
+        if (run.Phase == RunPhase.Gating)
+        {
+            // The gates of an update were cut off. What follows starts them again if they are still needed.
+            run.Phase = RunPhase.WaitingForMerge;
+            _store.Save(run);
         }
 
         if (details.HeadCommit.Length > 0 && details.HeadCommit != run.PushedCommit && details.HeadCommit == run.GatedCommit)
@@ -80,14 +71,35 @@ public sealed partial class FactoryEngine
         }
 
         NoteChecks(run, details);
+        var blame = await JudgeUntestedBaseAsync(run, context, details, cancellationToken);
+        if (blame == BaseBlame.Handled)
+        {
+            return;
+        }
+
+        var blamesBase = blame == BaseBlame.Possible && details.Checks.Any(c => c.State == CheckState.Failed);
         if (_config.Factory.PullRequestRounds > 0)
         {
-            var (reasons, latest) = FindFollowUp(run, context, details);
+            var (reasons, latest) = FindFollowUp(run, context, details, blamesBase);
             if (reasons is not null)
             {
                 await StartFollowUpAsync(run, context, reasons, details, latest, cancellationToken);
                 return;
             }
+        }
+
+        if (run.WaitsForSlot && run.AutoMerge?.RedCommit is null)
+        {
+            // What the agent was needed for is gone, for example because a person resolved the conflict.
+            run.WaitsForSlot = false;
+            run.PullRequestNote = null;
+            _store.Save(run);
+        }
+
+        if (blamesBase && ReadWatch(context) is { } watch)
+        {
+            WaitForBase(run, context, details, watch);
+            return;
         }
 
         if (context.Options.AutoMerge.Enabled && details.Status == PullRequestStatus.Open)
@@ -97,10 +109,11 @@ public sealed partial class FactoryEngine
     }
 
     /// <summary>What the agent has to do about the pull request, or null. Pure over the details, so it is cheap at every poll.</summary>
-    private (FollowUpReasons? Reasons, DateTimeOffset? Latest) FindFollowUp(RunRecord run, ProjectContext context, PullRequestDetails details)
+    /// <param name="blamesBase">Red checks may be the fault of the base branch, so they are no work for the agent.</param>
+    private (FollowUpReasons? Reasons, DateTimeOffset? Latest) FindFollowUp(RunRecord run, ProjectContext context, PullRequestDetails details, bool blamesBase)
     {
         // Wait for all checks, so the agent sees every failure at once.
-        var failures = details.Checks.Any(c => c.State == CheckState.Pending)
+        var failures = blamesBase || details.Checks.Any(c => c.State == CheckState.Pending)
             ? []
             : details.Checks.Where(c => c.State == CheckState.Failed).Select(c => (c.Name, Log: "")).ToList();
 
@@ -124,19 +137,37 @@ public sealed partial class FactoryEngine
             Contradict(run);
         }
 
-        var limit = _config.Factory.PullRequestRounds;
-        if (run.PullRequestRound >= limit)
+        // Another merge caused the conflict, not the agent. So it takes no round from the agent's own mistakes.
+        var onlyConflict = reasons is { Conflict: true, Failures.Count: 0, Feedback.Count: 0 };
+        var limit = onlyConflict && _config.Factory.PullRequestRounds > 0 ? _config.Factory.ConflictRounds : _config.Factory.PullRequestRounds;
+        var used = onlyConflict ? run.ConflictRound : run.PullRequestRound;
+        if (used >= limit)
         {
-            await ToNeedsHumanAsync(run, context, $"The pull request needs work: {reasons}. No follow-up round is left ({limit} used). Finish and merge it by hand: {run.PullRequestUrl}", RunPhase.Finished, cancellationToken);
+            await ToNeedsHumanAsync(run, context, $"The pull request needs work: {reasons}. No {(onlyConflict ? "round for conflicts" : "follow-up round")} is left ({used} used). Finish and merge it by hand: {run.PullRequestUrl}", RunPhase.Finished, cancellationToken);
             return;
         }
 
-        if (FreeSlots() <= 0)
+        if (!TryReserveSlot(run))
         {
+            run.WaitsForSlot = true;
             Note(run, $"Waits for a free run slot to work on {reasons}.");
+            _store.Save(run);
             return;
         }
 
+        try
+        {
+            await FollowUpAsync(run, context, reasons, details, latestFeedback, onlyConflict, used + 1, limit, cancellationToken);
+        }
+        finally
+        {
+            ReturnReservation(run);
+        }
+    }
+
+    private async Task FollowUpAsync(
+        RunRecord run, ProjectContext context, FollowUpReasons reasons, PullRequestDetails details, DateTimeOffset? latestFeedback, bool onlyConflict, int round, int limit, CancellationToken cancellationToken)
+    {
         var failures = new List<(string Name, string Log)>();
         foreach (var (name, known) in reasons.Failures.Take(5))
         {
@@ -144,7 +175,6 @@ public sealed partial class FactoryEngine
             failures.Add((name, known.Length > 0 || check is null ? known : await ReadLogAsync(context, check, cancellationToken)));
         }
 
-        var round = run.PullRequestRound + 1;
         await FetchAsync(context, cancellationToken);
         try
         {
@@ -156,7 +186,16 @@ public sealed partial class FactoryEngine
             return;
         }
 
-        run.PullRequestRound = round;
+        if (onlyConflict)
+        {
+            run.ConflictRound = round;
+        }
+        else
+        {
+            run.PullRequestRound = round;
+        }
+
+        run.WaitsForSlot = false;
         run.RepairRound = 0;
         run.ReviewRound = 0;
         run.CurrentReviews = [];
@@ -165,8 +204,8 @@ public sealed partial class FactoryEngine
 
         // Taking in the base branch is no correction of the agent's own work.
         run.FixRounds += reasons.Failures.Count > 0 || reasons.Feedback.Count > 0 ? 1 : 0;
-        await MoveAsync(run, context, FactoryState.Running, RunPhase.FollowingUp, $"Follow-up round {round} of {limit}: {reasons}.",
-            comment: $"The pull request goes back to the agent (follow-up round {round} of {limit}) because of {reasons}. The checks and the review run again afterwards.",
+        await MoveAsync(run, context, FactoryState.Running, RunPhase.FollowingUp, $"{(onlyConflict ? "Conflict" : "Follow-up")} round {round} of {limit}: {reasons}.",
+            comment: $"The pull request goes back to the agent ({(onlyConflict ? "conflict" : "follow-up")} round {round} of {limit}) because of {reasons}. The checks and the review run again afterwards.",
             cancellationToken: cancellationToken);
     }
 
@@ -202,7 +241,7 @@ public sealed partial class FactoryEngine
         if (status == PullRequestStatus.Closed && run.State != FactoryState.NeedsHuman)
         {
             await StopAgentsAsync(run, cancellationToken);
-            await ToNeedsHumanAsync(run, context, $"The pull request was closed without a merge: {run.PullRequestUrl}", RunPhase.Finished, cancellationToken);
+            await ToNeedsHumanAsync(run, context, $"The pull request was closed without a merge: {run.PullRequestUrl}", RunPhase.Finished, cancellationToken, canMerge: false);
             return true;
         }
 
@@ -215,16 +254,22 @@ public sealed partial class FactoryEngine
         if (automatic)
         {
             run.AutoMerge!.Merged = true;
-            StartWatchingBase(run, context, mergeCommit);
+            StartWatchingBase(run, context, mergeCommit, merged: true);
         }
 
         await MoveAsync(run, context, FactoryState.Done, RunPhase.Finished, automatic ? "Pull request merged by SpecSmelter." : "Pull request merged.",
             comment: automatic
-                ? $"SpecSmelter merged the pull request: {run.PullRequestUrl}. Gates, independent review and CI were green for commit `{run.AutoMerge!.RequestedCommit}`, and every rule for automatic merging passed. The factory is done with this ticket."
+                ? $"SpecSmelter merged the pull request: {run.PullRequestUrl}. {(run.Refusal?.AcceptedBy is { } person ? $"Gates and CI were green for commit `{run.AutoMerge!.RequestedCommit}`, {person} accepted the findings of the review, and every other rule for automatic merging passed." : $"Gates, independent review and CI were green for commit `{run.AutoMerge!.RequestedCommit}`, and every rule for automatic merging passed.")} The factory is done with this ticket."
                 : $"Pull request merged: {run.PullRequestUrl}. The factory is done with this ticket.",
             cancellationToken: cancellationToken);
-        context.Health.ConsecutiveFailures = 0;
-        _store.SetSetting(FailureKey(context.Name), null);
+        lock (_counters)
+        {
+            context.Health.ConsecutiveFailures = 0;
+            _store.SetSetting(FailureKey(context.Name), null);
+        }
+
+        // The next pull request takes in this merge, and the next ticket of the spec can start.
+        LookAgainAtOnce();
         await CleanupAsync(run, context, cancellationToken);
     }
 

@@ -92,22 +92,35 @@ If the factory should work on another branch than the default one, name it with 
 | `factory.yaml` | everything about the **project**: gates, people, rules for merging | in the repository, on the base branch |
 | `config.yaml` | everything about the **machine**: which agents, how many at once, which repositories | in your user config folder (`specsmelter config path`) |
 
-Because the project settings live in the repository, every machine that runs the factory reads the same ones. SpecSmelter always reads `factory.yaml` from the base branch on the remote, never from an agent's branch, and agents cannot change it. When you merge a change to it, a running factory takes it over within a few minutes. While the file is missing on the base branch, the dashboard says so, the factory looks for it at every poll, and nothing starts. There are two exceptions: a draft in the clone that the factory uses, and a project whose settings are in the machine config. If the file has a mistake, a running factory keeps the old settings and says so; after a restart that project waits until the file is repaired. Other projects go on in both cases.
+Because the project settings live in the repository, every machine that runs the factory reads the same ones. SpecSmelter always reads `factory.yaml` from the base branch on the remote, never from an agent's branch, and agents cannot change it. When you merge a change to it, a running factory takes it over within a few minutes, and in any case before it starts the next ticket. While the file is missing on the base branch, the dashboard says so, the factory looks for it at every poll, and nothing starts. There are two exceptions: a draft in the clone that the factory uses, and a project whose settings are in the machine config. If the file has a mistake, a running factory keeps the old settings and says so; after a restart that project waits until the file is repaired. Other projects go on in both cases.
 
 ### Try it with a demo
 
-`specsmelter demo` takes a repository on GitHub once through the whole way, from the ticket to the automatic merge. Use a repository for testing. Run it in your clone, after `init`, with a login on GitHub (`gh auth login`):
+`specsmelter demo` takes a repository on GitHub through the whole way, from the ticket to the automatic merge, or to the point where a person has to step in. Use a repository for testing. Run it in your clone, after `init`, with a login on GitHub (`gh auth login`):
 
 ```bash
-specsmelter demo
+specsmelter demo                          # three tickets that go through to the merge
+specsmelter demo --count 6                # six of them
+specsmelter demo --failing 1              # three that go through, and one that needs you
+specsmelter demo --count 0 --failing 2    # only tickets that need you
 ```
 
 1. It checks that the base branch allows an automatic merge. If something is missing, it asks and then writes it into your clone: `autoMerge.mode: on` in `factory.yaml`, and a tiny CI workflow, because SpecSmelter never merges without a CI check. Commit and push both, then run the command again.
-2. After asking you, it creates three tickets and sets `auto-merge` and `ready-for-agent` on each of them with your login. The tickets are independent: there is no spec above them, each one contains its own specification. Each lets an agent write the current time into one file: `test1.txt`, `test2.txt` and `test3.txt`. If a file exists already, its content is replaced, so you can repeat the demo.
-3. The factory works on the tickets at the same time, as far as `factory.maxParallelRuns` in the machine config allows (default 2; set it to 3 to see all of them at once).
-4. It merges the pull requests one after the other. After each merge it waits for CI on the base branch, takes the new base branch into the next pull request and tests that again.
+2. After asking you, it creates the tickets and sets `auto-merge` and `ready-for-agent` on each of them with your login. The tickets are independent: there is no spec above them, each one contains its own specification. Each lets an agent write the current time into one file: `test1.txt`, `test2.txt` and so on.
+3. The factory works on the tickets at the same time, as far as `factory.maxParallelRuns` in the machine config allows (default 2; set it to 3 to see three of them at once). The others wait for a free place.
+4. It merges the pull requests one after the other. After each merge it takes the new base branch into the next pull request and tests that again. The next merge follows when CI is green on both.
 
-The merge also needs two different models for implementing and reviewing, see [the rules](#automatic-merging). With `--no-auto-merge` the demo leaves the settings alone, and you merge the pull requests yourself. The runs cost tokens like any other run. Afterwards delete the files and the workflow if you do not want them. Set `autoMerge.mode` back if the repository should not keep it.
+You can start another demo while one is still running. Each new ticket takes a file that no open ticket uses, so the demos do not get in each other's way. When a ticket is closed, its file is free again, and a later demo replaces its content.
+
+**When the factory needs you.** `--failing N` adds N tickets that never pass their reviews. They write into `refused1.txt`, `refused2.txt` and so on, and the review `demo-refuse` refuses every change to these files: it asks for a time that is at most five seconds old, and a review always starts later than that. The agent corrects the file, the review refuses it again, and after `factory.reviewRounds` rounds (default 3) the ticket gets `needs-human`. The comments on the ticket say after each round who refused the file and why. Then you decide:
+
+- **The change is good as it is:** set `accept-findings` on the ticket. SpecSmelter publishes the pull request at the next poll and merges it, because the demo has also set `auto-merge`. You can also mark the pull request as ready and merge it yourself. A comment on the ticket alone does nothing. See [When the reviews refuse a change](#when-the-reviews-refuse-a-change).
+- **You do not want it:** close the ticket and the pull request, and cancel the run in the dashboard.
+- **Once more:** set `ready-for-agent` again. In this demo the new run is refused again.
+
+The first call with `--failing` writes the review into your clone, `.agents/agents/demo-refuse.md` and its entry under `reviews` in `factory.yaml`, and you commit it. It runs for no other file. Every refused ticket counts as a failed run: after `factory.failuresBeforePause` of them in a row (default 3) the factory takes no new ticket of this repository until you run `specsmelter resume --project <name>`. That is the circuit breaker, and part of what the demo shows. A merge sets the count back to zero.
+
+The merge also needs two different models for implementing and reviewing, see [the rules](#automatic-merging). With `--no-auto-merge` the demo leaves the settings alone, and you merge the pull requests yourself. The runs cost tokens like any other run. Afterwards delete the files, the workflow and the review if you do not want them. Set `autoMerge.mode` back if the repository should not keep it.
 
 ### Try it without risk
 
@@ -244,7 +257,7 @@ az boards work-item update --id 4711 --fields "System.Tags=ready-for-agent"
 - Parent and order are links. Writing them into the text is not enough.
 - No HTML comments.
 - Read every new item back. If the file name was wrong, `az` stores the text `@ticket.html`.
-- Never set the tags `spec-approved` and `auto-merge`. A person sets them on the board.
+- Never set the tags `spec-approved`, `auto-merge` and `accept-findings`. A person sets them on the board.
 - Set `ready-for-agent` once, on the spec, as the very last step: when all its tickets exist and
   their text, parent and order are in place. Never set it on a spec without tickets, and not on
   the tickets, even if a skill tells you to.
@@ -270,7 +283,7 @@ gh issue edit 12 --add-label ready-for-agent     # start the work on spec 12
   the spec in the text is not enough.
 - Every ticket has a section `## Acceptance criteria` with a list.
 - No HTML comments.
-- Never set the labels `spec-approved` and `auto-merge`. A person sets them on the issue.
+- Never set the labels `spec-approved`, `auto-merge` and `accept-findings`. A person sets them on the issue.
 - Set `ready-for-agent` once, on the spec, as the very last step: when all its tickets exist and
   their text, parent and order are in place. Never set it on a spec without tickets, and not on
   the tickets, even if a skill tells you to.
@@ -487,6 +500,7 @@ flowchart LR
     pub --> merge[A person merges,<br/>or the auto-merge rules pass] --> done[Done]
     repair -. limit .-> nh[needs-human]
     review -. limit .-> nh
+    nh -- a person accepts<br/>the findings --> pub
 ```
 
 One poll cycle (every 60 seconds by default):
@@ -507,9 +521,17 @@ One poll cycle (every 60 seconds by default):
 5. **Questions.** If the agent asks something, or reports that it is blocked, the ticket gets `needs-human` with the question. Answer in the T3 Code thread or as a comment on the ticket; SpecSmelter forwards comments of the people in `authorizedUsers` to the agent; without a list, of everybody with rights on the repository. Waiting for an answer does not count against the run timeout.
 6. **Worktree check and gates.** When the agent is done, SpecSmelter checks the worktree itself: everything committed, at least one commit, no change to protected paths (CI config, agent config, the gates). If the project names commands under `gates`, it runs them too; red ones go back to the agent with the log, up to `repairRounds` times. See [CI or gates](#ci-or-gates).
 7. **Hand over.** SpecSmelter pushes the branch with its own token and opens a draft pull request linked to the ticket (`agent-review`). CI and the review now run at the same time.
-8. **Review.** A second agent with fresh context, ideally a different model family, reviews the diff against the spec and acceptance criteria and writes findings to the pull request. It also checks the proof that the implementer names for every acceptance criterion, and what earlier reviews said. Blocking findings go back to the implementer as a fix round, up to `reviewRounds` times. Small findings are only posted. An approval counts for exactly the reviewed commit. A project can add [more reviews](#several-reviews), which run at the same time; then all of them must approve.
+8. **Review.** A second agent with fresh context, ideally a different model family, reviews the diff against the spec and acceptance criteria and writes findings to the pull request. It also checks the proof that the implementer names for every acceptance criterion, and what earlier reviews said. Blocking findings go back to the implementer as a fix round, up to `reviewRounds` times. After that [a person decides](#when-the-reviews-refuse-a-change). Small findings are only posted. The ticket gets a comment about every round. An approval counts for exactly the reviewed commit. A project can add [more reviews](#several-reviews), which run at the same time; then all of them must approve.
 9. **Publish.** After an approving review and green CI, the pull request leaves draft (`pr-published`). SpecSmelter keeps an eye on it; see [below](#after-the-pull-request-is-published). Your branch policies and reviewers have the last word on the merge.
 10. **Done.** When the pull request is merged, the run ends and the factory labels are removed. The headless runner deletes its worktrees; T3 Code keeps its threads as the record of the run. A closed pull request goes to `needs-human`.
+
+**One round.** Between two polls SpecSmelter looks at its runs every 10 seconds. A round takes one step with every run, with all of them at the same time, and ends when the last step has ended. So a run never has two steps at once, and a slow ticket does not add its time to the others; but the next round waits for it. While a pull request only waits for CI or for the host, there is a quick round every 3 seconds that looks at nothing else, for up to ten minutes after a push or a merge. After that SpecSmelter asks at every poll. Agents start one by one; a round that is older than 5 seconds leaves the other starts to the next round, which follows at once, so that merges do not wait for them. `specsmelter poll`, or "Poll now" in the dashboard, polls at once, or right after the round that is at work.
+
+GitHub allows a number of requests per hour. SpecSmelter asks it only for what changed since the last answer, and GitHub does not count the answer "nothing". When less than a fifth of the requests is left, there are no quick rounds until the hour is over; the dashboard says so at the project.
+
+These things still go one by one: git commands that write to the same clone, and the decision which pull request of a project is merged next. A step that fails changes nothing for the other runs. The next round tries it again from the run record, and a step that hangs is stopped after 30 minutes plus the time limits of the gates.
+
+**The ticket tells the whole story.** Every step of a run is a comment on the ticket: the claim, the start of the agent, each round of repairs with its reason, and each round of reviews, also when all of them approve. The comment on a round says which review refused and which approved, what each of them found, small findings included, and whether the work goes back to the agent. It links to the comment on the pull request, which has the full text.
 
 Agents often notice things outside their ticket. They leave them alone and name them; SpecSmelter posts them as a comment on the ticket, and you decide whether they become a ticket.
 
@@ -530,7 +552,7 @@ Put the checks of your project into CI. It is the place that people and agents s
 - **The wait has a limit.** If no check starts within two minutes, if CI skips every check, or if it does not end within `factory.checksWaitMinutes` (default 60), the run goes on without a result, and the ticket says so. An automatic merge still needs green CI. When SpecSmelter sees that earlier pull requests of the repository had no checks, it does not wait.
 - **`ciBeforeReview: true`** in `factory.yaml` starts the reviews only when CI is green. That takes longer, but saves tokens if your CI is quick and often red, or if the project has many reviews.
 
-`gates` in `factory.yaml` are optional: commands that SpecSmelter runs on its own machine before it pushes. Use them if the project has no CI, or for a quick check in front of a slow one. The agent gets the commands too and runs them before it reports that it is done. When CI keeps finding the same kind of mistake, describe the rule in `AGENTS.md`, so that agents know it from the start.
+`gates` in `factory.yaml` are optional: commands that SpecSmelter runs on its own machine before it pushes. Use them if the project has no CI, or for a quick check in front of a slow one. The agent gets the commands too and runs them before it reports that it is done. The gates of different tickets can run at the same time, each in its own worktree, just like the tests that the agents run themselves. So they must not share a port or a database. When CI keeps finding the same kind of mistake, describe the rule in `AGENTS.md`, so that agents know it from the start.
 
 ### Several reviews
 
@@ -567,7 +589,7 @@ The head is optional. Without `harness` and `model` the agent runs as `agents.re
 
 - **SpecSmelter decides what runs, not an agent.** The general review always runs. A named review runs when the pull request changes, deletes or moves a file that matches its `paths` (prefixes, file names or globs, as in `protectedPaths`).
 - **Each review is an agent of its own**, with fresh context and its own worktree. They run at the same time, at most `factory.maxParallelReviews` for one run (default 5). The run still takes one place of `maxParallelRuns`, so up to `maxParallelRuns` × `maxParallelReviews` review agents can be at work on the machine.
-- **All must approve.** SpecSmelter waits for every review of the round and writes one comment with all verdicts. If one of them has blocking findings, all findings go back to the implementer together, as one of the `reviewRounds`.
+- **All must approve.** SpecSmelter waits for every review of the round and writes one comment with all verdicts on the pull request, a refusal first, and a short one on the ticket. If one of them has blocking findings, all findings go back to the implementer together, as one of the `reviewRounds`.
 - **After a fix, all matching reviews run again**, also those that had approved: the fix may break what they accepted.
 - **Nothing is skipped silently.** An agent file that is missing on the base branch or cannot be used, or a review that ends without a result, sends the ticket to `needs-human`. `specsmelter check` finds such files before that.
 - **Agents cannot change what judges them.** The agent files are protected paths, and the version of the base branch counts.
@@ -602,14 +624,33 @@ The spec shows `needs-human` when none of its tickets can go on without a person
 | NeedsHuman | `needs-human` | Agent stuck, limit hit or a decision needed. |
 | Cancelled | none | Stopped by a person or superseded. |
 
-People can set two more labels or tags. SpecSmelter reads them and never sets them:
+People can set three more labels or tags. SpecSmelter reads them and never sets them:
 
 | Signal | On | Meaning |
 |---|---|---|
 | `auto-merge` | spec or ticket | May be merged automatically when every rule passes. On a spec it covers all its tickets. |
 | `do-not-merge` | spec, ticket or pull request | Never merge this automatically. |
+| `accept-findings` | ticket | The reviews [refused the change](#when-the-reviews-refuse-a-change) in every round; go on with it anyway. |
 
 All names are configurable under `signals:`. The allowed transitions are fixed in [`StateMachine.cs`](src/SpecSmelter.Core/Domain/StateMachine.cs).
+
+## When the reviews refuse a change
+
+A review is the judgement of a language model. It can be wrong, or stricter than you want. When blocking findings are left after the last round (`reviewRounds`), the ticket gets `needs-human`, and the comment lists them. Then you have three ways:
+
+- **Accept the findings.** Set `accept-findings` on the ticket. SpecSmelter publishes the pull request at the next poll, and from there it goes the usual way: a person merges it, or SpecSmelter does when the project allows it, `auto-merge` is set and the [rules](#automatic-merging) pass.
+- **Merge it yourself.** Mark the pull request as ready and merge it. SpecSmelter then finishes the ticket.
+- **Change the ticket or the spec** and set `ready-for-agent` again. A fresh run starts.
+
+What `accept-findings` means exactly:
+
+- **It replaces the approval of the reviews, nothing else.** A red CI still stops the change. When CI becomes green for the same commit, SpecSmelter goes on by itself.
+- **It counts only after the refusal.** A label that was there before does not count, because nobody knew the findings then. SpecSmelter says so on the ticket; remove the label and set it again. The same holds when the reviews refuse a later change of the same pull request.
+- **It counts for one commit.** If somebody pushed to the pull request in the meantime, SpecSmelter leaves it to people.
+- **Who may set it** follows the same rule as for `auto-merge`: the people in `authorizedUsers`, or without a list everybody who may set labels or tags. On GitHub that includes people with the triage role, who may not merge themselves. With `autoMerge.mode: on` and no list they can have a refused change merged, so set a list if that is not what you want.
+- **It is on record.** A comment on the pull request and one on the ticket say who accepted which findings.
+
+If you accept the findings of one review again and again, that review is probably too strict. Correct its file under `.agents/agents/`.
 
 ## After the pull request is published
 
@@ -620,10 +661,10 @@ A published pull request is often not finished yet: CI fails, a reviewer asks fo
 | A CI check fails | Waits until all checks have ended, then sends the names and logs of the failed ones. |
 | A person requests changes or comments on the code | Waits until there is no new comment for three minutes, then sends them all at once. |
 | A comment in the conversation starts with `/agent` | Sends it. Other comments in the conversation stay between people. |
-| The pull request conflicts with the base branch | Lets the agent merge the base branch and resolve the conflict. |
+| The pull request conflicts with the base branch | Lets the agent merge the base branch and resolve the conflict. When another merge causes the next conflict, it does so again. |
 | A person pushes to the branch | Stays out of it from then on. |
 
-Only people in `authorizedUsers` reach the agent this way; without a list, everybody with rights on the repository. Every follow-up goes through the gates, CI and a new review. After `pullRequestRounds` follow-ups (default 3, `0` switches them off) the ticket goes to `needs-human`.
+Only people in `authorizedUsers` reach the agent this way; without a list, everybody with rights on the repository. Every follow-up goes through the gates, CI and a new review. After `pullRequestRounds` follow-ups (default 3, `0` switches them off) the ticket goes to `needs-human`. Rounds that only resolve a conflict count on their own, up to `conflictRounds` (default 5): with several open pull requests every merge can cause the next conflict, and that is no mistake of the agent.
 
 ## Automatic merging
 
@@ -640,10 +681,10 @@ autoMerge:
 These rules always apply:
 
 1. A person released the change: they set `auto-merge` on the ticket or on its spec. If there is a list of `authorizedUsers`, only those people count; without one, everybody who may set labels or tags can have code merged. The spec speaks only for tickets that are linked below it; a ticket that just names the spec in its text (`Part of #12`) needs the signal itself. SpecSmelter reads from the history who set it. Nobody set `do-not-merge`, and the ticket still belongs to the same spec.
-2. The worktree check, the gates if there are any, and the independent review are green for exactly the commit that is merged.
+2. The worktree check, the gates if there are any, and the independent review are green for exactly the commit that is merged. A person can [accept the findings](#when-the-reviews-refuse-a-change) of a review that is not. That also covers the fix rounds until then (`maxFixRounds`) and a reviewer who asked for a person.
 3. CI is green on that commit, at least one check really ran, and every check that ran on an earlier commit ran again. A repository without CI gets no automatic merges. If your workflows skip draft pull requests, let them also run on `ready_for_review`.
 4. The change was tested together with the current base branch, and the base branch is not red. If the base branch moved on, SpecSmelter merges it into the branch and tests again first.
-5. No review thread is open, and nobody requested changes. No review of this change asked for a person.
+5. No review thread is open, and nobody requested changes. No review of this change asked for a person, unless a person then accepted its findings.
 6. The branch rules of GitHub or Azure DevOps allow it. If they ask for an approval by a person, the pull request waits for it.
 
 These are yours to set:
@@ -659,7 +700,9 @@ These are yours to set:
 
 If a rule says no, the pull request waits for a person, and one comment names the reasons. Without `auto-merge` on the ticket or spec there is no comment; that is the normal case.
 
-SpecSmelter merges one pull request of a project at a time. When several are ready, one is brought up to date with the base branch, tested and merged; the others wait for their turn, so CI does not run for nothing. After a merge SpecSmelter watches CI on the base branch before it goes on.
+SpecSmelter merges one pull request of a project at a time. When several are ready, the one that waits longest is brought up to date with the base branch, tested and merged; the others wait for their turn, so CI does not run for nothing. One that is up to date already does not have to wait for its turn. As soon as one is merged, the next one follows in the same round. So the time between two merges is about the time that your CI takes. After a merge SpecSmelter watches CI on the base branch. Meanwhile the next pull request already takes in the new base branch, so both are tested at the same time; it is merged only when both are green. If it turns red before the result of the base branch is known, the agent does not start yet, because the failure may come from there. If the base branch is the reason, SpecSmelter takes in the repaired one and tests again.
+
+A host sometimes refuses a merge only because it comes at the wrong moment, for example while it still works on the one before. SpecSmelter then looks at the pull request again and repeats the request, up to five times, before it tells a person. If the answer to a merge gets lost, nothing else is merged until it is clear what happened.
 
 Hosts show a check only when it starts, so a pull request that looks green may still get more of them. SpecSmelter therefore collects which checks to expect. It merges as soon as all of these are there and everything is green:
 
@@ -715,7 +758,7 @@ What the factory needs on the machine (`specsmelter check` tests all of it):
 | `specsmelter init [PATH] [--user LOGIN] [--branch NAME] [--yes]` | Prepare a repository in your clone: `factory.yaml` and labels. Safe to run again. |
 | `specsmelter add [PATH or URL] [--branch NAME]` | Bring a repository into the factory on this machine. A running factory takes it over without a restart. |
 | `specsmelter remove <NAME>` | Take a repository out of the factory on this machine. Refuses while it has open runs. |
-| `specsmelter demo [PATH] [--no-auto-merge] [--yes]` | Try the factory: create three tiny, independent tickets on GitHub and release them. |
+| `specsmelter demo [PATH] [--count N] [--failing N] [--no-auto-merge] [--yes]` | Try the factory: create N tiny, independent tickets on GitHub (default 3) and release them. `--failing N` adds N that a review refuses every time, until the factory needs a person. At most 50 in one call. |
 | `specsmelter up [--port N] [--foreground]` | Start the factory in the background (or in this terminal with `--foreground`) and serve the dashboard. Clones projects that are missing on this machine and have a `repository.url`. |
 | `specsmelter down [--force] [--timeout S]` | Stop the factory. |
 | `specsmelter status [--json]` | Factory state, projects, open runs, questions waiting for people. |
@@ -788,7 +831,8 @@ factory:
   checksWaitMinutes: 60  # wait this long for CI on the draft before publishing; 0 = do not wait
   reviewRounds: 3        # review with blocking findings -> fix round
   maxParallelReviews: 5  # review agents at once for one run, if the project names several reviews
-  pullRequestRounds: 3   # red CI, feedback or conflict after publishing; 0 = off
+  pullRequestRounds: 3   # red CI or feedback after publishing; 0 = off, also for conflicts
+  conflictRounds: 5      # how often the agent resolves a conflict of one pull request
   usageLimitWaitMinutes: 30  # an agent at its usage limit: wait this long, then try again
   usageLimitRetries: 20      # after this many tries in a row, ask a person
   failuresBeforePause: 3 # circuit breaker per project
@@ -1049,7 +1093,24 @@ The reviewer writes `.specsmelter/review.json`:
 
 ## Dashboard and API
 
-The dashboard (default <http://127.0.0.1:7878/>) shows the pipeline with counts per state, what waits for a person, every active run with its steps, what happens now, why, and what comes next, projects with their health, the live event stream, recent runs and the result of `check`. Click a run for its history, links to ticket, thread and pull request, and its log files. Poll, pause, resume and cancel work from the page.
+The dashboard (default <http://127.0.0.1:7878/>) shows the pipeline with counts per state, what waits for a person, every active run on a line of its own with its steps, what happens now, why, and what comes next, projects with their health, the live event stream, recent runs and the result of `check`. Click a run for its history, links to ticket, thread and pull request, and its log files. Poll, pause, resume and cancel work from the page.
+
+### Factory view
+
+*Factory view* in the top bar replaces the dashboard with an animated factory floor (address `/#factory`, for example for a screen on the wall). It is optional and only for looking: it shows the same runs, live.
+
+![Factory view](docs/factory.png)
+
+- Every slot of the factory (`maxParallelRuns`) is a lane with a bench, a CI gate and a review table. A free slot is an agent that sleeps.
+- The floor has the size of the factory. A review table has a seat for every review agent that may work there at once: as many as `maxParallelReviews` allows, and no more than the project with the most reviews has. The parking area for pull requests and the desk for tickets that need you grow when more tickets arrive, and shrink again later. The view draws up to 40 lanes with 15 seats each; it says how many runs are beyond that.
+- Every ticket is a box with its number. It stands where the state of its run says, and travels when the state changes: from the queue through the intake to a bench, on to CI and the reviewers, back to the bench if they found something, to *Published* until the merge, and then on the shelf.
+- Tickets that need you stand at the front, with a question mark for `needs-info` and an exclamation mark for `needs-human`. A person at the barrier waves when a pull request waits for your merge.
+- A ticket fills up step by step. The level stands for the step the run is in, not for how much work is left.
+- Click a ticket for its details. Drag to move, scroll to zoom, `0` shows everything again, `Esc` goes back to the dashboard.
+
+The view needs WebGL 2. It stands still when the system asks for reduced motion.
+
+### API
 
 The same data is available as JSON:
 

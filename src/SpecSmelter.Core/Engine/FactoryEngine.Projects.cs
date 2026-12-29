@@ -5,6 +5,9 @@ public sealed partial class FactoryEngine
 {
     private static readonly TimeSpan SettingsInterval = TimeSpan.FromMinutes(5);
 
+    /// <summary>Before a ticket starts, settings may only be as old as the poll that found it.</summary>
+    private static readonly TimeSpan SettingsAgeAtStart = TimeSpan.FromSeconds(5);
+
     private string? _listProblem;
 
     /// <summary>
@@ -75,12 +78,12 @@ public sealed partial class FactoryEngine
         _config.Projects = projects.Values.Select(p => p.Options).OrderBy(p => p.Position).ToList();
     }
 
-    private async Task<ProjectContext> RefreshProjectAsync(ProjectContext context, CancellationToken cancellationToken)
+    private async Task<ProjectContext> RefreshProjectAsync(ProjectContext context, TimeSpan maxAge, CancellationToken cancellationToken)
     {
         var now = _time.GetUtcNow();
         // While a person has something to fix, for example a factory.yaml that is not pushed yet, look at every poll.
         var waitsForPerson = context.Options.SettingsWarning is not null || context.Options.SettingsError is not null || context.Health.SettingsProblem is not null;
-        if (_updates is null || (!waitsForPerson && now - context.Health.SettingsReadAt < SettingsInterval))
+        if (_updates is null || (!waitsForPerson && now - context.Health.SettingsReadAt < maxAge))
         {
             return context;
         }

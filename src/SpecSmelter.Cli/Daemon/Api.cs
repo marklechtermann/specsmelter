@@ -198,8 +198,10 @@ public static class Api
 
         actions.MapPost("/poll", (FactoryEngine engine) =>
         {
+            // Asked before the wake: afterwards it may be the round that this click starts.
+            var working = engine.IsWorking;
             engine.Wake(forcePoll: true);
-            return new ActionDto(true, "Polling the trackers now.");
+            return new ActionDto(true, working ? "SpecSmelter is at work. It polls again right after this round." : "Polling the trackers now.");
         });
 
         actions.MapPost("/pause", (FactoryEngine engine) =>

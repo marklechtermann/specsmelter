@@ -42,8 +42,8 @@ jobs:
       - name: Check formatting
         run: dotnet format SpecSmelter.slnx --verify-no-changes --no-restore
 
-      - name: Check dashboard script
-        run: node --check src/SpecSmelter.Cli/Web/app.js
+      - name: Check dashboard scripts
+        run: for f in src/SpecSmelter.Cli/Web/*.js; do node --check "$f"; done
 
       - name: Smoke test the CLI and the daemon
         env:
@@ -59,6 +59,7 @@ jobs:
           $cli up --port 17999
           curl --fail --silent http://127.0.0.1:17999/api/health
           curl --fail --silent --output /dev/null http://127.0.0.1:17999/
+          for f in app factory factory-parts factory-gl; do curl --fail --silent --output /dev/null "http://127.0.0.1:17999/$f.js"; done
           $cli status
           $cli pause
           $cli resume

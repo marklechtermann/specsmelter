@@ -22,6 +22,7 @@
       <span id="meta" class="meta"></span>
     </div>
     <div class="actions">
+      <a id="btn-factory" class="btn" href="#factory" title="Show the runs as an animated factory floor">Factory view</a>
       <a id="btn-t3" class="btn" href="/t3" target="_blank" rel="noopener noreferrer" title="Open T3 Code, signed in" hidden>T3 Code</a>
       <button id="btn-poll" class="btn" title="Poll the trackers now">Poll now</button>
       <button id="btn-pause" class="btn" title="Stop taking new tickets">Pause</button>
@@ -32,6 +33,8 @@
   <div id="offline" class="banner banner-error" hidden>
     The factory does not answer. Start it with <code>specsmelter up</code>; this page reconnects on its own.
   </div>
+
+  <section id="factory" class="factory" aria-label="Factory view" hidden></section>
 
   <main>
     <div id="notices" class="notices" hidden></div>
@@ -81,7 +84,7 @@
         <h2>Active runs</h2>
         <span class="hint" id="active-hint"></span>
       </div>
-      <div id="active" class="run-grid"></div>
+      <div id="active" class="run-list"></div>
     </section>
 
     <section class="card">

@@ -2,6 +2,7 @@ using SpecSmelter.Core.Configuration;
 using SpecSmelter.Core.Domain;
 using SpecSmelter.Core.Engine;
 using SpecSmelter.Core.Runners;
+using SpecSmelter.Core.Setup;
 
 namespace SpecSmelter.Tests;
 
@@ -363,6 +364,33 @@ public sealed partial class FactoryEngineTests
         // Nothing is left to fix, so the usual interval applies again.
         await f.TickWithPollAsync();
         Assert.Equal(3, reads);
+    }
+
+    [Fact]
+    public async Task A_ticket_starts_with_the_settings_that_were_pushed_a_moment_before()
+    {
+        var updates = new FakeUpdates();
+        using var f = new Factory(updates: updates);
+        var reads = 0;
+        updates.Next = _ => { reads++; return null; };
+        await f.TickAsync();
+        await f.TickWithPollAsync();
+        Assert.Equal(1, reads);
+
+        // A person adds a review, and releases a ticket right afterwards.
+        f.Git.Files[Demo.ReviewerPath] = Demo.ReviewerFile;
+        var changed = new ProjectContext(
+            new ProjectOptions { Name = "demo", Repository = f.Project.Repository, AuthorizedUsers = ["alice"], Reviews = [Review(Demo.Reviewer)] },
+            f.Tracker, f.Host, new AgentOptions(), health: f.Context.Health);
+        updates.Next = current => { reads++; return ReferenceEquals(current, changed) ? null : changed; };
+        f.AddTicket("12");
+        await f.TickWithPollAsync();
+        Assert.Equal(2, reads);
+        Assert.Same(changed, Assert.Single(f.Engine.Projects));
+
+        f.Runner.FinishImplementation();
+        await f.TickAsync();
+        Assert.Equal(["general", Demo.Reviewer], f.SingleRun().CurrentReviews.Select(r => r.Name));
     }
 
     [Fact]
