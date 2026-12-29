@@ -26,6 +26,10 @@ public sealed class AddCommand : AsyncCommand<AddCommand.Settings>
         [CommandOption("--branch <NAME>")]
         [Description("The branch the factory works on. Default: the default branch of the repository.")]
         public string? Branch { get; init; }
+
+        [CommandOption("--headless")]
+        [Description("For the first machine config: run the agent CLIs directly, without T3 Code. You cannot watch or steer them then.")]
+        public bool Headless { get; init; }
     }
 
     public override async Task<int> ExecuteAsync(CommandContext context, Settings settings, CancellationToken cancellationToken)
@@ -41,8 +45,13 @@ public sealed class AddCommand : AsyncCommand<AddCommand.Settings>
         }
 
         var isNew = !File.Exists(paths.ConfigFile);
-        var text = isNew ? await RepositorySetup.NewMachineConfigAsync(cancellationToken) : await File.ReadAllTextAsync(paths.ConfigFile, cancellationToken);
+        var text = isNew ? await RepositorySetup.NewMachineConfigAsync(settings.Headless, cancellationToken) : await File.ReadAllTextAsync(paths.ConfigFile, cancellationToken);
         var config = await ConfigLoader.BuildAsync(text, paths, files, cancellationToken);
+        if (settings.Headless && config.Runner.Kind != RunnerKinds.Headless)
+        {
+            AnsiConsole.MarkupLine($"{Cli.Warn} [bold]--headless[/] has no effect, because there is a machine config already. Set [bold]runner.kind: headless[/] in {Markup.Escape(paths.ConfigFile)}");
+        }
+
         if (config.Projects.FirstOrDefault(p => RepositorySetup.IsSame(p, repository)) is { } known)
         {
             AnsiConsole.MarkupLine($"{Cli.Ok} [bold]{Markup.Escape(known.Name)}[/] is already in the factory. Its clone is in {Markup.Escape(known.Repository.LocalPath)}");

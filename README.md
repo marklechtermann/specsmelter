@@ -34,7 +34,7 @@ How you write the specs is up to you: with a skill of your own, with [Matt Pococ
 
 ## Quick start
 
-You need `git`, one agent CLI (for example [Claude Code](https://claude.com/claude-code)) that is logged in, and a repository on GitHub or Azure DevOps.
+You need `git`, one agent CLI (for example [Claude Code](https://claude.com/claude-code)) that is logged in, and a repository on GitHub or Azure DevOps. Install [T3 Code](https://t3.codes) too: there you watch and steer the agents. The factory also [works without it](#t3-code-and-the-agents), but then you cannot look into a running agent.
 
 ```bash
 # 1. Install SpecSmelter (Linux and macOS; see Install for Windows and other ways)
@@ -77,9 +77,9 @@ These are two steps, because they often happen on two machines. The order does n
 | `specsmelter add <URL>` | where the factory runs | brings the repository into the factory |
 | `specsmelter remove <NAME>` | where the factory runs | takes it out again |
 
-**`init`** finds the project from the git remote `origin` (GitHub or Azure DevOps). It writes `factory.yaml` with the build and test commands it finds (.NET, npm, pnpm, yarn, bun, Python, Cargo, Go, Maven, Gradle, Make). If you are logged in, it enters you under `authorizedUsers`, so that only you may start work. The list is optional: add others, or empty it, and everybody who may set labels in the repository can start work. Then it creates the labels on GitHub, after asking. Only the labels need a login; without one, `init` says so and goes on. You can run it again at any time: it asks before it overwrites a `factory.yaml`, and creates labels that are still missing. `--yes` creates the labels without asking and keeps the file. `init` does not commit or push, and does not touch the machine config.
+**`init`** finds the project from the git remote `origin` (GitHub or Azure DevOps). It writes `factory.yaml` with the build and test commands it finds (.NET, npm, pnpm, yarn, bun, Python, Cargo, Go, Maven, Gradle, Make). If you are logged in, it enters you under `authorizedUsers`, so that only you may start work. The list is optional: add others, or empty it, and everybody who may set labels in the repository can start work. Then it creates the labels on GitHub, after asking. Only the labels need a login; without one, `init` says so and goes on. You can run it again at any time: it asks before it overwrites a `factory.yaml`, and creates labels that are still missing. `--yes` creates the labels without asking and keeps the file. If T3 Code is not installed on this machine, `init` recommends it and says what you miss without it. `init` does not commit or push, and does not touch the machine config.
 
-**`add`** checks that the factory can reach the repository, clones it and enters it in the machine config; the rest of that file stays as it is. Without a config it writes one with the agents that are installed here, and with [T3 Code](#t3-code-and-the-agents) if you have it. Inside your clone, `specsmelter add` without an address uses that clone. A running factory takes the repository over at once, without a restart, and creates missing labels, except in shadow mode. If `factory.yaml` is not on the base branch yet, the repository waits for it.
+**`add`** checks that the factory can reach the repository, clones it and enters it in the machine config; the rest of that file stays as it is. Without a config it writes one with the agents that are installed here and with [T3 Code](#t3-code-and-the-agents) as the runner. If T3 Code is not installed, it says so and asks whether the agents should run headless; `--headless` answers that in advance. Inside your clone, `specsmelter add` without an address uses that clone. A running factory takes the repository over at once, without a restart, and creates missing labels, except in shadow mode. If `factory.yaml` is not on the base branch yet, the repository waits for it.
 
 **`remove`** refuses while the project has open runs. It keeps the clone, the run records and everything in the repository.
 
@@ -746,7 +746,7 @@ What the factory needs on the machine (`specsmelter check` tests all of it):
 
 - `git`
 - the agent CLIs you use: [Claude Code](https://claude.com/claude-code), [OpenCode](https://opencode.ai), [GitHub Copilot CLI](https://github.com/github/copilot-cli), Codex
-- [T3 Code](https://t3.codes) with its service running, if you use the `t3` runner
+- [T3 Code](https://t3.codes) with its service running (recommended; not needed with the `headless` runner)
 - the tools your gates call, for example the .NET SDK
 - `gh` (GitHub) or `az` (Azure DevOps) if you want SpecSmelter to borrow their login
 - a git identity (`user.name`, `user.email`), because agents commit
@@ -756,7 +756,7 @@ What the factory needs on the machine (`specsmelter check` tests all of it):
 | Command | What it does |
 |---|---|
 | `specsmelter init [PATH] [--user LOGIN] [--branch NAME] [--yes]` | Prepare a repository in your clone: `factory.yaml` and labels. Safe to run again. |
-| `specsmelter add [PATH or URL] [--branch NAME]` | Bring a repository into the factory on this machine. A running factory takes it over without a restart. |
+| `specsmelter add [PATH or URL] [--branch NAME] [--headless]` | Bring a repository into the factory on this machine. A running factory takes it over without a restart. `--headless` writes the first machine config for a factory without T3 Code. |
 | `specsmelter remove <NAME>` | Take a repository out of the factory on this machine. Refuses while it has open runs. |
 | `specsmelter demo [PATH] [--count N] [--failing N] [--no-auto-merge] [--yes]` | Try the factory: create N tiny, independent tickets on GitHub (default 3) and release them. `--failing N` adds N that a review refuses every time, until the factory needs a person. At most 50 in one call. |
 | `specsmelter up [--port N] [--foreground]` | Start the factory in the background (or in this terminal with `--foreground`) and serve the dashboard. Clones projects that are missing on this machine and have a `repository.url`. |
@@ -842,7 +842,7 @@ factory:
   cleanupWorktrees: true
 
 runner:
-  kind: t3               # t3 or headless
+  kind: t3               # t3 (recommended) or headless
   t3:
     executable: t3
     port: 3773           # where the web page of T3 Code listens, for links
@@ -1046,7 +1046,7 @@ Tags are written read-merge-write with a revision check, so a parallel edit by a
 
 ## T3 Code and the agents
 
-`specsmelter add` chooses the runner by what is installed, when it writes the first config; change it under `runner.kind`. With the `t3` runner, every agent run is a T3 Code thread:
+T3 Code is the recommended runner, and `specsmelter add` writes it into the first config. The factory runs headless only if you decide so: when `add` asks because T3 Code is missing, with `specsmelter add --headless`, or later under `runner.kind`. Where nobody can be asked, for example in a script, the config names T3 Code, and `specsmelter check` fails until it is installed or `runner.kind` is changed. With the `t3` runner, every agent run is a T3 Code thread:
 
 ```text
 t3 thread start <repo> - --title "<project> #12 <title>" --worktree origin/main \
@@ -1063,7 +1063,7 @@ A ticket has one thread for its implementation. Red gates, review findings, red 
 
 T3 Code cannot be told from outside to stop a thread. If you cancel a run or it times out, SpecSmelter asks you on the ticket to stop the thread, and keeps its run slot occupied until it ends.
 
-The `headless` runner works without T3 Code: SpecSmelter creates the worktrees itself and starts the agent CLI directly (`claude -p`, `opencode run`, `copilot -p`, `codex exec`). Follow-ups start a new process in the same worktree, also after a restart. With Claude Code it also reports tokens and cost, which `specsmelter stats` shows; the other agents and T3 Code report none.
+The `headless` runner works without T3 Code, but you cannot watch or steer a running agent: you see its questions and results on the ticket and in the dashboard. `specsmelter check` therefore shows a warning if T3 Code is missing, which stops nothing. SpecSmelter creates the worktrees itself and starts the agent CLI directly (`claude -p`, `opencode run`, `copilot -p`, `codex exec`). Follow-ups start a new process in the same worktree, also after a restart. With Claude Code it also reports tokens and cost, which `specsmelter stats` shows; the other agents and T3 Code report none.
 
 ## The agent contract
 

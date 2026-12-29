@@ -45,8 +45,8 @@ internal static class RepositorySetup
     public static bool IsSame(ProjectOptions project, FoundRepository repository) =>
         project.Repository.LocalPath == repository.Path || repository.Remote.IsRepositoryOf(project);
 
-    /// <summary>Uses what is installed: T3 Code if it is there, and two different agents if there are two.</summary>
-    public static async Task<string> NewMachineConfigAsync(CancellationToken cancellationToken)
+    /// <summary>Uses two different agents if two are installed, and T3 Code unless a person decides for headless.</summary>
+    public static async Task<string> NewMachineConfigAsync(bool headless, CancellationToken cancellationToken)
     {
         string[] known = ["claude", "codex", "opencode", "copilot"];
         var answers = await Task.WhenAll(known.Select(name => AnswersAsync(HarnessDefinition.BuiltIn(name)!.Command ?? name, cancellationToken)));
@@ -58,7 +58,39 @@ internal static class RepositorySetup
 
         var implement = installed.FirstOrDefault() ?? "claude";
         var review = installed.Skip(1).FirstOrDefault() ?? implement;
-        return SetupFiles.MachineConfig(ProcessRunner.FindOnPath("t3") is null ? RunnerKinds.Headless : RunnerKinds.T3, implement, review);
+        return SetupFiles.MachineConfig(headless || AskHeadless() ? RunnerKinds.Headless : RunnerKinds.T3, implement, review);
+    }
+
+    public static bool HasT3Code(FactoryConfig? config = null) => ProcessRunner.FindOnPath((config?.Runner.T3 ?? new T3Options()).Executable) is not null;
+
+    /// <summary>Why T3 Code is recommended, for a machine that does not have it.</summary>
+    public static void RecommendT3Code()
+    {
+        AnsiConsole.MarkupLine($"{Cli.Warn} T3 Code is not installed on this machine. It is recommended:");
+        AnsiConsole.MarkupLine("  [link]https://t3.codes[/]");
+        AnsiConsole.MarkupLine("  There you watch every agent while it works, answer it and steer it.");
+        AnsiConsole.MarkupLine("  The factory can also run the agent CLIs headless. Then you cannot look into");
+        AnsiConsole.MarkupLine("  a running agent or steer it; you see its questions and results on the ticket");
+        AnsiConsole.MarkupLine("  and in the dashboard.");
+    }
+
+    /// <summary>Headless is a decision of a person. Without one to ask, the config names T3 Code and the check says what is missing.</summary>
+    private static bool AskHeadless()
+    {
+        if (HasT3Code())
+        {
+            return false;
+        }
+
+        RecommendT3Code();
+        if (CanAsk && AnsiConsole.Confirm("Run the agents headless, without T3 Code?", defaultValue: false))
+        {
+            return true;
+        }
+
+        AnsiConsole.MarkupLine("  The config names T3 Code. Install it before [bold]specsmelter up[/],");
+        AnsiConsole.MarkupLine("  or set [bold]runner.kind: headless[/] in the machine config.");
+        return false;
     }
 
     /// <summary>A name on the PATH is not enough: some editors install a placeholder that only asks to install the tool.</summary>

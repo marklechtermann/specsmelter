@@ -62,8 +62,9 @@ signals:
   needsHuman: needs-human
 
 runner:
-  # t3: every run is a T3 Code thread you can watch and steer.
-  # headless: the agent CLI runs as a child process in a git worktree.
+  # t3 (recommended): every run is a T3 Code thread you can watch and steer. https://t3.codes
+  # headless: the agent CLI runs as a child process in a git worktree. It works without T3 Code,
+  # but you cannot watch or steer a running agent.
   kind: t3
   t3:
     executable: t3
