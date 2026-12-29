@@ -1093,7 +1093,7 @@ The reviewer writes `.specsmelter/review.json`:
 
 ## Dashboard and API
 
-The dashboard (default <http://127.0.0.1:7878/>) shows the pipeline with counts per state, what waits for a person, every active run on a line of its own with its steps, what happens now, why, and what comes next, for a run in review every review of the round with its state, agent and thread, projects with their health, the live event stream, recent runs and the result of `check`. Click a run for its history, links to ticket, thread and pull request, and its log files. Poll, pause, resume and cancel work from the page.
+The dashboard (default <http://127.0.0.1:7878/>) shows the pipeline with counts per state, what waits for a person, every active run on a line of its own with its steps, what happens now, why, and what comes next, for a run in review every review of the round with its state, agent and thread, projects with their health, the live event stream, recent runs and the result of `check`. Click a run to open its page (address `/#run/<run id>`, which you can bookmark or send to a colleague): what happens now, the summary of the agent, the reviews, the history, links to ticket, thread and pull request, and the log files. It stays up to date while it is open; `Esc` goes back. Poll, pause, resume and cancel work from the page.
 
 ### Factory view
 
@@ -1106,7 +1106,7 @@ The dashboard (default <http://127.0.0.1:7878/>) shows the pipeline with counts 
 - Every ticket is a box with its number. It stands where the state of its run says, and travels when the state changes: from the queue through the intake to a bench, on to CI and the reviewers, back to the bench if they found something, to *Published* until the merge, and then on the shelf.
 - Tickets that need you stand at the front, with a question mark for `needs-info` and an exclamation mark for `needs-human`. A person at the barrier waves when a pull request waits for your merge.
 - A ticket fills up step by step. The level stands for the step the run is in, not for how much work is left.
-- Click a ticket for its details. Drag to move, scroll to zoom, `0` shows everything again, `Esc` goes back to the dashboard.
+- Click a ticket for the page of its run. Drag to move, scroll to zoom, `0` shows everything again, `Esc` goes back to the dashboard.
 
 The view needs WebGL 2. It stands still when the system asks for reduced motion.
 

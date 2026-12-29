@@ -38,7 +38,7 @@ const STEP_LABEL = { todo: "not started", active: "now", done: "done", person: "
 const BUSY_PHASES = new Set(["intake", "preparing", "implementing", "gating", "repairing", "openingpullrequest", "waitingforchecks", "reviewing", "fixing", "publishing", "followingup"]);
 const OPEN_STATES = new Set(["ready", "claimed", "running", "review", "published", "needsinfo", "needshuman"]);
 
-const state = { token: null, status: null, openRuns: [], history: [], drawerRun: null, drawerFile: null, online: false, events: [] };
+const state = { token: null, status: null, openRuns: [], history: [], online: false, events: [] };
 
 // ---------- helpers ----------
 
@@ -75,6 +75,13 @@ function link(url, text) {
   const href = safeUrl(url);
   if (!href) return el("span", { class: "sub", text: text });
   return el("a", { href, target: "_blank", rel: "noopener noreferrer", onclick: (e) => e.stopPropagation(), text });
+}
+
+const runAddress = (runId) => "#run/" + encodeURIComponent(runId);
+
+/** The title of a run as a link to its page, so that it also opens with the keyboard and in a new tab. */
+function runLink(r) {
+  return el("a", { class: "run-link", href: runAddress(r.runId), onclick: (e) => e.stopPropagation(), text: r.workItemTitle || "(untitled)" });
 }
 
 // Threads open through this page, which signs the browser in to T3 Code. Older runs still hold a link to T3's hosted app.
@@ -243,7 +250,13 @@ function renderHeader(s) {
   $("sig-merge").textContent = s.signals.autoMerge;
   $("footer-version").textContent = `SpecSmelter ${s.version}`;
   $("footer-config").textContent = s.configFile;
-  document.title = (s.activeRuns > 0 ? `(${s.activeRuns}) ` : "") + "SpecSmelter";
+  renderTitle();
+}
+
+function renderTitle() {
+  const active = state.status ? state.status.activeRuns : 0;
+  const run = page && page.detail ? page.detail.run : null;
+  document.title = run ? `${run.workItemId} ${run.workItemTitle || run.runId} · SpecSmelter` : (active > 0 ? `(${active}) ` : "") + "SpecSmelter";
 }
 
 function renderStats(s) {
@@ -301,7 +314,7 @@ function renderAttention(runs) {
     el("div", { class: "attention", "--sc": `var(--${norm(r.state)})`, onclick: () => openRun(r.runId) },
       stateChip(r.state),
       el("div", {},
-        el("div", {}, el("strong", { text: `${r.project} ${r.workItemId}` }), " ", r.workItemTitle),
+        el("div", {}, el("strong", { text: `${r.project} ${r.workItemId}` }), " ", runLink(r)),
         el("div", { class: "attention-question", text: r.question || r.lastError || "See the ticket comment." }),
         el("div", { class: "run-links" },
           r.workItemUrl ? link(r.workItemUrl, "ticket") : null,
@@ -328,7 +341,7 @@ function renderActive(runs, s) {
     return el("div", { class: "run", "--sc": `var(--${st})`, onclick: () => openRun(r.runId) },
       el("div", { class: "run-what" },
         el("div", { class: "run-top" }, stateChip(r.state), el("span", { class: "run-id", text: r.runId })),
-        el("div", { class: "run-title", text: r.workItemTitle || "(untitled)" }),
+        el("div", { class: "run-title" }, runLink(r)),
         el("div", { class: "run-ticket", text: `${r.project} · ${r.workItemId}` })),
       el("div", { class: "run-now" },
         progress || el("div", { class: "run-phase" },
@@ -442,7 +455,7 @@ function renderHistory(runs) {
     el("thead", {}, el("tr", {}, ["Run", "Ticket", "State", "Rounds", "Agent", "Updated", "Links"].map((h) => el("th", { text: h })))),
     el("tbody", {}, runs.map((r) => el("tr", { class: "clickable", onclick: () => openRun(r.runId) },
       el("td", {}, el("span", { class: "mono", text: r.runId }), el("div", { class: "sub", text: r.project })),
-      el("td", {}, el("span", { text: `${r.workItemId} ` }), el("span", { text: r.workItemTitle })),
+      el("td", {}, el("span", { text: `${r.workItemId} ` }), runLink(r)),
       el("td", {}, stateChip(r.state)),
       el("td", { class: "sub", text: `${r.repairRound} / ${r.reviewRound}` }),
       el("td", { class: "sub", text: r.harness || "–" }),
@@ -475,41 +488,104 @@ function renderChecks(data) {
   $("checks-hint").textContent = `${failed} failed, ${warned} warning(s), checked ${ago(data.checkedAt)}`;
 }
 
-// ---------- run drawer ----------
+// ---------- page of a run ----------
 
-async function openRun(runId) {
-  state.drawerRun = runId;
-  state.drawerFile = null;
-  $("drawer").classList.add("open");
-  $("drawer").setAttribute("aria-hidden", "false");
-  await renderDrawer();
+// A run has a page of its own (#run/ID), in place of the dashboard: it can be bookmarked and shared, and
+// the back button works. Null while another view is open.
+let page = null;
+
+function openRun(runId) {
+  location.hash = runAddress(runId);
 }
 
-function closeDrawer() {
-  state.drawerRun = null;
-  $("drawer").classList.remove("open");
-  $("drawer").setAttribute("aria-hidden", "true");
+/** The run that the address names, or null. */
+function runInAddress() {
+  if (!location.hash.startsWith("#run/")) return null;
+  try {
+    return decodeURIComponent(location.hash.slice(5));
+  } catch {
+    return null;
+  }
 }
 
-async function renderDrawer() {
-  const runId = state.drawerRun;
-  if (!runId) return;
+/** Opens the page of a run, or closes it with null. `back` is the view that the way back leads to. */
+function showRun(runId, back) {
+  $("run").hidden = !runId;
+  if (!runId) {
+    page = null;
+    $("run").replaceChildren();
+  } else if (!page || page.runId !== runId) {
+    page = { runId, back, detail: null, shown: null, file: null, body: el("div", { class: "run-page" }, el("div", { class: "empty", text: "Loading…" })), files: el("div", { class: "files" }), viewer: el("pre", { class: "log", text: "Pick a file." }) };
+    $("run").replaceChildren(
+      el("a", { class: "back", href: back, text: back === "#factory" ? "← Factory view" : "← Dashboard" }),
+      page.body,
+      el("section", { class: "card", id: "run-files", hidden: true }, el("div", { class: "card-head" }, el("h2", { text: "Files and logs" })), page.files, page.viewer));
+    window.scrollTo(0, 0);
+    renderRun();
+  }
+  renderTitle();
+}
+
+async function renderRun() {
+  const current = page;
+  if (!current) return;
   let detail;
   try {
-    detail = await getJson(`/api/runs/${encodeURIComponent(runId)}`);
+    const response = await fetch(`/api/runs/${encodeURIComponent(current.runId)}`, { cache: "no-store" });
+    if (!response.ok) throw new Error(response.status === 404 ? `There is no run ${current.runId} in this factory.` : `The run could not be loaded: ${response.status}`);
+    detail = await response.json();
   } catch (error) {
-    $("drawer-body").replaceChildren(el("div", { class: "callout callout-error", text: error.message }));
+    // What the page shows already stays; the banner says when the factory does not answer.
+    if (page === current && !current.detail) current.body.replaceChildren(el("div", { class: "callout callout-error", text: error.message }));
     return;
   }
-  if (state.drawerRun !== runId) return;
+  if (page !== current) return;
+  current.detail = detail;
+  renderTitle();
 
+  // Built again only when something changed, so that selected text and the focus survive the refresh.
+  const progress = state.status && state.status.progress && state.status.progress[current.runId];
+  const shown = JSON.stringify([detail, progress, state.status && [state.status.paused, progress && progress.atNextPoll ? state.status.nextPollAt : null]]);
+  if (shown === current.shown) {
+    // A log can grow without a change of the run.
+    if (current.file && OPEN_STATES.has(norm(detail.run.state))) loadFile(current, current.file);
+    return;
+  }
+  current.shown = shown;
+  current.body.replaceChildren(...runView(detail).filter(Boolean));
+  renderFiles(current, detail.logs);
+}
+
+function card(title, ...content) {
+  return el("section", { class: "card" }, el("div", { class: "card-head" }, el("h2", { text: title })), content);
+}
+
+function runView(detail) {
   const r = detail.run;
-  $("drawer-kicker").textContent = `${r.runId} · ${r.project} ${r.workItemId}`;
-  $("drawer-title").textContent = r.workItemTitle || "(untitled)";
+  const phase = PHASE_LABEL[norm(r.phase)] || r.phase;
+  const progress = progressView(r);
+  const button = (node) => { node.classList.add("btn"); return node; };
+
+  const head = el("div", { class: "run-page-head" },
+    el("div", {},
+      el("div", { class: "run-top" }, stateChip(r.state), el("span", { class: "run-id", text: r.runId })),
+      el("h1", { text: r.workItemTitle || "(untitled)" }),
+      el("div", { class: "run-ticket", text: `${r.project} · ${r.workItemId}` })),
+    el("div", { class: "actions" },
+      r.workItemUrl ? button(link(r.workItemUrl, "Ticket")) : null,
+      r.pullRequestUrl ? button(link(r.pullRequestUrl, `PR #${r.pullRequestNumber ?? ""}`)) : null,
+      r.threadLink ? button(threadLink(r.threadLink, "Agent thread")) : null,
+      OPEN_STATES.has(norm(r.state)) ? el("button", {
+        class: "btn btn-danger",
+        text: "Cancel run",
+        onclick: (e) => {
+          if (confirm(`Cancel ${r.runId}? The factory removes its labels from the ticket.`)) action(`/api/runs/${encodeURIComponent(r.runId)}/cancel`, e.currentTarget);
+        },
+      }) : null));
 
   const kv = el("dl", { class: "kv" });
   const add = (key, value) => { if (value) kv.append(el("dt", { text: key }), el("dd", {}, value)); };
-  add("State", el("span", {}, stateChip(r.state), el("span", { class: "sub", text: "  " + (PHASE_LABEL[norm(r.phase)] || r.phase) })));
+  add("State", el("span", {}, stateChip(r.state), el("span", { class: "sub", text: "  " + phase })));
   add("Ticket", r.workItemUrl ? link(r.workItemUrl, `${r.workItemId} ${r.workItemTitle}`) : r.workItemId);
   add("Parent spec", r.parentId);
   add("Branch", r.branch ? el("code", { text: r.branch }) : null);
@@ -525,68 +601,65 @@ async function renderDrawer() {
   add("Created", stamp(r.createdAt));
   add("Finished", r.finishedAt ? stamp(r.finishedAt) : null);
 
-  const parts = [progressView(r), kv].filter(Boolean);
-  if (r.question) parts.push(el("div", { class: "callout callout-warn", text: r.question }));
-  if (r.lastError) parts.push(el("div", { class: "callout callout-error", text: r.lastError }));
-  if (r.summary) parts.push(el("div", {}, el("div", { class: "section-title", text: "Agent summary" }), el("div", { class: "callout", text: r.summary })));
-
-  const list = (title, items) => {
-    if (items && items.length) parts.push(el("div", {}, el("div", { class: "section-title", text: title }), el("ul", { class: "plain" }, items.map((i) => el("li", {}, i)))));
-  };
-  list("Acceptance criteria", (r.proofs || []).map((p) => [el("span", { text: p.criterion }), el("div", { class: "sub", text: p.proof || "no proof given" })]));
-  if (!reviewsShown(r)) list("Current round of reviews", (r.currentReviews || []).map((v) => [
-    el("strong", { text: v.name + " " }), reviewState(v),
-    v.harness ? el("span", { class: "sub", text: " " + [v.harness, v.model].filter(Boolean).join(" ") }) : null,
-    v.threadLink ? el("span", {}, " ", threadLink(v.threadLink, "thread")) : null]));
-  list("Reviews", (r.reviews || []).map((v) => [
-    el("strong", { text: `${v.number}. ${v.name}: ${v.verdict} ` }), v.summary,
-    v.findings.map((f) => el("div", { class: "sub", text: f })),
-    v.needsPerson ? el("div", { class: "warn", text: "Asks for a person: " + v.needsPerson }) : null]));
-  list("Noticed outside the ticket", r.discoveries);
-
-  if (OPEN_STATES.has(norm(r.state))) {
-    parts.push(el("div", {}, el("button", {
-      class: "btn btn-danger",
-      text: "Cancel run",
-      onclick: (e) => {
-        if (confirm(`Cancel ${r.runId}? The factory removes its labels from the ticket.`)) action(`/api/runs/${encodeURIComponent(r.runId)}/cancel`, e.currentTarget).then(renderDrawer);
-      },
-    })));
-  }
-
-  parts.push(el("div", {}, el("div", { class: "section-title", text: "History" }),
-    el("ol", { class: "timeline" }, detail.events.map((e) => el("li", { "--sc": e.to ? `var(--${norm(e.to)})` : null },
+  const list = (title, items) => items && items.length ? card(title, el("ul", { class: "plain" }, items.map((i) => el("li", {}, i)))) : null;
+  const work = [
+    r.summary ? card("Agent summary", el("div", { class: "prose", text: r.summary })) : null,
+    list("Acceptance criteria", (r.proofs || []).map((p) => [el("span", { text: p.criterion }), el("div", { class: "sub", text: p.proof || "no proof given" })])),
+    reviewsShown(r) ? null : list("Current round of reviews", (r.currentReviews || []).map((v) => [
+      el("strong", { text: v.name + " " }), reviewState(v),
+      v.harness ? el("span", { class: "sub", text: " " + [v.harness, v.model].filter(Boolean).join(" ") }) : null,
+      v.threadLink ? el("span", {}, " ", threadLink(v.threadLink, "thread")) : null])),
+    list("Reviews", (r.reviews || []).map((v) => [
+      el("strong", { text: `${v.number}. ${v.name}: ${v.verdict} ` }), v.summary,
+      v.findings.map((f) => el("div", { class: "sub", text: f })),
+      v.needsPerson ? el("div", { class: "warn", text: "Asks for a person: " + v.needsPerson }) : null])),
+    list("Noticed outside the ticket", r.discoveries),
+    card("History", el("ol", { class: "timeline" }, detail.events.map((e) => el("li", { "--sc": e.to ? `var(--${norm(e.to)})` : null },
       el("div", { class: "when", text: `${stamp(e.at)} · ${e.kind}` }),
       e.from ? el("div", {}, stateChip(e.from), " → ", stateChip(e.to)) : null,
-      el("div", { text: e.message }))))));
+      el("div", { class: "prose", text: e.message }))))),
+  ];
 
-  if (detail.logs.length) {
-    const viewer = el("pre", { class: "log", text: "Pick a file." });
-    const buttons = detail.logs.map((file) => el("button", {
-      class: "btn btn-small file-btn" + (file === state.drawerFile ? " active" : ""),
-      text: file,
-      onclick: async (e) => {
-        state.drawerFile = file;
-        for (const b of buttons) b.classList.toggle("active", b === e.currentTarget);
-        await loadFile(r.runId, file, viewer);
-      },
-    }));
-    parts.push(el("div", {}, el("div", { class: "section-title", text: "Files and logs" }), el("div", { class: "files" }, buttons)), viewer);
-    if (state.drawerFile) loadFile(r.runId, state.drawerFile, viewer);
-  }
-
-  $("drawer-body").replaceChildren(...parts);
+  return [
+    head,
+    progress ? el("section", { class: "card" }, progress) : null,
+    r.question ? el("div", { class: "callout callout-warn", text: r.question }) : null,
+    // With progress, the last error is part of it.
+    r.lastError && !progress ? el("div", { class: "callout callout-error", text: r.lastError }) : null,
+    el("div", { class: "run-columns" }, el("div", { class: "run-column" }, work), el("div", { class: "run-column" }, card("Details", kv))),
+  ];
 }
 
-async function loadFile(runId, file, viewer) {
-  viewer.textContent = "Loading…";
+/** The files stand outside the part that is built again, so an open log keeps its place. */
+function renderFiles(current, names) {
+  $("run-files").hidden = names.length === 0;
+  current.files.replaceChildren(...names.map((file) => el("button", {
+    class: "btn btn-small file-btn" + (file === current.file ? " active" : ""),
+    text: file,
+    onclick: (e) => {
+      current.file = file;
+      for (const b of current.files.children) b.classList.toggle("active", b === e.currentTarget);
+      current.viewer.textContent = "Loading…";
+      loadFile(current, file);
+    },
+  })));
+  if (current.file) loadFile(current, current.file);
+}
+
+async function loadFile(current, file) {
+  let text;
   try {
-    const response = await fetch(`/api/runs/${encodeURIComponent(runId)}/files/${encodeURIComponent(file)}`, { cache: "no-store" });
-    viewer.textContent = response.ok ? await response.text() : `Could not load ${file}: ${response.status}`;
-    viewer.scrollTop = viewer.scrollHeight;
+    const response = await fetch(`/api/runs/${encodeURIComponent(current.runId)}/files/${encodeURIComponent(file)}`, { cache: "no-store" });
+    text = response.ok ? await response.text() : `Could not load ${file}: ${response.status}`;
   } catch (error) {
-    viewer.textContent = error.message;
+    text = error.message;
   }
+  const viewer = current.viewer;
+  if (current.file !== file || viewer.textContent === text) return;
+  // Follows the end of a log, unless somebody scrolled up to read.
+  const atEnd = viewer.scrollTop + viewer.clientHeight >= viewer.scrollHeight - 20;
+  viewer.textContent = text;
+  if (atEnd) viewer.scrollTop = viewer.scrollHeight;
 }
 
 // ---------- live events ----------
@@ -620,10 +693,7 @@ function connectEvents() {
     let e;
     try { e = JSON.parse(message.data); } catch { return; }
     addEvent(e, !initial);
-    if (!initial) {
-      scheduleRefresh();
-      if (e.runId && e.runId === state.drawerRun) renderDrawer();
-    }
+    if (!initial) scheduleRefresh();
   };
   source.onerror = () => $("live-dot").classList.remove("on");
 }
@@ -634,8 +704,19 @@ function connectEvents() {
 // open (#factory), so it can be bookmarked and the back button works. The code is loaded on first use.
 let factory = null;
 
+// The view that is open, and where the dashboard was scrolled to when it was left.
+let view = "#", dashboardScroll = 0;
+
 async function showView() {
+  const runId = runInAddress();
   const open = location.hash === "#factory";
+  const next = runId ? "#run" : open ? "#factory" : "#";
+  const last = view;
+  if (last === "#" && next !== "#") dashboardScroll = window.scrollY;
+  view = next;
+  $("dashboard").hidden = next !== "#";
+  showRun(runId, last === "#run" ? (page ? page.back : "#") : last);
+  if (next === "#" && last !== "#") window.scrollTo(0, dashboardScroll);
   document.body.classList.toggle("factory-open", open);
   $("factory").hidden = !open;
   $("btn-factory").textContent = open ? "Dashboard" : "Factory view";
@@ -706,6 +787,7 @@ async function refresh() {
     renderHeader(state.status || {});
   }
   if (factory) factory.update(state);
+  await renderRun();
 }
 
 async function loadChecks(force) {
@@ -738,11 +820,9 @@ function init() {
   $("btn-poll").addEventListener("click", (e) => action("/api/poll", e.currentTarget));
   $("btn-pause").addEventListener("click", (e) => action(state.status && state.status.paused ? "/api/resume" : "/api/pause", e.currentTarget));
   $("btn-checks").addEventListener("click", () => loadChecks(true));
-  $("drawer-close").addEventListener("click", closeDrawer);
-  $("drawer").addEventListener("click", (e) => { if (e.target === $("drawer")) closeDrawer(); });
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (state.drawerRun) closeDrawer();
+    if (page) location.hash = page.back;
     else if (location.hash === "#factory") location.hash = "";
   });
   window.addEventListener("hashchange", showView);

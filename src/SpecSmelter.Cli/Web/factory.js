@@ -92,7 +92,7 @@ class Walker {
 
 /**
  * Builds the view inside `root`. `el` is the element helper of the dashboard, `openRun` opens the
- * details of a run, `describe` says in a few words what happens to it.
+ * page of a run, `describe` says in a few words what happens to it.
  */
 export function createFactory({ root, el, openRun, describe }) {
   const canvas = el("canvas", { class: "factory-canvas", role: "img", tabindex: "0" });
