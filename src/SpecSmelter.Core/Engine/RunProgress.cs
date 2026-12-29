@@ -16,6 +16,26 @@ public enum StepState
 
 public sealed record ProgressStep(string Name, StepState State);
 
+public enum ReviewState
+{
+    /// <summary>It starts as soon as there is a place for another review agent.</summary>
+    Waiting,
+
+    /// <summary>The provider of its agent refuses more work for now.</summary>
+    UsageLimit,
+
+    Running,
+    Approved,
+    Refused,
+}
+
+/// <summary>One review of the current round.</summary>
+/// <param name="Agent">Harness and model that do this review.</param>
+/// <param name="Findings">What it found, also small remarks of a review that approves.</param>
+/// <param name="Until">When a review that waits for a usage limit is tried again.</param>
+/// <param name="ThreadLink">The thread of its agent, once it has started.</param>
+public sealed record ReviewProgress(string Name, string Agent, ReviewState State, int Findings = 0, DateTimeOffset? Until = null, string? ThreadLink = null);
+
 /// <summary>Where a run is, for people who did not watch it: what happens now, why, and what comes next.</summary>
 /// <param name="Now">What happens or what the run waits for, in a few words.</param>
 /// <param name="Detail">Why, or what a person has to do.</param>
@@ -24,6 +44,7 @@ public sealed record ProgressStep(string Name, StepState State);
 /// <param name="Until">When the wait ends at the latest, if that is known.</param>
 /// <param name="AtNextPoll">SpecSmelter looks again at the next poll at the latest.</param>
 /// <param name="LooksOften">SpecSmelter looks again every few seconds. The record does not say it, the engine does.</param>
+/// <param name="Reviews">Every review of the current round, in the order of the settings. Null while the run is not in review.</param>
 public sealed record RunProgress(
     IReadOnlyList<ProgressStep> Steps,
     string Now,
@@ -32,7 +53,8 @@ public sealed record RunProgress(
     bool NeedsPerson = false,
     DateTimeOffset? Until = null,
     bool AtNextPoll = false,
-    bool LooksOften = false)
+    bool LooksOften = false,
+    IReadOnlyList<ReviewProgress>? Reviews = null)
 {
     private const string Implement = "Implement";
     private const string Gates = "Gates";
@@ -58,7 +80,25 @@ public sealed record RunProgress(
             : ciFirst ? [Implement, .. gates, Ci, Review, Merge]
             : automatic ? [Implement, .. gates, Review, Ci, Merge]
             : [Implement, .. gates, Review, Merge];
-        return run.State == FactoryState.Published ? Published(run, project, signals, names, waitsForCi) : Working(run, project, names, waitsForCi, ciFirst);
+        return run.State == FactoryState.Published ? Published(run, project, signals, names, waitsForCi) : Working(run, project, names, waitsForCi, ciFirst) with { Reviews = ReviewsOf(run) };
+    }
+
+    private static List<ReviewProgress>? ReviewsOf(RunRecord run)
+    {
+        return run.State != FactoryState.Review || run.CurrentReviews.Count == 0 ? null : run.CurrentReviews.ConvertAll(Of);
+
+        ReviewProgress Of(ReviewRun review)
+        {
+            // Records of older versions do not name the agent of a review: then it is the review agent of the run.
+            var agent = string.Join(' ', new[] { review.Harness ?? run.ReviewHarness, review.Harness is null ? run.ReviewModel : review.Model }.Where(p => !string.IsNullOrEmpty(p)));
+            return review switch
+            {
+                { Result: { } result } => new(review.Name, agent, result.Approves ? ReviewState.Approved : ReviewState.Refused, result.Findings.Count, ThreadLink: review.ThreadLink),
+                { RetryAt: { } retryAt } => new(review.Name, agent, ReviewState.UsageLimit, Until: retryAt, ThreadLink: review.ThreadLink),
+                { IsAtWork: true } => new(review.Name, agent, ReviewState.Running, ThreadLink: review.ThreadLink),
+                _ => new(review.Name, agent, ReviewState.Waiting),
+            };
+        }
     }
 
     private static RunProgress Working(RunRecord run, ProjectOptions? project, string[] names, bool waitsForCi, bool ciFirst)

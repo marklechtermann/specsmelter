@@ -232,6 +232,17 @@ main { max-width: 1320px; margin: 0 auto; padding: 22px 28px 40px; display: grid
 .now-next dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .now { display: flex; align-items: flex-start; gap: 8px; }
 .now .spinner { --sc: var(--accent); flex: none; margin-top: 3px; }
+/* The reviews of the round: mark, name, state, agent, thread */
+.reviews { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: 12px fit-content(40%) auto minmax(0, 1fr) auto; gap: 5px 10px; }
+.review { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; }
+.review-mark { display: grid; place-items: center; line-height: 1; font-weight: 700; }
+.review-mark .spinner { --sc: var(--review); }
+.review-name { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.review-state { font-size: 12px; }
+.review-state.running { color: var(--review); font-weight: 600; }
+.review-agent { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.review > a { grid-column: -2; }
+.review-waiting .review-name { color: var(--muted); font-weight: 400; }
 .countdown { font-variant-numeric: tabular-nums; }
 .needs-person .now strong { color: var(--needsinfo); }
 .problem { font-size: 12px; margin-top: 4px; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
@@ -350,6 +361,8 @@ pre.log {
   .card-head { flex-wrap: wrap; gap: 4px 12px; }
   .attention { grid-template-columns: 1fr; gap: 6px; }
   .run { grid-template-columns: minmax(0, 1fr); }
+  .review { display: flex; flex-wrap: wrap; gap: 0 8px; }
+  .review-mark { width: 12px; }
   .events li { grid-template-columns: 56px 1fr; }
   .ev-kind { display: none; }
   .kv { grid-template-columns: 1fr; gap: 2px; }

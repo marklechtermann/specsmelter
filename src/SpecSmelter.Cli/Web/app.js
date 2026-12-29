@@ -161,7 +161,28 @@ function progressView(r) {
               : p.looksOften ? el("span", { class: "sub", text: "checked every few seconds" }) : null)),
         p.detail ? el("div", { class: "sub", text: p.detail }) : null,
         r.lastError ? el("div", { class: "warn problem", title: r.lastError, text: "The last try failed, SpecSmelter tries again: " + r.lastError }) : null),
+      p.reviews ? [el("dt", { text: "Reviews" }), el("dd", {}, reviewList(p.reviews))] : null,
       p.next ? [el("dt", { text: "Next" }), el("dd", { text: p.next })] : null));
+}
+
+/** Every review of the round on a line of its own: what it does now, who does it, and its thread. */
+function reviewList(reviews) {
+  return el("ul", { class: "reviews" }, reviews.map((v) => {
+    const [mark, tone, text] = {
+      running: [el("span", { class: "spinner" }), "running", "running"],
+      approved: ["✓", "ok", v.findings ? `approved, ${v.findings} small ${v.findings === 1 ? "finding" : "findings"}` : "approved"],
+      refused: ["✗", "err", v.findings ? `refused, ${v.findings} ${v.findings === 1 ? "finding" : "findings"}` : "refused"],
+      usagelimit: ["‖", "warn", "usage limit, next try "],
+      waiting: ["○", "sub", "waits to start"],
+    }[norm(v.state)] || ["", "sub", v.state];
+    return el("li", { class: "review review-" + norm(v.state) },
+      el("span", { class: "review-mark " + tone, "aria-hidden": "true" }, mark),
+      el("span", { class: "review-name", title: v.name, text: v.name }),
+      el("span", { class: "review-state " + tone }, text,
+        v.until ? el("span", { class: "countdown", "data-until": v.until, "data-before": "in ", text: countdownText(v.until, "in ") }) : null),
+      el("span", { class: "review-agent sub", title: v.agent, text: v.agent }),
+      v.threadLink ? threadLink(v.threadLink, "thread") : null);
+  }));
 }
 
 function countdownText(iso, before) {
@@ -325,10 +346,16 @@ function renderActive(runs, s) {
           r.publishedAt && s.pullRequestRounds ? rounds(r.pullRequestRound, s.pullRequestRounds, "follow-up") : null),
         el("div", { class: "run-links" },
           r.threadLink ? threadLink(r.threadLink, "agent thread") : null,
-          ...(r.currentReviews || []).filter((v) => v.threadLink).map((v) => threadLink(v.threadLink, reviewLabel(r, v) + " thread")),
+          ...(reviewsShown(r) ? [] : r.currentReviews || []).filter((v) => v.threadLink).map((v) => threadLink(v.threadLink, reviewLabel(r, v) + " thread")),
           r.pullRequestUrl ? link(r.pullRequestUrl, `PR #${r.pullRequestNumber ?? ""}`) : null,
           r.workItemUrl ? link(r.workItemUrl, "ticket") : null)));
   }));
+}
+
+/** Whether the progress of the run lists its reviews, with their threads. */
+function reviewsShown(r) {
+  const p = state.status && state.status.progress && state.status.progress[r.runId];
+  return !!(p && p.reviews);
 }
 
 function reviewLabel(r, v) {
@@ -507,7 +534,7 @@ async function renderDrawer() {
     if (items && items.length) parts.push(el("div", {}, el("div", { class: "section-title", text: title }), el("ul", { class: "plain" }, items.map((i) => el("li", {}, i)))));
   };
   list("Acceptance criteria", (r.proofs || []).map((p) => [el("span", { text: p.criterion }), el("div", { class: "sub", text: p.proof || "no proof given" })]));
-  list("Current round of reviews", (r.currentReviews || []).map((v) => [
+  if (!reviewsShown(r)) list("Current round of reviews", (r.currentReviews || []).map((v) => [
     el("strong", { text: v.name + " " }), reviewState(v),
     v.harness ? el("span", { class: "sub", text: " " + [v.harness, v.model].filter(Boolean).join(" ") }) : null,
     v.threadLink ? el("span", {}, " ", threadLink(v.threadLink, "thread")) : null]));
