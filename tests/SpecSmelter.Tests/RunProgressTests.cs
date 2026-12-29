@@ -89,6 +89,44 @@ public sealed class RunProgressTests
     }
 
     [Fact]
+    public void Names_every_review_of_the_round_and_what_it_does()
+    {
+        var run = Run(FactoryState.Review, RunPhase.Reviewing);
+        Assert.Null(RunProgress.Of(run, Project(), new SignalOptions())!.Reviews);
+
+        run.ReviewHarness = "claude";
+        run.ReviewModel = "opus";
+        var small = new ReviewFinding { Severity = "minor", Message = "A typo." };
+        var big = new ReviewFinding { Severity = "major", Message = "No permission check." };
+        run.CurrentReviews =
+        [
+            new() { Name = ReviewRun.General, ThreadId = "t1", ThreadLink = "link-1" },
+
+            // Small remarks do not refuse a change, whatever the reviewer calls it.
+            new() { Name = "docs", Harness = "codex", ThreadId = "t2", ThreadLink = "link-2", Result = new ReviewResult { Verdict = "changes", Findings = [small] } },
+            new() { Name = "security", Harness = "codex", Model = "gpt", ThreadId = "t3", Result = new ReviewResult { Verdict = "changes", Findings = [small, big] } },
+            new() { Name = "styles", Harness = "codex", ThreadId = "t4", RetryAt = Pushed },
+
+            // Its agent was lost, so the old thread is not the one that will do the review.
+            new() { Name = "web-api", Harness = "codex", ThreadLink = "link-5" },
+        ];
+        ReviewProgress[] expected =
+        [
+            new("general", "claude opus", ReviewState.Running, ThreadLink: "link-1"),
+            new("docs", "codex", ReviewState.Approved, 1, ThreadLink: "link-2"),
+            new("security", "codex gpt", ReviewState.Refused, 2),
+            new("styles", "codex", ReviewState.UsageLimit, Until: Pushed),
+            new("web-api", "codex", ReviewState.Waiting),
+        ];
+        Assert.Equal(expected, RunProgress.Of(run, Project(), new SignalOptions())!.Reviews);
+
+        // The reviews of the last round stay in the record; after publishing they are history.
+        run.State = FactoryState.Published;
+        run.Phase = RunPhase.WaitingForMerge;
+        Assert.Null(RunProgress.Of(run, Project(), new SignalOptions())!.Reviews);
+    }
+
+    [Fact]
     public void Shows_what_CI_found_and_that_the_merge_waits_for_CI_too()
     {
         var run = Run(FactoryState.Running, RunPhase.Repairing);

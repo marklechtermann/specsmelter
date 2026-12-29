@@ -1093,7 +1093,7 @@ The reviewer writes `.specsmelter/review.json`:
 
 ## Dashboard and API
 
-The dashboard (default <http://127.0.0.1:7878/>) shows the pipeline with counts per state, what waits for a person, every active run on a line of its own with its steps, what happens now, why, and what comes next, projects with their health, the live event stream, recent runs and the result of `check`. Click a run to open its page (address `/#run/<run id>`, which you can bookmark or send to a colleague): what happens now, the summary of the agent, the reviews, the history, links to ticket, thread and pull request, and the log files. It stays up to date while it is open; `Esc` goes back. Poll, pause, resume and cancel work from the page.
+The dashboard (default <http://127.0.0.1:7878/>) shows the pipeline with counts per state, what waits for a person, every active run on a line of its own with its steps, what happens now, why, and what comes next, for a run in review every review of the round with its state, agent and thread, projects with their health, the live event stream, recent runs and the result of `check`. Click a run to open its page (address `/#run/<run id>`, which you can bookmark or send to a colleague): what happens now, the summary of the agent, the reviews, the history, links to ticket, thread and pull request, and the log files. It stays up to date while it is open; `Esc` goes back. Poll, pause, resume and cancel work from the page.
 
 ### Factory view
 
